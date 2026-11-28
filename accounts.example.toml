@@ -10,7 +10,11 @@
 #   cap             401k, roth or hsa for an account whose contributions count toward that IRS limit
 #   fidelity_label  for a Fidelity account, text from the export's Account column (its nickname or
 #                   plan name), matched without regard to case; when several match, the longest
-#                   wins. Never an account number.
+#                   wins. Never an account number, and no two accounts share one.
+#   fidelity_names  the page's alternative to fidelity_label: whole Account names, like
+#                   ["INDIVIDUAL - TOD"], each matching only an Account that reads exactly that.
+#                   When a Fidelity file names an account that isn't yours yet, the page asks what
+#                   it is and writes its name here (a renamed account keeps its old ones too).
 #
 # Each [[transfer]] is a pair of your own accounts that money moves between. A move between them
 # nets out instead of counting as spending. Pairs are unordered, and matched top to bottom, so put

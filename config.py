@@ -32,9 +32,6 @@ CAPS = {
 # Caps that count employer money. The 401(k) deferral cap doesn't; the HSA cap does.
 CAPS_INCLUDE_EMPLOYER = {"hsa"}
 
-# Institutions whose exports have a built-in parser (load.py). Any other short name, like "chase",
-# is an institution whose files come in through a layout taught on the page or as OFX (formats.py).
-BUILT_IN_INSTITUTIONS = {"fidelity", "bofa", "amex"}
 INSTITUTION_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 KINDS = {"cash", "brokerage", "retirement", "hsa", "credit", "loan"}
 INVESTMENT_KINDS = {"brokerage", "retirement", "hsa"}  # the market moves their balances
@@ -47,15 +44,18 @@ class AccountsError(Exception):
 
 
 def read_accounts(path: Path) -> dict:
-    """Read and check an accounts file. Returns accounts (key to institution, kind, cap_key, name and
-    fidelity_label), transfer_pairs, planned_caps and contributions_per_year, in the shapes the rest
-    of the code reads. Raises AccountsError naming the first problem."""
+    """Read and check an accounts file. Returns accounts (key to institution, kind, cap_key, name,
+    and, at Fidelity, fidelity_label and fidelity_names where given), transfer_pairs, planned_caps
+    and contributions_per_year, in the shapes the rest of the code reads. Raises AccountsError
+    naming the first problem, such as two accounts sharing a label or name, which would tie on
+    every row that matches it."""
     try:
         with path.open("rb") as file:
             raw = tomllib.load(file)
     except tomllib.TOMLDecodeError as error:
         raise AccountsError(f"{path.name} isn't valid TOML: {error}") from None
     accounts: dict[str, dict] = {}
+    labels: dict[str, str] = {}  # each fidelity_label and fidelity_name, uppercased with spaces collapsed: its account
     for number, entry in enumerate(raw.get("account", []), start=1):
         key = entry.get("key", "")
         where = f"{path.name}, account {number} ({key or 'no key'})"
@@ -67,12 +67,23 @@ def read_accounts(path: Path) -> dict:
             raise AccountsError(f"{where}: kind must be one of {', '.join(sorted(KINDS))}")
         if entry.get("cap") not in (None, *CAP_KEYS):
             raise AccountsError(f"{where}: cap must be one of {', '.join(sorted(CAP_KEYS))}, or left out")
-        if entry["institution"] == "fidelity" and not entry.get("fidelity_label"):
-            raise AccountsError(f"{where}: a Fidelity account needs a fidelity_label")
+        names = entry.get("fidelity_names", [])
+        if not isinstance(names, list) or not all(isinstance(name, str) and name.strip() for name in names):
+            raise AccountsError(f"{where}: fidelity_names must be a list of names, like [\"ROTH IRA\"]")
+        if entry["institution"] == "fidelity" and not (entry.get("fidelity_label") or names):
+            raise AccountsError(f"{where}: a Fidelity account needs a fidelity_label (or fidelity_names)")
+        for text in [entry.get("fidelity_label", ""), *names]:
+            label = " ".join(str(text).upper().split())
+            if label in labels:
+                raise AccountsError(f"{where}: {label} is {labels[label]}'s too, and each account needs its own "
+                                    "fidelity_label and fidelity_names")
+            if label:
+                labels[label] = key
         accounts[key] = {
             "institution": entry["institution"], "kind": entry["kind"], "cap_key": entry.get("cap"),
             "name": entry.get("name", key),
             **({"fidelity_label": entry["fidelity_label"]} if entry.get("fidelity_label") else {}),
+            **({"fidelity_names": list(names)} if names else {}),
         }
     if not accounts:
         raise AccountsError(f"{path.name} lists no [[account]]")

@@ -136,7 +136,7 @@ def test_fidelity_maps_accounts_and_builds_descriptions(tmp_path):
     ],
 )
 def test_fidelity_account_labels(label, account):
-    assert load.fidelity_account(label) == account
+    assert load.match_fidelity_label(label) == account
 
 
 def test_the_longest_fidelity_label_wins(monkeypatch):
@@ -144,8 +144,8 @@ def test_the_longest_fidelity_label_wins(monkeypatch):
         "cash": {"institution": "fidelity", "kind": "cash", "cap_key": None, "fidelity_label": "CASH MANAGEMENT"},
         "brokerage": {"institution": "fidelity", "kind": "brokerage", "cap_key": None, "fidelity_label": "INDIVIDUAL"},
     })
-    assert load.fidelity_account("Cash Management (Individual)") == "cash"
-    assert load.fidelity_account("Individual - TOD") == "brokerage"
+    assert load.match_fidelity_label("Cash Management (Individual)") == "cash"
+    assert load.match_fidelity_label("Individual - TOD") == "brokerage"
 
 
 def test_row_ids_follow_the_spec():
@@ -206,12 +206,63 @@ def test_other_three_column_files_are_rejected(tmp_path):
     assert "error" in result
 
 
-def test_an_unknown_fidelity_account_stops_that_file(tmp_path):
+def test_an_unknown_fidelity_account_stops_that_file_and_asks_what_it_is(tmp_path):
     db_path = tmp_path / "finance.db"
     text = fidelity(" 10/15/2026,Rollover IRA,X00000009,CONTRIBUTION (Cash), ,No Description,Cash,0.000,,,,,100,0.00,")
-    [result] = load.load_files([write(tmp_path, "Accounts_History.csv", text)], db_path)
-    assert result["error"] == "row 3: the Fidelity account 'Rollover IRA' matches no fidelity_label in accounts.toml"
+    path = write(tmp_path, "Accounts_History.csv", text)
+    [result] = load.load_files([path], db_path)
+    assert result["unknown"] == "fidelity" and result["labels"] == ["Rollover IRA"] and result["path"] == str(path)
+    assert result["error"].startswith("the Fidelity account 'Rollover IRA' isn't among your accounts yet")
     assert stored(db_path) == []
+
+
+def test_every_unknown_fidelity_account_is_named_once_beside_the_known_ones(tmp_path):
+    db_path = tmp_path / "finance.db"
+    text = fidelity(
+        " 10/14/2026,Kids Savings,X00000008,DIVIDEND RECEIVED (Cash), ,No Description,Cash,0.000,,,,,1,0.00,",
+        " 10/15/2026,Rollover IRA,X00000009,CONTRIBUTION (Cash), ,No Description,Cash,0.000,,,,,100,0.00,",
+        " 10/16/2026,ROTH IRA,X00000001,CONTRIBUTION CURRENT YEAR (Cash), ,No Description,Cash,0.000,,,,,625,0.00,",
+        " 10/17/2026,KIDS  savings,X00000008,DIVIDEND RECEIVED (Cash), ,No Description,Cash,0.000,,,,,2,0.00,",
+        " 10/18/2026,Old Nickname,X00000007,TRANSFER OF ASSETS (Shares),VTI,VTI,Shares,1.000,,,,,,0.00,",  # no amount
+    )
+    [result] = load.load_files([write(tmp_path, "Accounts_History.csv", text)], db_path)
+    assert result["labels"] == ["Kids Savings", "Rollover IRA"]  # as first written; a row without an amount needs no account
+    assert result["matched"] == ["fidelity_roth"]
+    assert "accounts 'Kids Savings', 'Rollover IRA' aren't among your accounts yet" in result["error"]
+    assert stored(db_path) == []
+
+
+def test_two_fidelity_labels_matching_equally_well_still_stop_the_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "ACCOUNTS", {
+        "one": {"institution": "fidelity", "kind": "cash", "cap_key": None, "fidelity_label": "ROTH"},
+        "two": {"institution": "fidelity", "kind": "brokerage", "cap_key": None, "fidelity_label": "ROTH"},
+    })
+    [result] = load.load_files([write(tmp_path, "Accounts_History.csv", FIDELITY)], tmp_path / "finance.db")
+    assert result["error"] == "row 3: the Fidelity account 'ROTH IRA' matches two fidelity_labels in accounts.toml equally well"
+    assert "unknown" not in result
+
+
+def test_a_fidelity_row_without_an_account_names_its_row(tmp_path):
+    text = fidelity(" 10/15/2026, ,X00000009,CONTRIBUTION (Cash), ,No Description,Cash,0.000,,,,,100,0.00,")
+    [result] = load.load_files([write(tmp_path, "Accounts_History.csv", text)], tmp_path / "finance.db")
+    assert result["error"] == "row 3: its Account is empty"
+
+
+def test_a_learned_name_matches_only_the_whole_account(monkeypatch):
+    """The page records the names it learns as fidelity_names, so an account it learned as
+    "Individual" doesn't swallow a later "Cash Management (Individual)"; a label written by hand
+    still matches anywhere in the cell, and a whole name beats it."""
+    monkeypatch.setattr(config, "ACCOUNTS", {
+        "brokerage": {"institution": "fidelity", "kind": "brokerage", "cap_key": None, "fidelity_names": ["INDIVIDUAL"]},
+        "roth": {"institution": "fidelity", "kind": "retirement", "cap_key": "roth", "fidelity_label": "ROTH",
+                 "fidelity_names": ["SPOUSE IRA"]},
+        "spouse": {"institution": "fidelity", "kind": "retirement", "cap_key": "roth", "fidelity_names": ["ROTH IRA"]},
+    })
+    assert load.match_fidelity_label("  individual ") == "brokerage"
+    assert load.match_fidelity_label("Cash Management (Individual)") is None
+    assert load.match_fidelity_label("ROTH IRA") == "spouse"  # the whole name, over ROTH
+    assert load.match_fidelity_label("Roth IRA 2") == "roth"
+    assert load.match_fidelity_label("Spouse IRA") == "roth"
 
 
 def test_a_bad_amount_names_its_row(tmp_path):

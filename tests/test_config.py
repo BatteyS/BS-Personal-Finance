@@ -64,12 +64,22 @@ def test_a_good_file_reads_into_the_shapes_the_code_uses(tmp_path):
         (('roth = 12', ''), "contributions_per_year"),
         (('roth = 12', 'roth = 0'), "contributions_per_year"),
         (('[[account]]', '[[account'), "isn't valid TOML"),
+        (('fidelity_label = "CASH MANAGEMENT"', 'fidelity_names = "CASH MANAGEMENT"'), "fidelity_names must be a list"),
+        (('fidelity_label = "CASH MANAGEMENT"', 'fidelity_names = []'), "needs a fidelity_label"),
+        (('kind = "credit"', 'kind = "credit"\nfidelity_label = "cash  management"'), "is cash's too"),
+        (('kind = "credit"', 'kind = "credit"\nfidelity_names = ["Cash Management"]'), "is cash's too"),
     ],
 )
 def test_problems_are_named(tmp_path, change, message):
     old, new = change
     with pytest.raises(config.AccountsError, match=message):
         config.read_accounts(write(tmp_path, GOOD.replace(old, new, 1)))
+
+
+def test_names_the_page_learned_do_for_a_fidelity_label(tmp_path):
+    text = GOOD.replace('fidelity_label = "CASH MANAGEMENT"', 'fidelity_names = ["CASH MANAGEMENT", "CASH MGMT"]')
+    cash = config.read_accounts(write(tmp_path, text))["accounts"]["cash"]
+    assert cash["fidelity_names"] == ["CASH MANAGEMENT", "CASH MGMT"] and "fidelity_label" not in cash
 
 
 def test_the_shipped_files_load():

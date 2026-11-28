@@ -11,6 +11,7 @@ import csv
 import io
 import tomllib
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -30,6 +31,11 @@ from load import normalize
 # The kinds an account added on the page can be, with how the form words each.
 KINDS = {"credit": "a credit card", "cash": "checking or savings", "brokerage": "a brokerage account",
          "retirement": "a retirement account (a 401(k), an IRA)", "hsa": "a health savings account", "loan": "a loan"}
+# The kinds a Fidelity account added on the page can be, and the caps a retirement one can count
+# toward, with how the form words each.
+FIDELITY_KINDS = {"brokerage": "a brokerage account", "retirement": "a retirement account: a 401(k) or an IRA",
+                  "hsa": "a health savings account", "cash": "cash management, checking or savings"}
+RETIREMENT_CAPS = {"401k": "a 401(k) or 403(b)", "roth": "a Roth IRA", None: "neither: a traditional or rollover IRA"}
 # What a first accounts.toml starts with when the page writes it: the pay schedule and no planned
 # caps, but none of the example's accounts, which aren't the user's.
 FIRST_ACCOUNTS = """# Your accounts, started by the page when you taught it your first file. Add more there, or here
@@ -296,14 +302,77 @@ def your_accounts() -> dict[str, dict]:
     return {} if config.ACCOUNTS_SOURCE == config.ACCOUNTS_EXAMPLE else dict(config.ACCOUNTS)
 
 
-def account_key(name: str) -> str:
-    """A key for a new account, from its name and not one already taken: "Chase Freedom" becomes
-    chase_freedom, or chase_freedom_2."""
+def account_key(name: str, taken: Iterable[str] = ()) -> str:
+    """A key for a new account, from its name and not one already taken, by an account or by one
+    of `taken`: "Chase Freedom" becomes chase_freedom, or chase_freedom_2."""
     base = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "account"
+    used = set(config.ACCOUNTS) | set(taken)
     key, number = base, 2
-    while key in config.ACCOUNTS:
+    while key in used:
         key, number = f"{base}_{number}", number + 1
     return key
+
+
+def example_setup() -> tuple[dict[str, dict], list[dict]]:
+    """accounts.example.toml's [[account]] entries by key, and its [[transfer]] entries, as written."""
+    with config.ACCOUNTS_EXAMPLE.open("rb") as file:
+        raw = tomllib.load(file)
+    return {entry["key"]: entry for entry in raw.get("account", [])}, raw.get("transfer", [])
+
+
+def keys_with_data() -> set[str]:
+    """The accounts the database holds transactions or balance readings for."""
+    with closing(db.connect()) as connection:
+        return {key for (key,) in connection.execute("SELECT account FROM transactions UNION SELECT account FROM balances")}
+
+
+def unclaimed_accounts() -> dict[str, dict]:
+    """The example's accounts that rows were filed under but that aren't among yours: a Bank of
+    America, Amex or Fidelity file imported while the page ran on the example, before an
+    accounts.toml started without them (as the page started one before it kept them). Each as its
+    example [[account]] entry. None while the page runs on the example, whose accounts they are."""
+    if config.ACCOUNTS_SOURCE == config.ACCOUNTS_EXAMPLE:
+        return {}
+    examples, _ = example_setup()
+    held = keys_with_data()
+    return {key: entry for key, entry in examples.items() if key in held and key not in config.ACCOUNTS}
+
+
+def unclaimed_match(label: str) -> str | None:
+    """The unclaimed Fidelity account (unclaimed_accounts) whose example fidelity_label appears in a
+    Fidelity Account cell, the longest when several do: where that Account's earlier rows are."""
+    text = normalize(label)
+    found = sorted(((len(normalize(entry["fidelity_label"])), key) for key, entry in unclaimed_accounts().items()
+                    if entry.get("fidelity_label") and normalize(entry["fidelity_label"]) in text), reverse=True)
+    return found[0][1] if found else None
+
+
+def accounts_text(keep: Iterable[str] = ()) -> str:
+    """accounts.toml's text or, while there is none, what the page starts one with: the pay
+    schedule, and the example's accounts that rows were already filed under (or, in `keep`, are
+    about to be), with the example's transfer pairs between them, so nothing imported while the page
+    ran on the example is left without its account. None of the example's other accounts come."""
+    if config.ACCOUNTS_PATH.exists():
+        return config.ACCOUNTS_PATH.read_text(encoding="utf-8")
+    examples, pairs = example_setup()
+    kept = (keys_with_data() | set(keep)) & set(examples)
+    return (FIRST_ACCOUNTS + "".join(account_block(entry) for key, entry in examples.items() if key in kept)
+            + "".join(transfer_block(pair["accounts"], pair.get("hints")) for pair in pairs if set(pair["accounts"]) <= kept))
+
+
+def account_block(fields: dict) -> str:
+    """One [[account]] for accounts.toml: its fields in order, any without a value left out."""
+    return "\n[[account]]\n" + "".join(f"{field} = {budget.toml_value(value)}\n"
+                                       for field, value in fields.items() if value)
+
+
+def transfer_block(accounts: list[str], hints: dict[str, str] | None = None) -> str:
+    """One [[transfer]] for accounts.toml: the pair, and any hints."""
+    text = f"\n[[transfer]]\naccounts = {budget.toml_value(list(accounts))}\n"
+    if hints:
+        text += "hints = { " + ", ".join(f"{budget.toml_value(key)} = {budget.toml_value(hint)}"
+                                         for key, hint in hints.items()) + " }\n"
+    return text
 
 
 def replace_checked(path: Path, text: str, check) -> None:
@@ -322,7 +391,7 @@ def replace_checked(path: Path, text: str, check) -> None:
 
 
 def add_account(name: str, kind: str, institution: str, paid_from: str | None = None, payment_hint: str = "") -> str:
-    """Add an account to accounts.toml, starting it from the example when there is none yet, and
+    """Add an account to accounts.toml, starting one when there is none yet (accounts_text), and
     for a card, the transfer pair with the account that pays it. Returns the new key; the accounts
     are reloaded in place."""
     if kind not in KINDS:
@@ -331,16 +400,10 @@ def add_account(name: str, kind: str, institution: str, paid_from: str | None = 
         raise config.AccountsError(f"{paid_from} isn't one of your accounts, so it can't pay this card. "
                                    "Choose another, or None of these and add it later.")
     key = account_key(name)
-    if config.ACCOUNTS_PATH.exists():
-        text = config.ACCOUNTS_PATH.read_text(encoding="utf-8").rstrip("\n") + "\n\n[[account]]\n"
-    else:
-        text = FIRST_ACCOUNTS + "\n[[account]]\n"
-    text += "".join(f"{field} = {budget.toml_value(value)}\n" for field, value in
-                    (("key", key), ("name", name.strip()), ("institution", institution.strip().lower()), ("kind", kind)))
+    text = accounts_text().rstrip("\n") + "\n" + account_block(
+        {"key": key, "name": name.strip(), "institution": institution.strip().lower(), "kind": kind})
     if paid_from:
-        text += f"\n[[transfer]]\naccounts = {budget.toml_value([paid_from, key])}\n"
-        if payment_hint.strip():
-            text += f"hints = {{ {budget.toml_value(paid_from)} = {budget.toml_value(payment_hint.strip().upper())} }}\n"
+        text += transfer_block([paid_from, key], {paid_from: payment_hint.strip().upper()} if payment_hint.strip() else None)
     replace_checked(config.ACCOUNTS_PATH, text, config.read_accounts)
     config.reload_accounts()
     return key
@@ -380,6 +443,109 @@ def teach_ofx(path: Path, account_ends: str, account: str) -> list[dict]:
     add_to_formats(f"[[ofx]]\naccount_ends = {budget.toml_value(account_ends)}\naccount = {budget.toml_value(account)}\n")
     return import_files([path])
 
+
+def fidelity_guess(label: str) -> dict:
+    """What a Fidelity account probably is, from the name in its Account column: {"kind", "cap"}.
+    Only the form's first answer, which it shows to be changed; nothing is saved on a guess."""
+    text = normalize(label)
+    words = set(re.findall(r"[A-Z0-9]+", text))
+    if "HEALTH SAVINGS" in text or "HSA" in words:
+        return {"kind": "hsa", "cap": "hsa"}
+    if re.search(r"\b40[13]\s*\(?[BK]\b", text):
+        return {"kind": "retirement", "cap": "401k"}
+    if "ROTH" in words:
+        return {"kind": "retirement", "cap": "roth"}
+    if words & {"IRA", "ROLLOVER", "TRADITIONAL", "SEP"}:
+        return {"kind": "retirement", "cap": None}
+    if "CASH MANAGEMENT" in text:
+        return {"kind": "cash", "cap": None}
+    return {"kind": "brokerage", "cap": None}
+
+
+def pairs_with_fidelity(entry: dict) -> bool:
+    """Whether an [[account]] entry is a Fidelity account you move money in and out of yourself, so
+    it's paired as a transfer with the others: cash, brokerage and IRAs, as the example pairs them,
+    but not a 401(k) or an HSA, which payroll pays into."""
+    return entry["institution"] == "fidelity" and (
+        entry["kind"] in ("cash", "brokerage") or (entry["kind"] == "retirement" and entry.get("cap") != "401k"))
+
+
+def fidelity_choices(choices: dict[str, dict]) -> dict[str, dict]:
+    """The choices still to make, checked: those for Accounts none of your labels matches yet (one
+    already matched was answered by another form, saved first), each a Fidelity account of yours or
+    an unclaimed one used once, or a new one with a name, a Fidelity kind and a cap that fits."""
+    choices = {label: choice for label, choice in choices.items() if load.match_fidelity_label(label) is None}
+    names = [normalize(label) for label in choices]
+    if len(set(names)) < len(names):
+        raise config.AccountsError("Two of these accounts have the same name at Fidelity, so they're one account.")
+    keys = [choice["key"] for choice in choices.values() if "key" in choice]
+    if len(set(keys)) < len(keys):
+        raise config.AccountsError("Two of the file's accounts can't both be the same one of yours.")
+    fidelity = {key for key, spec in {**your_accounts(), **unclaimed_accounts()}.items()
+                if spec["institution"] == "fidelity"}
+    for label, choice in choices.items():
+        if "key" in choice:
+            if choice["key"] not in fidelity:
+                raise config.AccountsError(f"{choice['key']} isn't one of your Fidelity accounts")
+            continue
+        if not choice["name"].strip():
+            raise config.AccountsError(f"The account {label!r} needs a name.")
+        if choice["kind"] not in FIDELITY_KINDS:
+            raise config.AccountsError(f"A Fidelity account is one of {', '.join(FIDELITY_KINDS)}")
+        if choice["kind"] == "retirement" and choice.get("cap") not in RETIREMENT_CAPS:
+            raise config.AccountsError(f"A retirement account's cap is 401k, roth or none, not {choice.get('cap')!r}")
+    return choices
+
+
+def teach_fidelity(path: Path, choices: dict[str, dict], matched: Iterable[str] = (),
+                   again: Iterable[Path] = ()) -> list[dict]:
+    """Say what each Fidelity account a file names, and none of yours matches, is; then import the
+    file, and the files in `again` (others waiting on Fidelity accounts), and return load's results.
+
+    `choices` maps each such Account, as the file writes it, to {"key": ...} or a new account's
+    {"name", "kind", "cap"}. A key is one of your Fidelity accounts whose name there changed, which
+    keeps its old label and names so older downloads still find it, or an unclaimed one
+    (unclaimed_accounts), added back under its key so its rows are found again. Either way the
+    Account, uppercased, joins the account's fidelity_names, which match only a whole Account. An
+    HSA's cap is hsa. Each account added is paired as a transfer with your other Fidelity accounts
+    that pairs_with_fidelity. `matched` is the accounts the files' other rows matched, kept if this
+    starts accounts.toml (accounts_text). All of it is one write to accounts.toml, checked before it
+    replaces the old."""
+    choices = fidelity_choices(choices)
+    unclaimed = unclaimed_accounts()
+    text = accounts_text(keep=matched)
+    present = {entry["key"]: entry for entry in tomllib.loads(text).get("account", [])}
+    renamed = {choice["key"]: normalize(label) for label, choice in choices.items() if choice.get("key") in present}
+    if renamed:
+        document = tomlkit.parse(text)
+        for entry in document["account"]:
+            if entry["key"] in renamed:
+                names = [*entry.get("fidelity_names", []), renamed[entry["key"]]]
+                budget.set_toml_value(entry, "fidelity_names", [str(name) for name in names])
+        text = tomlkit.dumps(document)
+    added: dict[str, dict] = {}
+    for label, choice in choices.items():
+        if choice.get("key") in present:
+            continue
+        if "key" in choice:  # its example label goes: the name it's found by now is the Account itself
+            fields = {field: value for field, value in unclaimed[choice["key"]].items() if field != "fidelity_label"}
+        else:
+            name, kind = choice["name"].strip(), choice["kind"]
+            key = account_key(name, taken={*present, *added, *unclaimed})
+            fields = {"key": key, "name": name, "institution": "fidelity", "kind": kind,
+                      "cap": {"hsa": "hsa", "retirement": choice.get("cap")}.get(kind)}
+        added[fields["key"]] = {**fields, "fidelity_names": [normalize(label)]}
+    blocks = [account_block(fields) for fields in added.values()]
+    paired = {frozenset(pair["accounts"]) for pair in tomllib.loads(text).get("transfer", [])}
+    movable = [key for key, entry in {**present, **added}.items() if pairs_with_fidelity(entry)]
+    for key in (key for key in added if key in movable):
+        for other in movable:
+            if other != key and frozenset((other, key)) not in paired:
+                paired.add(frozenset((other, key)))
+                blocks.append(transfer_block([other, key]))
+    replace_checked(config.ACCOUNTS_PATH, text.rstrip("\n") + "\n" + "".join(blocks), config.read_accounts)
+    config.reload_accounts()
+    return import_files([path, *again])
 
 
 def budget_text() -> str:

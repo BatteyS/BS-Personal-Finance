@@ -51,6 +51,28 @@ def test_personal_terms_match_whole_words_without_regard_to_case():
     assert export_public.scan(texts, terms) == ["x.py:1: an account"]
 
 
+def test_the_fidelity_names_the_page_learned_are_personal_terms_too(tmp_path):
+    path = tmp_path / "accounts.toml"
+    path.write_text('[[account]]\nkey = "a"\nname = "Rainy Day"\nfidelity_label = "STORMY"\n'
+                    'fidelity_names = ["DRIZZLE FUND", "MIST"]\n')
+    assert export_public.account_terms(path) == ["Rainy Day", "STORMY", "DRIZZLE FUND", "MIST"]
+
+
+def test_fidelitys_own_names_for_its_accounts_are_never_personal(tmp_path, monkeypatch):
+    """The page records an account Fidelity calls "Individual - TOD" by that name; it says nothing
+    about whose it is, so it mustn't stop an export. A nickname of your own still does."""
+    path = tmp_path / "accounts.toml"
+    path.write_text('[[account]]\nkey = "a"\nname = "Individual - TOD"\ninstitution = "fidelity"\nkind = "brokerage"\n'
+                    'fidelity_names = ["INDIVIDUAL  - TOD", "RAINY DAY FUND"]\n')
+    monkeypatch.setattr(export_public.config, "ACCOUNTS_PATH", path)
+    monkeypatch.setattr(export_public.config, "BUDGET_PATH", tmp_path / "budget.toml")  # never the data folder's
+    monkeypatch.setattr(export_public, "PHONE", tmp_path / "phone.json")
+    monkeypatch.setattr(export_public, "SAMPLE_ACCOUNTS", tmp_path / "none.toml")
+    terms = [label for label, _ in export_public.personal_terms() if label.startswith("an account")]
+    found = export_public.scan({"t.py": "# Individual - TOD\n# the rainy day fund\n"}, export_public.personal_terms())
+    assert terms == ["an account in accounts.toml"] and found == ["t.py:2: an account in accounts.toml"]
+
+
 def test_a_term_is_found_inside_snake_case_names_and_across_spaces():
     texts = {"t.py": "def test_from_rainy_day_account():\n# rainy-day\n# rainyday is another word\n"}
     found = export_public.scan(texts, [("an account", export_public.term_pattern("Rainy Day"))])
