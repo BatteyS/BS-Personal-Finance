@@ -18,8 +18,9 @@ Before anything is written, every file that would be shared is checked for:
   * email addresses, apart from example.com ones and GitHub's noreply ones;
   * US phone numbers, apart from 555 ones;
   * your name and email as git knows them;
-  * your own accounts' names and Fidelity labels, from data/accounts.toml and from the private
-    tests/accounts.samples.toml, apart from ones the example files use too;
+  * your own accounts' names and Fidelity labels and names, from data/accounts.toml and from the
+    private tests/accounts.samples.toml, apart from ones the example files use too and Fidelity's
+    own names for its kinds of account (FIDELITY_STOCK_NAMES);
   * your salary and the typed amounts in data/budget.toml, from $1,000 up;
   * this Mac's tailnet address and names, from data/phone.json, once phone access is set up.
 
@@ -59,6 +60,14 @@ PRIVATE = ["tests/accounts.samples.toml", "tests/test_samples.py", "tests/test_e
 VERSION_FILE = "VERSION"
 # Files whose terms are generic by definition: a term that appears in them is never personal.
 GENERIC = ["accounts.example.toml", "tests/accounts.toml"]
+# Fidelity's own names for its kinds of account, which an account goes by until you give it a
+# nickname. The page records them as fidelity_names, but they say nothing about whose the account
+# is, so they're never personal terms. An employer's plan name or a nickname of your own still is.
+FIDELITY_STOCK_NAMES = {
+    "INDIVIDUAL", "INDIVIDUAL - TOD", "JOINT WROS", "JOINT WROS - TOD", "CASH MANAGEMENT",
+    "CASH MANAGEMENT (INDIVIDUAL)", "CASH MANAGEMENT (JOINT WROS)", "ROTH IRA", "TRADITIONAL IRA",
+    "ROLLOVER IRA", "SEP IRA", "SIMPLE IRA", "HEALTH SAVINGS ACCOUNT",
+}
 SAMPLE_ACCOUNTS = ROOT / "tests" / "accounts.samples.toml"
 PHONE = config.DATA_DIR / "phone.json"
 
@@ -102,13 +111,13 @@ def engine_files(untracked: bool = False, ref: str = "HEAD") -> list[str]:
 
 
 def account_terms(path: Path) -> list[str]:
-    """Account names and Fidelity labels in one accounts file."""
+    """Account names, Fidelity labels and the Fidelity names the page learned, in one accounts file."""
     if not path.exists():
         return []
     with path.open("rb") as file:
         raw = tomllib.load(file)
-    return [str(entry[field]) for entry in raw.get("account", []) for field in ("name", "fidelity_label")
-            if entry.get(field)]
+    return [str(text) for entry in raw.get("account", [])
+            for text in [entry.get("name"), entry.get("fidelity_label"), *entry.get("fidelity_names", [])] if text]
 
 
 def amount_patterns(value: float) -> list[str]:
@@ -120,6 +129,11 @@ def amount_patterns(value: float) -> list[str]:
     return sorted(forms)
 
 
+def upper(term: str) -> str:
+    """A term uppercased with its spaces collapsed, the form account names are compared in."""
+    return " ".join(term.upper().split())
+
+
 def personal_terms() -> list[tuple[str, re.Pattern]]:
     """(what it is, pattern) for everything that would identify this copy's owner, read from
     their own files."""
@@ -128,10 +142,10 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
         value = subprocess.run(["git", "config", f"user.{key}"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
         if value:
             found.append((f"your git user.{key}", value))
-    generic = {term.upper() for name in GENERIC for term in account_terms(ROOT / name)}
+    generic = {upper(term) for name in GENERIC for term in account_terms(ROOT / name)} | FIDELITY_STOCK_NAMES
     for source in (config.ACCOUNTS_PATH, SAMPLE_ACCOUNTS):
         for term in account_terms(source):
-            if term.upper() not in generic and len(term) >= 4:
+            if upper(term) not in generic and len(term) >= 4:
                 found.append((f"an account in {source.name}", term))
     if config.BUDGET_PATH.exists():
         with config.BUDGET_PATH.open("rb") as file:

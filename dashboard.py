@@ -6,6 +6,7 @@ out what queries.py returns; every change goes through actions.py. See docs/spec
     uv run streamlit run dashboard.py
 """
 
+import contextlib
 import html
 import json
 import os
@@ -95,10 +96,8 @@ def tab_icon() -> bytes:
     the favicon Streamlit's page names as it loads, so that gets the icon too
     (icon.install_favicon; launch.sh has usually done it already). A Streamlit that can't be
     written to keeps its own."""
-    try:
+    with contextlib.suppress(OSError):
         icon.install_favicon()
-    except OSError:
-        pass
     return icon.draw(icon.FAVICON_SIZE, square=True)
 
 
@@ -107,10 +106,8 @@ def phone_address() -> None:
     """Once while the page runs, as its first visitor arrives: keep the phone's address on this
     page's own port, however it was started (phone.keep_following), and serve the worker that takes
     the job search tool's old one off a phone (phone.install_service_worker)."""
-    try:
+    with contextlib.suppress(OSError):  # a Streamlit that can't be written to: a container's, which no phone had it from
         phone.install_service_worker()
-    except OSError:  # a Streamlit that can't be written to: a container's, which no phone had it from
-        pass
     phone.keep_following(st.get_option("server.port"))
 
 
@@ -208,7 +205,11 @@ def import_panel() -> None:
             st.session_state["upload_round"] = round_number + 1  # a fresh key empties the uploader
             st.rerun()
         for result in st.session_state.get("import_results", []):
-            if result.get("unknown"):
+            if result.get("unknown") == "fidelity":
+                one = len(result["labels"]) == 1
+                st.warning(f"{result['file']}: {'a Fidelity account' if one else 'Fidelity accounts'} not among "
+                           f"yours yet. Say what {'it is' if one else 'each is'} on the right.")
+            elif result.get("unknown"):
                 st.warning(f"{result['file']}: a layout this tracker doesn't know yet. Teach it on the right.")
             elif "error" in result:
                 st.error(f"{result['file']}: {result['error']}")
@@ -216,8 +217,11 @@ def import_panel() -> None:
                 day = date.fromisoformat(result["as_of"])
                 st.caption(f"{result['file']}: Fidelity positions, {result['accounts']} accounts as of {day:%b} {day.day}.")
                 if result.get("skipped"):
-                    st.warning(f"{result['file']}: not one of your accounts, so skipped: {', '.join(result['skipped'])}. "
-                               "To count one, add it to accounts.toml with its fidelity_label.")
+                    st.warning(f"{result['file']}: not among your accounts yet, so skipped: {', '.join(result['skipped'])}.")
+                    if "path" in result and st.button("Add them", key=f"add_{result['file']}",
+                                 help="Say what each one is, and the file is imported again with them."):
+                        result.update(unknown="fidelity", labels=result["skipped"])
+                        st.rerun()
             elif result.get("institution") == "ofx" and result.get("accounts"):
                 day = date.fromisoformat(result["as_of"])
                 count = result["accounts"]
@@ -456,10 +460,13 @@ def chosen_account(account: dict) -> str:
                                account["paid_from"], account["hint"])
 
 
-def finish_teaching(result: dict, outcome: list[dict]) -> None:
-    """Swap a taught file's old result for its import, and redraw."""
+def finish_teaching(result: dict, outcome: list[dict], replaced: list[dict] = ()) -> None:
+    """Swap a taught file's old result, and those of any files imported again with it, for the
+    imports' results, and redraw."""
+    gone = [result, *replaced]
     st.session_state["import_results"] = [
-        *(other for other in st.session_state.get("import_results", []) if other is not result), *outcome]
+        *(other for other in st.session_state.get("import_results", []) if not any(other is old for old in gone)),
+        *outcome]
     st.rerun()
 
 
@@ -530,17 +537,78 @@ def teach_csv(result: dict) -> None:
             st.error(str(error))
 
 
+def teach_fidelity(result: dict) -> None:
+    """Say what each Fidelity account a file names, and none of yours matches, is: the account its
+    earlier rows were filed under (an unclaimed one), one of your Fidelity accounts whose name there
+    changed, or a new one, with what it is."""
+    labels, prefix = result["labels"], f"fidelity_{result['file']}"
+    one = len(labels) == 1
+    st.markdown(f"This Fidelity file names {'an account' if one else f'{len(labels)} accounts'} not among yours "
+                f"yet. Say what {'it is' if one else 'each is'}, and it's added to your accounts by the name in the "
+                "file's Account column. The account number isn't kept.")
+    yours = actions.your_accounts()  # never the example accounts: they aren't the user's
+    unclaimed = actions.unclaimed_accounts()
+    renamed = [key for key, spec in yours.items()
+               if spec["institution"] == "fidelity" and key not in result.get("matched", [])]
+
+    def describe(option: str) -> str:
+        if option == "new":
+            return "A new account…"
+        if option in unclaimed:
+            return f"{unclaimed[option]['name']}, holding the rows imported before"
+        return f"{yours[option]['name']}, which Fidelity now calls this"
+
+    choices, ready = {}, True
+    for label in labels:
+        row = f"{prefix}_{load.normalize(label)}"  # by the Account, so an answer stays with it when the list changes
+        st.markdown(f"**{label}**")
+        earlier = actions.unclaimed_match(label)
+        choice = st.selectbox("Which account is it?", [*([earlier] if earlier else []), "new", *renamed],
+                              key=f"{row}_account", format_func=describe)
+        if choice != "new":
+            choices[label] = {"key": choice}
+            continue
+        guess = actions.fidelity_guess(label)
+        kinds, caps = list(actions.FIDELITY_KINDS), list(actions.RETIREMENT_CAPS)
+        left, right = st.columns(2)
+        name = left.text_input("Its name on this page", value=label, key=f"{row}_name")
+        kind = right.radio("It's", kinds, index=kinds.index(guess["kind"]), format_func=actions.FIDELITY_KINDS.get,
+                           key=f"{row}_kind")
+        cap = None
+        if kind == "retirement":
+            cap = st.radio("Which kind?", caps, horizontal=True,
+                           index=caps.index(guess["cap"]) if guess["cap"] in caps else caps.index(None),
+                           format_func=actions.RETIREMENT_CAPS.get, key=f"{row}_cap")
+        ready = ready and bool(name.strip())
+        choices[label] = {"name": name, "kind": kind, "cap": cap}
+    if st.button("Save and import", type="primary", disabled=not ready, key=f"{prefix}_save"):
+        # Other files waiting on Fidelity accounts are imported again too, so no form is left
+        # asking about an account this one has just added.
+        waiting = [other for other in st.session_state.get("import_results", []) if other is not result
+                   and "path" in other and (other.get("unknown") == "fidelity" or other.get("skipped"))]
+        matched = {key for each in (result, *waiting) for key in each.get("matched", [])}
+        try:
+            outcome = actions.teach_fidelity(Path(result["path"]), choices, matched,
+                                             [Path(other["path"]) for other in waiting])
+        except (config.AccountsError, load.LoadError) as error:
+            st.error(str(error))
+        else:
+            finish_teaching(result, outcome, waiting)
+
+
 def teach_panel() -> None:
-    """Above the tabs, while an import has files no layout matches: a form for each, to teach it."""
+    """Above the tabs, while an import has files no layout matches, or Fidelity accounts none of
+    yours does: a form for each, to teach it."""
     pending = [result for result in st.session_state.get("import_results", []) if result.get("unknown")]
     if not pending:
         return
     st.subheader("Teach this file" if len(pending) == 1 else f"Teach these {len(pending)} files")
     st.caption("Once taught, files with the same layout import by themselves. Layouts are saved to "
                "data/formats.toml, and new accounts to data/accounts.toml.")
+    forms = {"ofx": teach_ofx, "fidelity": teach_fidelity}
     for result in pending:
         with st.expander(result["file"], expanded=True):
-            (teach_ofx if result["unknown"] == "ofx" else teach_csv)(result)
+            forms.get(result["unknown"], teach_csv)(result)
 
 
 def inflow_bars(frame) -> go.Figure:
@@ -1280,7 +1348,6 @@ def statement_table(lines: pd.DataFrame, period: dict, key: str) -> None:
         "Change": ["" if level == "section" else statements.accounting(change)
                    for level, change in zip(lines["level"], lines["change"])],
     })
-    figures = shown.columns[1:].tolist()
     styles = {"section": "font-weight: 600", "subtotal": "border-top: 1px solid #888780; font-weight: 600",
               "total": "border-top: 1px solid #888780; font-weight: 700"}
     levels = lines["level"].tolist()

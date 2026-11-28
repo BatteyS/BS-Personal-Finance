@@ -1,5 +1,6 @@
 """Tests for teaching the tracker a new file: reading it, guessing its columns, previewing it,
-adding an account, and saving a layout or an OFX match, then the page's form. All made up."""
+adding an account, and saving a layout, an OFX match or what a Fidelity file's accounts are, then
+the page's forms. All made up."""
 
 import shutil
 from contextlib import closing
@@ -11,6 +12,7 @@ import actions
 import config
 import db
 import formats
+import load
 
 CARD = """Transaction Date,Post Date,Description,Category,Type,Amount,Memo
 10/14/2026,10/15/2026,CORNER CAFE,Food & Drink,Sale,-12.50,
@@ -253,3 +255,370 @@ def test_an_unrelated_error_still_shows_as_one(tmp_path, monkeypatch):
     page.session_state["import_results"] = [unknown]
     page.run()
     assert page.exception and "NoneType" in page.exception[0].message
+
+
+# ---------------------------------------------------------------- Fidelity accounts that aren't yours yet
+
+FIDELITY_HEADER = ("Run Date,Account,Account Number,Action,Symbol,Description,Type,Quantity,Price ($),Commission ($),"
+                   "Fees ($),Accrued Interest ($),Amount ($),Cash Balance ($),Settlement Date")
+FIDELITY_HISTORY = "\r\n".join([
+    "",
+    FIDELITY_HEADER,
+    " 10/15/2026,ROTH IRA,X00000001,CONTRIBUTION CURRENT YEAR (Cash), ,No Description,Cash,0.000,,,,,625,0.00,",
+    " 10/15/2026,Cash Management (Individual),Z00000003,TRANSFERRED TO VS X00000001-1 (Cash), ,No Description,Cash,"
+    "0.000,,,,,-625,0.00,",
+    " 10/20/2026,Individual - TOD,Z00000002,DIVIDEND RECEIVED (Cash),VTI,VANGUARD TOTAL STOCK MARKET ETF,Cash,"
+    "0.000,,,,,12.5,0.00,",
+    " 10/22/2026,Health Savings Account,X00000004,CONTRIBUTION EMPLOYER (Cash), ,No Description,Cash,0.000,,,,,50,0.00,",
+    " 10/24/2026,WIDGETCO 401(K) PLAN,00004,CONTRIBUTION (Cash), ,No Description,Cash,0.000,,,,,400,0.00,",
+    "",
+    '"The data and information in this spreadsheet is provided to you solely for your use."',
+    "",
+])
+FIDELITY_LABELS = ["ROTH IRA", "Cash Management (Individual)", "Individual - TOD", "Health Savings Account",
+                   "WIDGETCO 401(K) PLAN"]
+
+
+def as_guessed(labels: list[str]) -> dict[str, dict]:
+    """A new account for each label, named as the file names it and of the kind the form first shows."""
+    return {label: {"name": label, **actions.fidelity_guess(label)} for label in labels}
+
+
+@pytest.mark.parametrize(("label", "kind", "cap"), [
+    ("ROTH IRA", "retirement", "roth"),
+    ("ROTH 401(K)", "retirement", "401k"),  # Roth deferrals count toward the 401(k) limit
+    ("WIDGETCO 401(K) PLAN", "retirement", "401k"),
+    ("Hospital 403(b)", "retirement", "401k"),
+    ("Rollover IRA", "retirement", None),
+    ("Traditional IRA", "retirement", None),
+    ("Health Savings Account", "hsa", "hsa"),
+    ("Cash Management (Individual)", "cash", None),
+    ("Individual - TOD", "brokerage", None),
+    ("Joint WROS", "brokerage", None),
+])
+def test_the_form_first_guesses_what_a_fidelity_account_is_from_its_name(label, kind, cap):
+    assert actions.fidelity_guess(label) == {"kind": kind, "cap": cap}
+
+
+@pytest.fixture
+def started_by_the_page(first_run):
+    """A setup after teaching the page a card first: an accounts.toml the page started, holding that
+    card and none of the example's Fidelity accounts."""
+    actions.add_account("Rewards Card", "credit", "chase")
+
+
+def test_a_page_started_setup_learns_its_fidelity_accounts(started_by_the_page, tmp_path):
+    path = write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY)
+    [unknown] = actions.import_files([path])
+    assert unknown["unknown"] == "fidelity" and unknown["labels"] == FIDELITY_LABELS and unknown["matched"] == []
+    assert stored() == []
+    [result] = actions.teach_fidelity(path, as_guessed(FIDELITY_LABELS))
+    assert result["rows_new"] == 5
+    assert {key: (spec["kind"], spec["cap_key"], spec.get("fidelity_names")) for key, spec in config.ACCOUNTS.items()} == {
+        "rewards_card": ("credit", None, None),
+        "roth_ira": ("retirement", "roth", ["ROTH IRA"]),
+        "cash_management_individual": ("cash", None, ["CASH MANAGEMENT (INDIVIDUAL)"]),
+        "individual_tod": ("brokerage", None, ["INDIVIDUAL - TOD"]),
+        "health_savings_account": ("hsa", "hsa", ["HEALTH SAVINGS ACCOUNT"]),
+        "widgetco_401_k_plan": ("retirement", "401k", ["WIDGETCO 401(K) PLAN"]),
+    }
+    # Paired as the example pairs them: cash, brokerage and the Roth, not the 401(k) or the HSA.
+    assert sorted(sorted(pair["accounts"]) for pair in config.TRANSFER_PAIRS) == [
+        ["cash_management_individual", "individual_tod"], ["cash_management_individual", "roth_ira"],
+        ["individual_tod", "roth_ira"]]
+    with closing(db.connect()) as connection:
+        categories = dict(connection.execute("SELECT account, category FROM transactions WHERE date = '2026-10-15'"))
+    assert categories == {"roth_ira": "retirement", "cash_management_individual": "transfer"}  # not spending
+    again = write(tmp_path, "Accounts_History (1).csv", FIDELITY_HISTORY)
+    assert actions.import_files([again])[0]["rows_duplicate"] == 5  # the next download just imports
+    text = (tmp_path / "accounts.toml").read_text()
+    assert '\n\n[[account]]\nkey = "individual_tod"\nname = "Individual - TOD"\ninstitution = "fidelity"\n' in text
+    assert "Z00000002" not in text  # never an account number
+
+
+BOFA = ("Date,Description,Amount,Running Bal.\n"
+        "10/16/2026,FID BKG SVC LLC MONEYLINE,-500.00,1500.00\n"
+        "10/17/2026,CORNER CAFE,-12.50,1487.50\n")
+ROLLOVER = " 10/16/2026,Rollover IRA,X00000009,DIVIDEND RECEIVED (Cash), ,No Description,Cash,0.000,,,,,3,0.00,"
+TO_BROKERAGE = (" 10/16/2026,Individual - TOD,Z00000002,TRANSFERRED FROM BANK (Cash), ,No Description,Cash,0.000,,,,,"
+                "500,0.00,")
+
+
+def with_rows(*rows: str) -> str:
+    """FIDELITY_HISTORY with more data rows after its own."""
+    lines = FIDELITY_HISTORY.split("\r\n")
+    return "\r\n".join([*lines[:7], *rows, *lines[7:]])
+
+
+def test_a_fresh_install_imports_fidelity_on_the_example_accounts_as_before(first_run, tmp_path):
+    [result] = actions.import_files([write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY)])
+    assert result["rows_new"] == 5 and not (tmp_path / "accounts.toml").exists()
+    assert {row[0] for row in stored()} == {"fidelity_roth", "fidelity_cash", "fidelity_brokerage", "fidelity_hsa",
+                                            "fidelity_401k"}
+
+
+def test_starting_accounts_toml_keeps_the_example_accounts_rows_were_filed_under(first_run, tmp_path):
+    """A fresh install imports Bank of America (always filed under bofa_checking), then a Fidelity
+    file with an account the example doesn't know. Teaching it starts accounts.toml, which keeps
+    bofa_checking and the Fidelity accounts the file's other rows matched, with the example's pairs
+    between them, so the move from the bank to the brokerage is still a transfer."""
+    actions.import_files([write(tmp_path, "stmt.csv", BOFA)])
+    path = write(tmp_path, "Accounts_History.csv", with_rows(ROLLOVER, TO_BROKERAGE))
+    [unknown] = actions.import_files([path])
+    assert unknown["labels"] == ["Rollover IRA"]
+    assert unknown["matched"] == ["fidelity_401k", "fidelity_brokerage", "fidelity_cash", "fidelity_hsa", "fidelity_roth"]
+    [result] = actions.teach_fidelity(path, as_guessed(["Rollover IRA"]), unknown["matched"])
+    assert result["rows_new"] == 7
+    assert list(config.ACCOUNTS) == ["fidelity_cash", "fidelity_brokerage", "fidelity_401k", "fidelity_roth",
+                                     "fidelity_hsa", "bofa_checking", "rollover_ira"]  # not amex: nothing filed there
+    assert config.ACCOUNTS["rollover_ira"] == {"institution": "fidelity", "kind": "retirement", "cap_key": None,
+                                               "name": "Rollover IRA", "fidelity_names": ["ROLLOVER IRA"]}
+    pairs = [sorted(pair["accounts"]) for pair in config.TRANSFER_PAIRS]
+    assert ["bofa_checking", "fidelity_brokerage"] in pairs and ["fidelity_cash", "rollover_ira"] in pairs
+    assert ["bofa_checking", "amex"] not in pairs
+    with closing(db.connect()) as connection:
+        moved = connection.execute("SELECT account, category FROM transactions WHERE date = '2026-10-16'"
+                                   " AND abs(amount) = 500 ORDER BY account").fetchall()
+    assert moved == [("bofa_checking", "transfer"), ("fidelity_brokerage", "transfer")]
+
+
+def test_a_first_account_keeps_the_example_accounts_rows_were_filed_under(first_run, tmp_path):
+    actions.import_files([write(tmp_path, "stmt.csv", BOFA)])
+    actions.add_account("Rewards Card", "credit", "chase")
+    assert list(config.ACCOUNTS) == ["bofa_checking", "rewards_card"]
+
+
+def test_rows_filed_under_an_example_account_before_are_found_again(first_run, tmp_path, monkeypatch):
+    """A setup from before the page kept them: Fidelity was imported on the example accounts, then
+    teaching a card started an accounts.toml without them. The form offers each example account
+    whose rows those were, and choosing it brings them back under its key, with nothing counted twice."""
+    actions.import_files([write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY)])
+    (tmp_path / "accounts.toml").write_text(actions.FIRST_ACCOUNTS + actions.account_block(
+        {"key": "rewards_card", "name": "Rewards Card", "institution": "chase", "kind": "credit"}))
+    config.reload_accounts()
+    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
+    path = write(tmp_path, "Accounts_History (1).csv", FIDELITY_HISTORY)
+    [unknown] = actions.import_files([path])
+    assert unknown["labels"] == FIDELITY_LABELS
+    earlier = {label: actions.unclaimed_match(label) for label in FIDELITY_LABELS}
+    assert earlier == {"ROTH IRA": "fidelity_roth", "Cash Management (Individual)": "fidelity_cash",
+                       "Individual - TOD": "fidelity_brokerage", "Health Savings Account": "fidelity_hsa",
+                       "WIDGETCO 401(K) PLAN": "fidelity_401k"}
+    [result] = actions.teach_fidelity(path, {label: {"key": key} for label, key in earlier.items()})
+    assert (result["rows_new"], result["rows_duplicate"]) == (0, 5)
+    brokerage = config.ACCOUNTS["fidelity_brokerage"]  # found by its whole name now, not the example's INDIVIDUAL
+    assert brokerage["fidelity_names"] == ["INDIVIDUAL - TOD"] and "fidelity_label" not in brokerage
+    assert config.ACCOUNTS["fidelity_401k"]["cap_key"] == "401k"
+    assert actions.unclaimed_accounts() == {}
+
+
+def test_an_account_fidelity_renamed_keeps_its_key_and_its_old_name(tmp_path):
+    text = FIDELITY_HISTORY.replace("Individual - TOD", "Joint Account").replace("Cash Management (Individual)",
+                                                                                  "Cash Management")
+    path = write(tmp_path, "Accounts_History.csv", text)
+    [unknown] = actions.import_files([path])
+    assert unknown["labels"] == ["Joint Account", "WIDGETCO 401(K) PLAN"]
+    assert unknown["matched"] == ["fidelity_cash", "fidelity_hsa", "fidelity_roth"]
+    before = (tmp_path / "accounts.toml").read_text()
+    actions.teach_fidelity(path, {"Joint Account": {"key": "fidelity_household"},
+                                  "WIDGETCO 401(K) PLAN": {"name": "New job 401(k)", "kind": "retirement", "cap": "401k"}})
+    after = (tmp_path / "accounts.toml").read_text()
+    assert after.startswith(before.replace('fidelity_label = "JOINT WROS"',
+                                           'fidelity_label = "JOINT WROS"\nfidelity_names = ["JOINT ACCOUNT"]').rstrip("\n"))
+    assert "# rollovers between the plans" in after  # comments and layout kept
+    household = config.ACCOUNTS["fidelity_household"]
+    assert (household["fidelity_label"], household["fidelity_names"]) == ("JOINT WROS", ["JOINT ACCOUNT"])
+    assert config.ACCOUNTS["new_job_401_k"]["cap_key"] == "401k"
+    assert not [pair for pair in config.TRANSFER_PAIRS if "new_job_401_k" in pair["accounts"]]  # payroll pays a 401(k)
+    assert ("fidelity_household", "2026-10-20", 12.5) in [row[:3] for row in stored()]
+    # An older download, under the old name, still goes to the same account and adds nothing twice.
+    older = write(tmp_path, "older.csv", FIDELITY_HISTORY.replace("Individual - TOD", "Joint WROS"))
+    assert load.match_fidelity_label("Joint WROS") == "fidelity_household"
+    assert actions.import_files([older])[0]["rows_new"] == 0
+    assert [row[0] for row in stored() if row[2] == 12.5] == ["fidelity_household"]  # once, on the same account
+
+
+@pytest.mark.parametrize(("choices", "message"), [
+    ({"Joint Account": {"key": "fidelity_roth"}, "Other": {"key": "fidelity_roth"}}, "can't both be the same one"),
+    ({"Joint Account": {"key": "bofa_checking"}}, "isn't one of your Fidelity accounts"),
+    ({"Joint Account": {"name": "  ", "kind": "brokerage", "cap": None}}, "needs a name"),
+    ({"Joint Account": {"name": "Joint", "kind": "credit", "cap": None}}, "A Fidelity account is one of"),
+    ({"Joint Account": {"name": "Joint", "kind": "retirement", "cap": "hsa"}}, "cap is 401k, roth or none"),
+])
+def test_a_bad_answer_changes_nothing(tmp_path, choices, message):
+    path = write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY.replace("Individual - TOD", "Joint Account"))
+    before = (tmp_path / "accounts.toml").read_text()
+    with pytest.raises(config.AccountsError, match=message):
+        actions.teach_fidelity(path, choices)
+    assert (tmp_path / "accounts.toml").read_text() == before and stored() == []
+
+
+def test_two_names_for_one_fidelity_account_are_refused(tmp_path):
+    path = write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY.replace("Individual - TOD", "Joint Account"))
+    with pytest.raises(config.AccountsError, match="the same name at Fidelity"):
+        actions.teach_fidelity(path, {"Joint Account": {"name": "A", "kind": "cash", "cap": None},
+                                      "JOINT  account": {"name": "B", "kind": "cash", "cap": None}})
+
+
+def test_an_answer_another_form_already_gave_adds_nothing(started_by_the_page, tmp_path):
+    """Two downloads naming the same accounts, taught one after the other: the second form's answers
+    are for accounts the first just added, so they're passed over rather than added twice."""
+    first, second = (write(tmp_path, name, FIDELITY_HISTORY) for name in ("Oct.csv", "Sep.csv"))
+    actions.teach_fidelity(first, as_guessed(FIDELITY_LABELS))
+    accounts = dict(config.ACCOUNTS)
+    [result] = actions.teach_fidelity(second, as_guessed(FIDELITY_LABELS))
+    assert config.ACCOUNTS == accounts and result["rows_duplicate"] == 5
+
+
+DIVIDEND = " 10/20/2026,{},Z00000002,DIVIDEND RECEIVED (Cash), ,No Description,Cash,0.000,,,,,1,0.00,"
+
+
+def history(*rows: str) -> str:
+    """A Fidelity history download holding just these rows."""
+    return "\r\n".join(["", FIDELITY_HEADER, *rows, "", FIDELITY_HISTORY.split("\r\n")[-2], ""])
+
+
+def test_an_account_learned_by_its_whole_name_does_not_swallow_a_later_one(started_by_the_page, tmp_path):
+    actions.teach_fidelity(write(tmp_path, "first.csv", history(DIVIDEND.format("Individual"))), as_guessed(["Individual"]))
+    later = history(DIVIDEND.format("Individual"), DIVIDEND.format("Cash Management (Individual)"))
+    [unknown] = actions.import_files([write(tmp_path, "later.csv", later)])
+    assert unknown["labels"] == ["Cash Management (Individual)"] and unknown["matched"] == ["individual"]
+
+
+def test_a_tie_between_fidelity_labels_is_still_an_error_not_a_form(tmp_path, monkeypatch):
+    monkeypatch.setitem(config.ACCOUNTS["fidelity_cash"], "fidelity_label", "ROTH IRA")
+    [result] = actions.import_files([write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY)])
+    assert "unknown" not in result and "equally well" in result["error"]
+
+
+def test_the_page_asks_what_each_fidelity_account_is(started_by_the_page, tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    [unknown] = actions.import_files([write(tmp_path, "20261127-090000_Accounts_History.csv", FIDELITY_HISTORY)])
+    prefix = f"fidelity_{unknown['file']}"
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = [unknown]
+    page.run()
+    assert not page.exception
+    assert page.subheader[0].value == "Teach this file"
+    assert any("Fidelity accounts not among yours yet" in warning.value for warning in page.warning)
+    row = {label: f"{prefix}_{load.normalize(label)}" for label in FIDELITY_LABELS}
+    assert page.selectbox(key=f"{row['Individual - TOD']}_account").options == ["A new account…"]  # none at Fidelity
+    assert [page.radio(key=f"{row[label]}_kind").value for label in FIDELITY_LABELS] == [
+        "retirement", "cash", "brokerage", "hsa", "retirement"]
+    assert page.radio(key=f"{row['ROTH IRA']}_cap").value == "roth"
+    assert page.radio(key=f"{row['WIDGETCO 401(K) PLAN']}_cap").value == "401k"
+    page.text_input(key=f"{row['Individual - TOD']}_name").set_value("Brokerage").run()
+    page.button(key=f"{prefix}_save").click().run()
+    assert not page.exception
+    assert [error.value for error in page.error if "pace" not in error.value] == []  # the month's verdict may be red
+    assert config.ACCOUNTS["brokerage"]["fidelity_names"] == ["INDIVIDUAL - TOD"]
+    assert len(stored()) == 5
+    assert not [heading for heading in page.subheader if heading.value.startswith("Teach")]
+
+
+def test_saving_one_fidelity_form_imports_the_other_files_waiting_on_the_same_accounts(started_by_the_page, tmp_path):
+    """Two downloads and a positions file in one upload, all naming accounts that aren't yours yet.
+    Answering the first form imports the others too, so no stale form is left to add them twice."""
+    from streamlit.testing.v1 import AppTest
+
+    files = [write(tmp_path, "Oct.csv", FIDELITY_HISTORY), write(tmp_path, "Sep.csv", FIDELITY_HISTORY),
+             write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv", POSITIONS)]
+    results = actions.import_files(files)
+    assert [result.get("unknown") for result in results] == ["fidelity", "fidelity", None]
+    assert results[2]["skipped"] == ["Individual - TOD", "Kids Savings"]
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = results
+    page.run()
+    assert page.subheader[0].value == "Teach these 2 files"
+    page.button(key="fidelity_Oct.csv_save").click().run()
+    assert not page.exception
+    assert not [heading for heading in page.subheader if heading.value.startswith("Teach")]
+    after = page.session_state["import_results"]
+    assert [(result["file"], result.get("rows_new"), result.get("skipped")) for result in after] == [
+        ("Oct.csv", 5, None), ("Sep.csv", 0, None), ("Portfolio_Positions_Nov-02-2026.csv", 1, ["Kids Savings"])]
+    assert [key for key, spec in config.ACCOUNTS.items() if "INDIVIDUAL - TOD" in spec.get("fidelity_names", [])] == [
+        "individual_tod"]
+
+
+def test_an_answer_stays_with_its_account_when_another_form_shortens_the_list(started_by_the_page, tmp_path):
+    """Oct names Rollover IRA and Kids Savings, Sep only Rollover IRA. Saving Sep's form adds Rollover
+    IRA, so Oct's form then asks only about Kids Savings, and shows what it shows for Kids Savings,
+    not what was on the row above it."""
+    from streamlit.testing.v1 import AppTest
+
+    oct_file = write(tmp_path, "Oct.csv", history(DIVIDEND.format("Rollover IRA"), DIVIDEND.format("Kids Savings")))
+    sep_file = write(tmp_path, "Sep.csv", history(DIVIDEND.format("Rollover IRA")))
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = actions.import_files([oct_file, sep_file])
+    page.run()
+    page.text_input(key="fidelity_Oct.csv_KIDS SAVINGS_name").set_value("College fund").run()
+    page.button(key="fidelity_Sep.csv_save").click().run()
+    assert not page.exception
+    assert [result.get("labels") for result in page.session_state["import_results"]] == [None, ["Kids Savings"]]
+    assert page.text_input(key="fidelity_Oct.csv_KIDS SAVINGS_name").value == "College fund"
+    assert page.radio(key="fidelity_Oct.csv_KIDS SAVINGS_kind").value == "brokerage"
+    page.button(key="fidelity_Oct.csv_save").click().run()
+    assert config.ACCOUNTS["college_fund"]["fidelity_names"] == ["KIDS SAVINGS"]
+    assert config.ACCOUNTS["rollover_ira"]["cap_key"] is None
+
+
+def test_a_fresh_install_keeps_what_every_waiting_file_matched(first_run, tmp_path):
+    """Two downloads on a fresh install, each with one account the example doesn't know and one it
+    does. Starting accounts.toml from the first form keeps the example accounts both matched, so
+    the second imports without asking again."""
+    from streamlit.testing.v1 import AppTest
+
+    oct_file = write(tmp_path, "Oct.csv", history(DIVIDEND.format("Rollover IRA"), DIVIDEND.format("Individual - TOD")))
+    sep_file = write(tmp_path, "Sep.csv", history(DIVIDEND.format("Rollover IRA"), DIVIDEND.format("ROTH IRA")))
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = actions.import_files([oct_file, sep_file])
+    page.run()
+    page.button(key="fidelity_Oct.csv_save").click().run()
+    assert not page.exception
+    assert not [result for result in page.session_state["import_results"] if result.get("unknown")]
+    assert list(config.ACCOUNTS) == ["fidelity_brokerage", "fidelity_roth", "rollover_ira"]
+
+
+POSITIONS = "\r\n".join([
+    "Account Number,Account Name,Symbol,Description,Quantity,Last Price,Current Value,Cost Basis Total",
+    'Z00000002,Individual - TOD,FXAIX,FIDELITY 500 INDEX FUND,10,$250.00,"$2,500.00","$2,000.00",',
+    "Z00000009,Kids Savings,SPAXX**,HELD IN MONEY MARKET,,,$300.00,,",
+    "",
+    '"Date downloaded Nov-07-2026 at 1:42 a.m ET"',
+    "",
+])
+
+
+def test_a_skipped_account_written_two_ways_is_named_once(tmp_path):
+    doubled = POSITIONS.replace(
+        "Z00000009,Kids Savings,SPAXX**,HELD IN MONEY MARKET,,,$300.00,,",
+        "Z00000009,Kids Savings,SPAXX**,HELD IN MONEY MARKET,,,$300.00,,\r\n"
+        "Z00000009,KIDS  savings,FXAIX,FIDELITY 500 INDEX FUND,1,$250.00,$250.00,$200.00,")
+    [result] = actions.import_files([write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv", doubled)])
+    assert result["skipped"] == ["Kids Savings"]
+
+
+def test_accounts_a_positions_file_skipped_can_be_added_from_the_sidebar(tmp_path):
+    from streamlit.testing.v1 import AppTest
+
+    [result] = actions.import_files([write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv", POSITIONS)])
+    assert (result["skipped"], result["matched"]) == (["Kids Savings"], ["fidelity_brokerage"])
+    prefix = f"fidelity_{result['file']}"
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = [result]
+    page.run()
+    assert not page.exception
+    assert not [heading for heading in page.subheader if heading.value.startswith("Teach")]  # only when asked
+    page.button(key=f"add_{result['file']}").click().run()
+    assert page.subheader[0].value == "Teach this file"
+    options = page.selectbox(key=f"{prefix}_KIDS SAVINGS_account").options
+    assert "Joint, which Fidelity now calls this" in options
+    assert "Individual, which Fidelity now calls this" not in options  # the file has it under its own name
+    page.radio(key=f"{prefix}_KIDS SAVINGS_kind").set_value("cash").run()
+    page.button(key=f"{prefix}_save").click().run()
+    assert not page.exception and not page.error
+    assert config.ACCOUNTS["kids_savings"]["kind"] == "cash"
+    with closing(db.connect()) as connection:
+        readings = connection.execute("SELECT account, as_of, balance FROM balances ORDER BY account").fetchall()
+    assert readings == [("fidelity_brokerage", "2026-11-02", 2500.0), ("kids_savings", "2026-11-02", 300.0)]

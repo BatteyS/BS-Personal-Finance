@@ -56,14 +56,19 @@ class LoadError(Exception):
 
 
 class UnknownLayout(LoadError):
-    """A file the tracker hasn't been taught: a CSV whose header matches no layout ("csv"), or an
+    """A file the tracker hasn't been taught: a CSV whose header matches no layout ("csv"), an
     OFX file whose account matches none of yours ("ofx", with the account number's last four
-    digits). The page offers to teach it."""
+    digits), or a Fidelity file naming accounts none of your fidelity_labels match ("fidelity",
+    with those Account names and the keys of the accounts the file's other rows matched). The page
+    offers to teach it."""
 
-    def __init__(self, message: str, kind: str, account_ends: str = ""):
+    def __init__(self, message: str, kind: str, account_ends: str = "", labels: list[str] | None = None,
+                 matched: list[str] | None = None):
         super().__init__(message)
         self.kind = kind
         self.account_ends = account_ends
+        self.labels = labels or []
+        self.matched = matched or []
 
 
 def normalize(text: str) -> str:
@@ -214,9 +219,7 @@ def bofa_readings(rows: list[list[str]], header_index: int) -> list[dict]:
     if not dated:
         return []
     newest_first = dated[0][0] > dated[-1][0]
-    by_day: dict[str, float] = {}
-    for day, balance in (reversed(dated) if newest_first else dated):
-        by_day[day] = balance  # in posting order, the day's last balance wins
+    by_day = dict(reversed(dated) if newest_first else dated)  # in posting order, the day's last balance wins
     return [{"account": "bofa_checking", "as_of": day, "balance": balance + 0.0} for day, balance in by_day.items()]
 
 
@@ -230,21 +233,26 @@ def parse_amex(rows: list[list[str]], header_index: int) -> list[dict]:
     return parsed
 
 
-def match_fidelity_label(label: str) -> str | None:
-    """The ACCOUNTS key whose fidelity_label appears in a Fidelity Account cell, or None when none does.
+def match_length(spec: dict, text: str) -> int:
+    """How much of an Account cell (normalized) an account matches: all of it when the cell is one
+    of its fidelity_names (the names the page learned it by), its fidelity_label's length when that
+    appears anywhere in the cell, else 0."""
+    if text in (normalize(name) for name in spec.get("fidelity_names", [])):
+        return len(text)
+    label = normalize(spec.get("fidelity_label", ""))
+    return len(label) if label and label in text else 0
 
-    When several labels appear, the longest wins: CASH MANAGEMENT beats INDIVIDUAL for
-    "Cash Management (Individual)". A tie raises LoadError.
+
+def match_fidelity_label(label: str) -> str | None:
+    """The ACCOUNTS key that a Fidelity Account cell belongs to, or None when no account matches it.
+
+    When several match, the longest match wins: CASH MANAGEMENT beats INDIVIDUAL for
+    "Cash Management (Individual)", and a name in fidelity_names, being the whole cell, beats any
+    label. A tie raises LoadError.
     """
     text = normalize(label)
-    matches = sorted(
-        (
-            (len(normalize(spec["fidelity_label"])), key)
-            for key, spec in config.ACCOUNTS.items()
-            if spec.get("fidelity_label") and normalize(spec["fidelity_label"]) in text
-        ),
-        reverse=True,
-    )
+    lengths = {key: match_length(spec, text) for key, spec in config.ACCOUNTS.items()}
+    matches = sorted(((length, key) for key, length in lengths.items() if length), reverse=True)
     if not matches:
         return None
     if len(matches) > 1 and matches[0][0] == matches[1][0]:
@@ -252,29 +260,39 @@ def match_fidelity_label(label: str) -> str | None:
     return matches[0][1]
 
 
-def fidelity_account(label: str) -> str:
-    """The ACCOUNTS key for a Fidelity Account cell; no match raises LoadError."""
-    account = match_fidelity_label(label)
-    if account is None:
-        raise LoadError(f"the Fidelity account {label.strip()!r} matches no fidelity_label in accounts.toml")
-    return account
-
-
 def parse_fidelity(rows: list[list[str]], header_index: int) -> list[dict]:
     """Fidelity. One file holds several accounts, told apart by the Account column. A row's text
-    is its Action, followed by its Description when that says more than "No Description"."""
+    is its Action, followed by its Description when that says more than "No Description".
+
+    Accounts that none of your fidelity_labels match stop the file with UnknownLayout, naming every
+    one of them (once each, as the file first writes it), so the page can ask what they all are at
+    once."""
     columns = column_positions(rows[header_index])
-    parsed = []
+    parsed, unknown, matched = [], {}, set()
     for number, row, amount in data_rows(rows, header_index, columns["run date"], columns["amount"]):
+        label = cell(row, columns["account"]).strip()
+        if not label:
+            raise LoadError(f"row {number}: its Account is empty")
         try:
-            account = fidelity_account(cell(row, columns["account"]))
+            account = match_fidelity_label(label)
         except LoadError as error:
             raise LoadError(f"row {number}: {error}") from None
+        if account is None:
+            unknown.setdefault(normalize(label), label)
+            continue
+        matched.add(account)
         description = cell(row, columns["action"]).strip()
         extra = cell(row, columns["description"]).strip() if "description" in columns else ""
         if extra and normalize(extra) != "NO DESCRIPTION":
             description = f"{description} {extra}"
         parsed.append(transaction(account, cell(row, columns["run date"]), amount, description))
+    if unknown:
+        labels = list(unknown.values())
+        names = ", ".join(repr(label) for label in labels)
+        raise UnknownLayout(
+            f"the Fidelity account{'s' * (len(labels) > 1)} {names} {'is' if len(labels) == 1 else 'are'}n't among "
+            "your accounts yet: say what each is on the page, or add it to accounts.toml with its fidelity_label",
+            "fidelity", labels=labels, matched=sorted(matched))
     return parsed
 
 
@@ -307,7 +325,7 @@ def parse_positions(rows: list[list[str]], header_index: int) -> tuple[list[dict
         read += 1
         account = match_fidelity_label(label)
         if account is None:
-            if label not in skipped:
+            if normalize(label) not in {normalize(name) for name in skipped}:  # once each, as first written
                 skipped.append(label)
             continue
         cost_basis = parse_number(text(row, "cost basis total"))
@@ -487,6 +505,8 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
                 holding["as_of"] = as_of
             readings = holding_readings(holdings)
             extra = {"as_of": as_of, "accounts": len(readings), "skipped": skipped}
+            if skipped:  # so the page can add them and import the file again
+                extra |= {"path": str(path), "matched": sorted({holding["account"] for holding in holdings})}
         else:
             transactions = PARSERS[institution](rows, header_index)
             if institution == "bofa":
@@ -531,7 +551,8 @@ def load_files(paths: list[Path], db_path: Path | None = None) -> list[dict]:
                 results.append(load_file(path, connection, imported_at, known))
             except UnknownLayout as error:
                 results.append({"file": path.name, "error": str(error), "unknown": error.kind,
-                                "account_ends": error.account_ends, "path": str(path)})
+                                "account_ends": error.account_ends, "labels": error.labels,
+                                "matched": error.matched, "path": str(path)})
             except LoadError as error:
                 results.append({"file": path.name, "error": str(error)})
     finally:

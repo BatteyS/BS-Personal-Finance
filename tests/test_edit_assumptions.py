@@ -11,7 +11,7 @@ import pytest
 import actions
 import budget
 import config
-from test_budget import BUDGET, LINES, budget_file
+from test_budget import budget_file
 
 HERE = Path(__file__).resolve().parent
 EXAMPLE = budget.BUDGET_EXAMPLE.read_text(encoding="utf-8")

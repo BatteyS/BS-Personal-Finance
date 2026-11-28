@@ -146,7 +146,7 @@ def test_the_day_falls_back_to_the_footer_then_to_the_import_day(tmp_path):
 
 
 def test_a_positions_file_is_told_from_the_history_file():
-    assert load.detect_institution(set(load.header_name(cell) for cell in POSITIONS_HEADER.split(","))) == "fidelity positions"
+    assert load.detect_institution({load.header_name(cell) for cell in POSITIONS_HEADER.split(",")}) == "fidelity positions"
     assert load.detect_institution({"run date", "account", "account number", "action", "amount"}) == "fidelity"
 
 
