@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 import actions
@@ -86,7 +87,7 @@ def positions(rows: list[str] = HOLDINGS) -> str:
 
 def write(folder: Path, name: str, text: str) -> Path:
     path = folder / name
-    path.write_text(text, newline="")
+    path.write_text(text, newline="", encoding="utf-8")
     return path
 
 
@@ -169,7 +170,7 @@ def test_shares_and_prices_keep_their_precision_and_unknowns_are_none(text, numb
 
 
 def test_an_ofx_investment_statement_brings_its_positions_its_cash_and_a_reading(tmp_path):
-    config.FORMATS_PATH.write_text(OFX_MATCH)
+    config.FORMATS_PATH.write_text(OFX_MATCH, encoding="utf-8")
     db_path = tmp_path / "finance.db"
     [result] = load.load_files([write(tmp_path, "brokerage.qfx", INVESTMENT_OFX)], db_path)
     assert (result["institution"], result["rows_read"], result["as_of"], result["accounts"]) == ("ofx", 1, "2026-11-02", 1)
@@ -185,7 +186,7 @@ def test_an_ofx_investment_statement_brings_its_positions_its_cash_and_a_reading
 
 
 def test_an_xml_position_not_named_in_the_file_goes_by_its_security_id(tmp_path):
-    config.FORMATS_PATH.write_text(OFX_MATCH)
+    config.FORMATS_PATH.write_text(OFX_MATCH, encoding="utf-8")
     db_path = tmp_path / "finance.db"
     load.load_files([write(tmp_path, "brokerage.ofx", XML_INVESTMENT_OFX)], db_path)
     assert stored_holdings(db_path, "other_brokerage") == [
@@ -194,7 +195,7 @@ def test_an_xml_position_not_named_in_the_file_goes_by_its_security_id(tmp_path)
 
 
 def test_an_ofx_statement_without_a_position_list_records_no_reading(tmp_path):
-    config.FORMATS_PATH.write_text(OFX_MATCH)
+    config.FORMATS_PATH.write_text(OFX_MATCH, encoding="utf-8")
     db_path = tmp_path / "finance.db"
     start, end = INVESTMENT_OFX.index("<INVPOSLIST>"), INVESTMENT_OFX.index("</INVBAL>") + len("</INVBAL>")
     [result] = load.load_files([write(tmp_path, "activity.qfx", INVESTMENT_OFX[:start] + INVESTMENT_OFX[end:])], db_path)
@@ -203,7 +204,7 @@ def test_an_ofx_statement_without_a_position_list_records_no_reading(tmp_path):
 
 
 def test_an_account_holding_nothing_reads_zero(tmp_path):
-    config.FORMATS_PATH.write_text(OFX_MATCH)
+    config.FORMATS_PATH.write_text(OFX_MATCH, encoding="utf-8")
     db_path = tmp_path / "finance.db"
     start, end = INVESTMENT_OFX.index("<POSMF>"), INVESTMENT_OFX.index("</INVBAL>")
     empty = INVESTMENT_OFX[:start] + "</INVPOSLIST><INVBAL><AVAILCASH>0.00" + INVESTMENT_OFX[end:]
@@ -248,10 +249,13 @@ def test_an_estimated_balance_has_no_holdings(tmp_path):
     with closing(sqlite3.connect(db_path)) as connection, connection:  # Fidelity history reaching back to October
         connection.execute("INSERT INTO transactions (id, account, date, amount, description, category, month, imported_at)"
                            " VALUES ('a', 'fidelity_brokerage', '2026-10-03', 100.0, 'DIVIDEND', 'investment', '2026-10', 'test')")
-    worth = queries.net_worth(date(2026, 11, 25), db_path)
-    accounts = worth["accounts"].set_index("key")
-    assert accounts.loc[["fidelity_brokerage", "fidelity_401k"], "estimated"].all()  # a month before the reading
-    assert queries.holdings(worth["accounts"], db_path).empty
+    _, balances = queries.month_end_balances(date(2026, 11, 25), db_path)
+    october = pd.DataFrame([{"key": key, "kind": config.ACCOUNTS[key]["kind"], **by_month["2026-10"]}
+                            for key, by_month in balances.items() if "2026-10" in by_month])
+    assert october.set_index("key").loc[["fidelity_brokerage", "fidelity_401k"], "estimated"].all()  # before the reading
+    assert queries.holdings(october, db_path).empty
+    today = queries.net_worth(date(2026, 11, 25), db_path)["accounts"]  # the reading itself, as today's point
+    assert set(queries.holdings(today, db_path)["key"]) == {"fidelity_brokerage", "fidelity_401k"}
 
 
 def test_no_balances_means_no_holdings(tmp_path):

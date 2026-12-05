@@ -12,7 +12,9 @@ closes, so the launcher watches the page's open connections (each tab holds one)
 page once it has had none for twenty minutes. It takes the first free port from 8501 up, and a
 page this copy already started is opened rather than started twice, even while it's still
 starting. What it prints goes to %LOCALAPPDATA%\\Personal Finance\\Personal Finance.log. When it
-can't start, it exits 1 and says why in a message box (on stderr, from a terminal).
+can't start, it exits 1 and says why in a message box (on stderr, from a terminal). After a move
+to a server, server.url in the data folder holds the page's address there, and this opens that
+instead (README, On a server).
 
 It needs only the standard library: the page runs through `uv run`, which brings the packages up
 to date first, as on the Mac. --after SECONDS waits that long first; the page's restart after an
@@ -171,14 +173,14 @@ def answers(port: int, timeout: float = 2) -> bool:
 def recorded() -> tuple[int, int] | None:
     """The pid and port in .page.pid, or None without a record."""
     try:
-        pid, port = PIDFILE.read_text().split()[:2]
+        pid, port = PIDFILE.read_text(encoding="utf-8").split()[:2]
         return int(pid), int(port)
     except (OSError, ValueError):
         return None
 
 
 def record(pid: int, port: int) -> None:
-    PIDFILE.write_text(f"{pid} {port}\n")
+    PIDFILE.write_text(f"{pid} {port}\n", encoding="utf-8")
 
 
 def forget() -> None:
@@ -361,8 +363,7 @@ def start_on(port: int, env: dict[str, str]) -> None:
     wait_for(port)
 
 
-def open_page(port: int) -> None:
-    url = f"http://localhost:{port}/"
+def open_url(url: str, failed: str) -> None:
     if os.environ.get("PF_NO_BROWSER"):  # for tests, and the page's restart, whose tab is open
         print(url, flush=True)
         return
@@ -372,7 +373,27 @@ def open_page(port: int) -> None:
         elif not webbrowser.open(url):
             raise OSError
     except OSError:
-        fail(f"The page is running, but no browser opened. Open {url} in yours.")
+        fail(f"{failed} Open {url} in yours.")
+
+
+def open_page(port: int) -> None:
+    open_url(f"http://localhost:{port}/", "The page is running, but no browser opened.")
+
+
+def server_address() -> str | None:
+    """After a move to a server (README, On a server), the page's address there, which
+    server.url in the data folder holds; None while the page runs on this PC."""
+    moved = Path(os.environ.get("FINANCE_DATA_DIR") or ROOT / "data") / "server.url"
+    try:
+        lines = moved.read_text(encoding="utf-8-sig").split()
+    except OSError:
+        return None
+    if not lines:
+        return None
+    if not lines[0].startswith("https://") or lines[0] == "https://":
+        fail(f"{moved} should hold the page's address on your server, starting https://. "
+             "Fix it, or delete it to use the page on this PC again.")
+    return lines[0]
 
 
 def stop_page() -> None:
@@ -393,6 +414,10 @@ def launch(argv: list[str]) -> int:
     if args[:1] == ["--after"] and len(args) >= 2:
         time.sleep(float(args[1]))
         args = args[2:]
+    moved = None if args else server_address()
+    if moved:
+        open_url(moved, "No browser opened.")
+        return 0
     env = environment()
     uv = shutil.which("uv", path=env["PATH"])
     if not uv:

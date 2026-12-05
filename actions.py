@@ -8,11 +8,15 @@ dashboard.py calls these; they write files and the database, and compute nothing
 from __future__ import annotations
 
 import csv
+import functools
 import io
+import os
+import threading
+import time
 import tomllib
 from collections import Counter
 from collections.abc import Iterable
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date, datetime
 from pathlib import Path
 
@@ -26,6 +30,7 @@ import config
 import db
 import formats
 import load
+import receipts
 from load import normalize
 
 # The kinds an account added on the page can be, with how the form words each.
@@ -60,6 +65,16 @@ FIRST_BUDGET = """# Your budget, started on the page from budget.example.toml, s
 """
 
 
+# Streamlit serves every tab from one process, so this keeps two tabs' saves to rules.csv or
+# categories.toml from reading the same old file and the later one dropping the earlier's change.
+WRITE_LOCK = threading.RLock()
+
+
+def trial_path(path: Path) -> Path:
+    """A trial file beside path that no other writer uses at the same moment."""
+    return path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.new")
+
+
 def save_upload(name: str, data: bytes, now: datetime | None = None, exports_dir: Path | None = None) -> Path:
     """Keep an uploaded export as EXPORTS_DIR/YYYYMMDD-HHMMSS_<name>, so a bank's reused download
     name never overwrites last month's file. Only the file name from the browser is used."""
@@ -82,6 +97,7 @@ def rerun_rules() -> Counter[str]:
     categorize.RulesError naming the problem, and then changes nothing."""
     config.reload_categories()
     rules = categorize.read_rules(categorize.ensure_rules_file())
+    receipts.ensure_item_rules_file()  # item_rules.csv is read by the rebuild, and a problem in it is listed there
     with closing(db.connect()) as connection:
         return categorize.categorize(connection, rules)
 
@@ -92,7 +108,11 @@ def import_files(paths: list[Path]) -> list[dict]:
     If rules.csv or categories.toml can't be read, the files stay loaded (their new rows show as
     uncategorized) and the error is added as one more result.
     """
-    results = load.load_files(paths)
+    return recategorize_after(load.load_files(paths))
+
+
+def recategorize_after(results: list[dict]) -> list[dict]:
+    """Re-run the rules after a load, adding a rules.csv or categories.toml problem to the results."""
     try:
         rerun_rules()
     except (categorize.RulesError, config.CategoriesError) as error:
@@ -101,28 +121,273 @@ def import_files(paths: list[Path]) -> list[dict]:
     return results
 
 
-def add_rule(pattern: str, category: str, match: str = "contains", rules_path: Path | None = None,
-             examples: list[str] | None = None) -> None:
-    """Append one rule to rules.csv. The whole file is checked first, so a bad rule raises
-    categorize.RulesError and the file is left as it was. With examples (the descriptions the rule is
-    meant for), a rule that matches none of them is refused the same way."""
-    path = categorize.ensure_rules_file(rules_path)
-    line = io.StringIO()
-    csv.writer(line, lineterminator="\n").writerow([pattern.strip(), category, match])
-    current = path.read_text(encoding="utf-8-sig")
-    if current and not current.endswith("\n"):
-        current += "\n"
-    trial = path.with_name(path.name + ".new")
-    trial.write_text(current + line.getvalue(), encoding="utf-8")
+# ---------------------------------------------------------------- the inbox
+
+# What the inbox picks up: the uploader's file types.
+INBOX_SUFFIXES = {".csv", ".ofx", ".qfx", ".zip"}  # a zip is an Amazon order history
+# A file changed this recently may still be downloading or copying; it waits for the next check.
+INBOX_SETTLE_SECONDS = 5
+# A lock older than this was left by an import that died; it is taken over.
+INBOX_LOCK_SECONDS = 600
+LOCK_NAME = ".importing"
+HELD = "held"  # files the page couldn't import by itself, each with <name>.why.txt beside it
+
+
+def changed_at(status: os.stat_result, moment: float) -> float:
+    """When a file was last written, as far as the inbox can tell: the later of its modified time,
+    which a copy may carry over from the original (so a file still copying can look old), and its
+    change time, which the file system sets itself as it is written (on Windows, when it was made).
+    A time more than a minute ahead of this clock is from another machine's clock, and is passed over."""
+    times = [stamp for stamp in (status.st_mtime, status.st_ctime) if stamp <= moment + 60]
+    return max(times, default=moment - INBOX_SETTLE_SECONDS)
+
+
+def inbox_files(inbox: Path | None = None, now: float | None = None, settled: Iterable[str] = ()) -> list[Path]:
+    """The files waiting in the inbox, by name: the uploader's types only, never a hidden file (the
+    lock, .DS_Store, the ._ files a Mac leaves on a network share), and never one still being written
+    or still empty (Firefox makes the final name empty while it downloads into a .part file). Names
+    in `settled` are known to be whole (held files just put back) and are taken at once."""
+    folder = inbox or config.INBOX_DIR
+    if not folder.is_dir():
+        return []
+    moment = time.time() if now is None else now
+    waiting = []
     try:
-        new_rule = categorize.read_rules(trial)[-1]
-    except categorize.RulesError as error:
-        trial.unlink()
-        raise categorize.RulesError(str(error).replace(trial.name, path.name)) from None
-    if examples and not any(new_rule["regex"].search(normalize(text)) for text in examples):
-        trial.unlink()
-        raise categorize.RulesError(f"{pattern.strip()!r} doesn't match any of this merchant's rows, so nothing would change")
-    trial.replace(path)
+        entries = list(folder.iterdir())
+    except OSError:
+        return []  # a folder the page can't read counts as empty; one it can't write says so when checked
+    for path in entries:
+        try:
+            status = path.stat()
+            if (path.is_file() and not path.name.startswith(".") and path.suffix.lower() in INBOX_SUFFIXES
+                    and status.st_size > 0
+                    and (path.name in settled or moment - changed_at(status, moment) >= INBOX_SETTLE_SECONDS)):
+                waiting.append(path)  # an empty file is a download that hasn't started writing yet
+        except OSError:
+            continue  # gone, or not ours to read: the next check sees it again
+    return sorted(waiting, key=lambda path: path.name)
+
+
+def held_files(inbox: Path | None = None) -> list[Path]:
+    """Files the inbox set aside, by name."""
+    folder = (inbox or config.INBOX_DIR) / HELD
+    try:
+        return sorted((path for path in folder.iterdir() if path.is_file() and not path.name.startswith(".")
+                       and path.suffix.lower() in INBOX_SUFFIXES), key=lambda path: path.name)
+    except OSError:  # none held yet, or a folder the page can't read
+        return []
+
+
+def free_name(folder: Path, name: str) -> Path:
+    """name in folder, or "name (2).csv" and so on when a file already has it: banks reuse a
+    download's name month after month, and one file must never take another's place."""
+    target, copy = folder / name, 2
+    while target.exists():
+        target = folder / f"{Path(name).stem} ({copy}){Path(name).suffix}"
+        copy += 1
+    return target
+
+
+@contextmanager
+def inbox_lock(inbox: Path, now: float | None = None):
+    """Yield True while this import holds the inbox, or False when another does. Created with
+    O_EXCL, so two sessions can't both take it. A lock older than INBOX_LOCK_SECONDS, by its
+    file's time (a process id means nothing after a container restart), is taken over."""
+    lock = inbox / LOCK_NAME
+    moment = time.time() if now is None else now
+    for _ in range(2):
+        try:
+            handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                if moment - lock.stat().st_mtime > INBOX_LOCK_SECONDS:
+                    lock.unlink()
+                    continue
+            except FileNotFoundError:
+                continue  # released just now: try again
+            yield False
+            return
+        os.write(handle, datetime.now().astimezone().isoformat(timespec="seconds").encode())
+        os.close(handle)
+        try:
+            yield True
+        finally:
+            try:
+                lock.unlink(missing_ok=True)
+            except OSError:
+                pass  # left behind, it is taken over once it is INBOX_LOCK_SECONDS old
+        return
+    yield False
+
+
+def why_held(result: dict) -> str:
+    """What the page says about a held file, in its .why.txt. Never the file's own lines, which a
+    rejection otherwise quotes."""
+    if result.get("skipped"):
+        return ("Its other accounts imported; these aren't among yours yet: " + ", ".join(result["skipped"])
+                + ". Open the page and click Add them, or Try held files again.\n")
+    if result.get("unknown"):
+        return "This file needs teaching: open the page and click Try held files again, then teach it there.\n"
+    return f"The page couldn't import this file: {result.get('error', 'no reason given')}\n"
+
+
+def hold(path: Path, reason: str) -> Path:
+    """Move an inbox file into inbox/held/, with its reason beside it; return where it went."""
+    folder = path.parent / HELD
+    folder.mkdir(exist_ok=True)
+    target = free_name(folder, path.name)
+    path.replace(target)
+    target.with_name(target.name + ".why.txt").write_text(reason, encoding="utf-8")
+    return target
+
+
+def release_held(name: str, inbox: Path | None = None) -> None:
+    """Forget a held file once it has been taught and imported from its saved copy in exports."""
+    folder = (inbox or config.INBOX_DIR) / HELD
+    for path in (folder / name, folder / f"{name}.why.txt"):
+        path.unlink(missing_ok=True)
+
+
+def retry_held(inbox: Path | None = None) -> list[str]:
+    """Put every held file back in the inbox; return their names there, which import_inbox takes
+    as settled (they were whole when they were held)."""
+    folder = inbox or config.INBOX_DIR
+    names = []
+    for path in held_files(folder):
+        path.with_name(path.name + ".why.txt").unlink(missing_ok=True)
+        target = free_name(folder, path.name)
+        path.replace(target)
+        names.append(target.name)
+    return names
+
+
+def import_inbox(inbox: Path | None = None, now: float | None = None, settled: Iterable[str] = ()) -> dict:
+    """Import every file waiting in the inbox exactly as an upload is imported: saved to
+    EXPORTS_DIR under a timestamped name, loaded, then the rules re-run once. A file leaves the
+    inbox only after its load returned, so a crash leaves it there for the next check (re-importing
+    adds nothing twice). One the loader rejects, or that needs teaching, moves to inbox/held/.
+
+    Returns {"busy": True} when another session is importing, else {"busy": False, "results": [...]},
+    one result per file as import_files gives, each with "inbox" (its name in the inbox, or in
+    held/ once held), "held" True when held, and "inbox_error" when it couldn't be moved or removed
+    (it then stays where it was, and the next check tries it again, adding nothing twice).
+    Raises OSError when the inbox itself can't be made or locked, a permissions problem the page shows."""
+    folder = inbox or config.INBOX_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    with inbox_lock(folder, now) as mine:
+        if not mine:
+            return {"busy": True}
+        results: list[dict] = []
+        imported_at = datetime.now().astimezone().isoformat(timespec="seconds")  # one run, as one upload is
+        for path in inbox_files(folder, now, settled):
+            try:
+                saved = save_upload(path.name, path.read_bytes())
+                [result] = load.load_files([saved], imported_at=imported_at)
+            except Exception as error:  # noqa: BLE001: one bad file must not stop every check after it
+                result = {"file": path.name, "error": f"it couldn't be imported ({type(error).__name__}: {error})"}
+            result["inbox"] = path.name
+            to_hold = "error" in result or bool(result.get("skipped"))  # a file to teach, or with accounts to add
+            try:
+                if to_hold:
+                    result["inbox"] = hold(path, why_held(result)).name
+                    result["held"] = True
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError as error:
+                result["inbox_error"] = (f"{path.name} couldn't be {'held' if to_hold else 'removed'} in the inbox "
+                                         f"({error.strerror or error}); check the folder's permissions")
+            results.append(result)
+        if results:
+            results = recategorize_after(results)
+        return {"busy": False, "results": results}
+
+
+def add_rule(pattern: str, category: str, match: str = "contains", rules_path: Path | None = None,
+             examples: list | None = None, account: str | None = None, low: float | None = None,
+             high: float | None = None, items: bool = False) -> None:
+    """Append one rule to rules.csv, with its conditions (account, and the amount without its sign
+    from low to high) where given. It is written under the file's own header, which gains the
+    condition columns the first time a rule uses one, so a hand-ordered file stays aligned. The
+    whole file is checked first, so a bad rule raises categorize.RulesError and the file is left as
+    it was. With examples (the rows the rule is meant for, as rows with description, account and
+    amount, or as descriptions alone), a rule that applies to none of them is refused the same way.
+    With items, the rule goes to item_rules.csv (or rules_path), whose categories are spending ones only."""
+    ensure, read = ((receipts.ensure_item_rules_file, receipts.read_item_rules) if items
+                    else (categorize.ensure_rules_file, categorize.read_rules))
+    with WRITE_LOCK:
+        path = ensure(rules_path)
+        current = path.read_text(encoding="utf-8-sig")
+        lines = current.splitlines(keepends=True)
+        header = next(csv.reader([lines[0]])) if lines else ["pattern", "category", "match"]
+        values = {"pattern": pattern.strip(), "category": category, "match": match, "account": account or "",
+                  "min": "" if low is None else f"{low:.2f}", "max": "" if high is None else f"{high:.2f}"}
+        wanted = [name for name in categorize.CONDITIONS if values[name] and name not in header]
+        if wanted or not current.strip():  # an empty file gets its header too
+            header = [*header, *wanted]
+            head = io.StringIO()
+            csv.writer(head, lineterminator="\n").writerow(header)
+            lines = [head.getvalue(), *lines[1:]]
+        current = "".join(lines)
+        if current and not current.endswith("\n"):
+            current += "\n"
+        line = io.StringIO()
+        csv.DictWriter(line, fieldnames=header, lineterminator="\n", extrasaction="ignore").writerow(values)
+        trial = trial_path(path)
+        trial.write_text(current + line.getvalue(), encoding="utf-8")
+        try:
+            new_rule = read(trial)[-1]
+        except categorize.RulesError as error:
+            trial.unlink()
+            raise categorize.RulesError(str(error).replace(trial.name, path.name)) from None
+        if examples and not any(categorize.rule_matches(new_rule, example) for example in examples):
+            trial.unlink()
+            raise categorize.RulesError(f"{pattern.strip()!r} doesn't match any of this merchant's rows, so nothing would change")
+        rows = [example for example in examples or () if isinstance(example, dict)]
+        if rows:  # the first rule that matches a row decides it, so one above may take them all
+            rules = read(trial)
+            first = [next(rule for rule in rules if categorize.rule_matches(rule, row))
+                     for row in rows if categorize.rule_matches(new_rule, row)]
+            if first and all(rule is not rules[-1] for rule in first):
+                ahead = first[0]
+                trial.unlink()
+                raise categorize.RulesError(
+                    f"the rule on line {ahead['line']} of {path.name} ({ahead['pattern']} → {ahead['category']}) comes "
+                    f"first and takes these rows, so nothing would change; put the new rule above it in {path.name}")
+        trial.replace(path)
+
+
+def add_item_rules(rows: list[dict], rules_path: Path | None = None) -> dict[str, str]:
+    """add_rules for item_rules.csv: one rule per row (merchant, the item's key; pattern, category, match,
+    descriptions, and rows of {"description" (the item's name), "account", "amount"} as examples), each
+    checked as add_rule checks one, with spending categories only, then the rules re-run once if any
+    was saved, which rebuilds the receipts' items. Returns the refusals by key."""
+    return add_rules(rows, rules_path, items=True)
+
+
+def add_rules(rows: list[dict], rules_path: Path | None = None, items: bool = False) -> dict[str, str]:
+    """Add one rule per row (merchant, pattern, category, match, descriptions), each checked as
+    add_rule checks one, then re-run the rules once if any was saved. Returns the refusals by
+    merchant; the other rows are saved all the same. A rerun problem raises as rerun_rules does."""
+    config.reload_categories()  # a categories.toml that can't be read stops it here, before any rule is written
+    refused: dict[str, str] = {}
+    saved = 0
+    for row in rows:
+        if not row.get("category"):
+            refused[row["merchant"]] = "choose a category first"
+            continue
+        if not (row.get("pattern") or "").strip():
+            refused[row["merchant"]] = "type a pattern first"
+            continue
+        try:
+            add_rule(row["pattern"], row["category"], row.get("match") or "contains", rules_path,
+                     examples=row.get("rows") or row["descriptions"], account=row.get("account"),
+                     low=row.get("min"), high=row.get("max"), items=items)
+            saved += 1
+        except categorize.RulesError as error:
+            refused[row["merchant"]] = str(error)
+    if saved:
+        rerun_rules()
+    return refused
 
 
 # ---------------------------------------------------------------- categories of your own
@@ -138,6 +403,16 @@ def category_name(name: str) -> str:
     return " ".join(name.split()).lower()
 
 
+def locked(function):
+    """Run a change to categories.toml wholly under WRITE_LOCK, from reading the file to writing it,
+    so two tabs changing it at once both keep their change."""
+    @functools.wraps(function)
+    def run(*args, **kwargs):
+        with WRITE_LOCK:
+            return function(*args, **kwargs)
+    return run
+
+
 def kind_of_yours(name: str, yours: dict[str, list[str]]) -> str:
     """Whether one of your categories is spending or income. Raises CategoriesError for a name
     that isn't yours: the built-in categories are the code's, and stay."""
@@ -147,14 +422,51 @@ def kind_of_yours(name: str, yours: dict[str, list[str]]) -> str:
     raise config.CategoriesError(f"{name!r} isn't one of your categories; the built-in ones can't be changed")
 
 
-def save_categories(yours: dict[str, list[str]]) -> None:
+def save_categories(yours: dict[str, list[str]], mappings: dict[str, dict[str, str]] | None = None,
+                    subs: dict[str, list[str]] | None = None) -> None:
     """Write your categories to categories.toml through a trial file that must read cleanly, then
-    reload them in place, so every picker on the page offers them at once."""
+    reload them in place, so every picker on the page offers them at once. The banks' category
+    mappings and the subcategories in the file are kept, or replaced by `mappings` or `subs` when given."""
+    with WRITE_LOCK:
+        write_categories(yours, mappings, subs)
+
+
+def write_categories(yours: dict[str, list[str]], mappings: dict[str, dict[str, str]] | None,
+                     subs: dict[str, list[str]] | None = None) -> None:
+    """save_categories' work, under its lock. The subcategories in the file are kept, or replaced
+    by `subs` when given."""
+    if mappings is None:
+        mappings = config.read_source_categories(config.CATEGORIES_PATH)
+    if subs is None:
+        subs = config.read_subcategories(config.CATEGORIES_PATH, yours)
     text = CATEGORIES_HEADER + "".join(f"{kind} = {budget.toml_value(yours[kind])}\n" for kind in config.CATEGORY_KINDS)
-    replace_checked(config.CATEGORIES_PATH, text, config.read_categories)
+    if any(subs.values()):
+        text += ("\n[sub]  # subcategories: a parent = its subcategories, which count toward the parent\n"
+                 + "".join(f"{budget.toml_value(top)} = {budget.toml_value(children)}\n"
+                           for top, children in subs.items() if children))
+    for bank, table in mappings.items():
+        if table:
+            text += (f"\n[source_categories.{bank}]  # the bank's own category = the one a new rule is offered\n"
+                     + "".join(f"{budget.toml_value(theirs)} = {budget.toml_value(mine)}\n" for theirs, mine in table.items()))
+
+    def check(path: Path) -> None:
+        config.read_categories(path)
+        config.read_source_categories(path)
+        config.read_subcategories(path)
+
+    replace_checked(config.CATEGORIES_PATH, text, check)
     config.reload_categories()
 
 
+def map_source_category(bank: str, theirs: str, mine: str) -> None:
+    """Save that a bank's own category (Amex's "Restaurant-Restaurant") suggests one of yours."""
+    with WRITE_LOCK:
+        mappings = config.read_source_categories(config.CATEGORIES_PATH)
+        mappings.setdefault(bank, {})[theirs.strip()] = category_name(mine)
+        save_categories(config.read_categories(config.CATEGORIES_PATH), mappings)
+
+
+@locked
 def add_category(name: str, kind: str) -> str:
     """Add a spending or income category of your own; returns its name as stored. A name that is
     taken, or that a rule couldn't spell, raises CategoriesError and changes nothing."""
@@ -190,21 +502,66 @@ def budget_lines_naming(name: str) -> list[str]:
     return [str(line.get("item", "?")) for line in lines if category_name(str(line.get("category", ""))) == name]
 
 
+def receipt_lines_naming(name: str) -> int:
+    """How many lines of receipts.csv name a category, whether or not their receipt is used."""
+    if not config.RECEIPTS_PATH.exists():
+        return 0
+    try:
+        with config.RECEIPTS_PATH.open(newline="", encoding="utf-8-sig") as file:
+            return sum(category_name(row.get("category") or "") == name for row in csv.DictReader(file))
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return 1  # can't be told: count it as used
+
+
+def split_lines_naming(name: str) -> int:
+    """How many lines of splits.csv name a category, whether or not their split is used."""
+    if not config.SPLITS_PATH.exists():
+        return 0
+    try:
+        with config.SPLITS_PATH.open(newline="", encoding="utf-8-sig") as file:
+            return sum(category_name(row.get("category") or "") == name for row in csv.DictReader(file))
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return 1  # can't be told: count it as used
+
+
 def category_uses(name: str) -> str:
-    """What uses a category, in words ("2 rules, the budget line Vet and 14 transactions"), or ""
-    when nothing does. Only a category nothing uses is renamed or removed, so no rule, budget line
-    or row is ever left pointing at a name that is gone."""
+    """What uses a category or a subcategory (parent/child), in words ("2 rules, the budget line Vet
+    and 14 transactions"), or "" when nothing does. Only a category nothing uses is renamed or
+    removed, so no rule, budget line, split or row is ever left pointing at a name that is gone. A
+    parent's subcategories count as uses of it."""
     uses = []
+    children = config.SUBCATEGORIES.get(name, [])
+    if children:
+        uses.append(f"its subcategor{'ies' if len(children) != 1 else 'y'} {', '.join(children)}")
     rules = rules_naming(name)
     if rules:
         uses.append(f"{rules} rule{'s' * (rules != 1)}")
+    item_rules = rules_naming(name, config.ITEM_RULES_PATH)
+    if item_rules:
+        uses.append(f"{item_rules} item rule{'s' * (item_rules != 1)}")
     lines = budget_lines_naming(name)
     if lines:
         uses.append(f"the budget line{'s' * (len(lines) != 1)} {', '.join(lines)}")
+    column = "subcategory" if config.SUB in name else "category"
     with closing(db.connect()) as connection:
-        rows = connection.execute("SELECT COUNT(*) FROM transactions WHERE category = ?", (name,)).fetchone()[0]
+        rows = connection.execute(f"SELECT COUNT(*) FROM transactions WHERE {column} = ?", (name,)).fetchone()[0]
     if rows:
         uses.append(f"{rows} transaction{'s' * (rows != 1)}")
+    split = split_lines_naming(name)
+    if split:
+        uses.append(f"{split} line{'s' * (split != 1)} of splits.csv")
+    typed = receipt_lines_naming(name)
+    if typed:
+        uses.append(f"{typed} line{'s' * (typed != 1)} of receipts.csv")
+    try:
+        mappings = config.read_source_categories(config.CATEGORIES_PATH)
+    except config.CategoriesError:  # a hand edit gone wrong: keep the category until the file reads again
+        mappings = {}
+        uses.append("a bank's category in categories.toml, which can't be read")
+    for bank, table in mappings.items():
+        mapped = [theirs for theirs, mine in table.items() if mine == name]
+        if mapped:
+            uses.append(f"{load.BANK_NAMES.get(bank, bank)}'s {', '.join(mapped)}")
     return ", ".join(uses[:-1]) + " and " + uses[-1] if len(uses) > 1 else "".join(uses)
 
 
@@ -213,29 +570,237 @@ def refuse_if_used(name: str, change: str) -> None:
     uses = category_uses(name)
     if uses:
         raise config.CategoriesError(f"{name} is used by {uses}, so it can't be {change}. Move those to another "
-                                     "category first (rules.csv and budget.toml), then click Re-run rules.")
+                                     "category first (rules.csv, item_rules.csv, receipts.csv and budget.toml), then click Re-run rules.")
 
 
-def rename_category(name: str, new_name: str) -> str:
-    """Rename one of your categories that nothing uses yet (a typo just made, say); returns the
-    new name as stored."""
+@locked
+def add_subcategory(parent: str, name: str) -> str:
+    """Add a subcategory under a spending or income category, built in or yours; returns its full
+    name, parent/child. A name that is taken or can't be spelled raises CategoriesError."""
+    top, child = category_name(parent), category_name(name)
+    if not child:
+        raise config.CategoriesError("type a name for the new subcategory")
+    if config.SUB in child:
+        raise config.CategoriesError("a subcategory's name can't have a slash; subcategories go one level deep")
     yours = config.read_categories(config.CATEGORIES_PATH)
-    kind = kind_of_yours(name, yours)
+    subs = config.read_subcategories(config.CATEGORIES_PATH, yours)
+    subs.setdefault(top, []).append(child)
+    save_categories(yours, subs=subs)  # the check refuses a parent that can't have one, or a name twice
+    return f"{top}{config.SUB}{child}"
+
+
+def subcategory_parts(name: str, subs: dict[str, list[str]]) -> tuple[str, str]:
+    """A subcategory's parent and child, or CategoriesError when there is no such subcategory."""
+    top, _, child = name.partition(config.SUB)
+    if child not in subs.get(top, []):
+        raise config.CategoriesError(f"{name!r} isn't a subcategory")
+    return top, child
+
+
+@locked
+def rename_category(name: str, new_name: str) -> str:
+    """Rename one of your categories, or a subcategory (parent/child, given a new child name), that
+    nothing uses yet (a typo just made, say); returns the new name as stored."""
+    yours = config.read_categories(config.CATEGORIES_PATH)
     if not category_name(new_name):
         raise config.CategoriesError("type the category's new name")
+    if config.SUB in name:
+        subs = config.read_subcategories(config.CATEGORIES_PATH, yours)
+        top, child = subcategory_parts(name, subs)
+        new_child = category_name(new_name).rpartition(config.SUB)[2]
+        refuse_if_used(name, "renamed")
+        subs[top][subs[top].index(child)] = new_child
+        save_categories(yours, subs=subs)
+        return f"{top}{config.SUB}{new_child}"
+    kind = kind_of_yours(name, yours)
     refuse_if_used(name, "renamed")
     yours[kind][yours[kind].index(name)] = category_name(new_name)
     save_categories(yours)
     return category_name(new_name)
 
 
+@locked
 def remove_category(name: str) -> None:
-    """Remove one of your categories that nothing uses."""
+    """Remove one of your categories, or a subcategory (parent/child), that nothing uses."""
     yours = config.read_categories(config.CATEGORIES_PATH)
+    if config.SUB in name:
+        subs = config.read_subcategories(config.CATEGORIES_PATH, yours)
+        top, child = subcategory_parts(name, subs)
+        refuse_if_used(name, "removed")
+        subs[top].remove(child)
+        save_categories(yours, subs=subs)
+        return
     kind = kind_of_yours(name, yours)
     refuse_if_used(name, "removed")
     yours[kind].remove(name)
     save_categories(yours)
+
+
+# ---------------------------------------------------------------- itemizing a row
+
+def split_lines_spent(row_id: str, splits_path: Path | None = None) -> list[dict]:
+    """A row's lines in splits.csv as the Itemize table shows them: category, amount spent (money out
+    positive, the opposite of the row's sign) and memo; empty when it isn't itemized or the file
+    can't be read."""
+    try:
+        lines = categorize.read_splits(splits_path).get(row_id, [])
+    except categorize.SplitsError:
+        return []
+    return [{"category": line["category"], "amount": 0.0 if line["amount"] is None else round(-line["amount"], 2) + 0.0,
+             "memo": line["memo"]} for line in lines]
+
+
+def lines_signed(lines: list[dict]) -> list[dict]:
+    """Itemize lines typed as amounts spent, signed as rows are (money out negative), for save_split."""
+    return [{**line, "amount": round(-float(line["amount"]), 2) + 0.0} for line in lines]
+
+
+def write_split_file(existing: dict[str, list[dict]], path: Path) -> None:
+    """Write splits.csv from {row id: lines} (as read_splits gives them), through a trial file that
+    must read cleanly."""
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=categorize.SPLIT_COLUMNS, lineterminator="\n", extrasaction="ignore")
+    writer.writeheader()
+    for split_id, split_lines in existing.items():
+        for number, entry in enumerate(split_lines, start=1):
+            amount = entry.get("raw_amount", "") if entry["amount"] is None else f"{entry['amount']:.2f}"
+            writer.writerow({"id": split_id, "line": number, "category": entry["category"],
+                             "amount": amount, "memo": entry["memo"]})
+    replace_checked(path, out.getvalue(), categorize.read_splits)
+
+
+def save_split(row_id: str, lines: list[dict], splits_path: Path | None = None) -> None:
+    """Itemize one row: replace its lines in splits.csv with `lines` (category, amount signed as the
+    row's is, memo), or remove its split when `lines` is empty, then re-run the rules. The split is
+    checked against the row first, so one that wouldn't be used raises categorize.SplitsError and
+    the file is left as it was. A row has one kind of hand itemizing, so saving a split removes the
+    row's typed receipt (its attachment stays on disk). A rerun problem raises as rerun_rules does."""
+    with WRITE_LOCK:
+        path = splits_path or config.SPLITS_PATH
+        existing = categorize.read_splits(path)
+        cleaned = [{"line": number, "category": category_name(entry.get("category") or ""),
+                    "amount": round(float(entry["amount"]), 2), "memo": (entry.get("memo") or "").strip(),
+                    "file_line": number} for number, entry in enumerate(lines, start=1)]
+        if cleaned:
+            config.reload_categories()
+            with closing(db.connect()) as connection:
+                found = connection.execute(
+                    "SELECT amount, category, date, description FROM transactions WHERE id = ?", (row_id,)).fetchone()
+            rows = {} if found is None else {row_id: dict(zip(("amount", "category", "date", "description"), found))}
+            _, problems = categorize.check_splits({row_id: cleaned}, rows)
+            if problems:
+                raise categorize.SplitsError(problems[0]["reason"].replace("splits.csv line", "line"))
+            existing[row_id] = cleaned
+            if row_id in receipts.read_typed():
+                receipts.set_typed(row_id, [])
+        else:
+            existing.pop(row_id, None)
+        write_split_file(existing, path)
+    rerun_rules()
+
+
+def stop_itemizing(row_id: str, splits_path: Path | None = None) -> None:
+    """Take a row's hand itemizing away, its split and its typed receipt both, then re-run the rules.
+    An attachment file stays in RECEIPTS_DIR, unlinked: the user's files are never deleted. An
+    imported receipt isn't touched, and so counts again."""
+    with WRITE_LOCK:
+        path = splits_path or config.SPLITS_PATH
+        existing = categorize.read_splits(path)
+        if existing.pop(row_id, None) is not None:
+            write_split_file(existing, path)
+        receipts.set_typed(row_id, [])
+    rerun_rules()
+
+
+# ---------------------------------------------------------------- typed receipts
+
+ATTACHMENT_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tif", ".tiff", ".txt"}
+ATTACHMENT_MAX_BYTES = 50 * 1024 * 1024
+
+
+def save_attachment(row_id: str, name: str, data: bytes) -> str:
+    """Keep a PDF or photo attached to a row's receipt in RECEIPTS_DIR and return its file name there:
+    the row's id (a short form) and the file's own name, cleaned to plain characters, and never one
+    that is already there (free_name). The file is stored and opened from the page, never read.
+    Raises ValueError for a type the page won't open, or one over 50 MB."""
+    base = re.sub(r"[^A-Za-z0-9._ -]", "_", Path(name.replace("\\", "/")).name).strip(" .") or "receipt"
+    suffix = Path(base).suffix.lower()
+    if suffix not in ATTACHMENT_SUFFIXES:
+        raise ValueError(f"a receipt can be attached as {', '.join(sorted(ATTACHMENT_SUFFIXES))}, not {suffix or 'a file with no type'}")
+    if len(data) > ATTACHMENT_MAX_BYTES:
+        raise ValueError("that file is over 50 MB")
+    stem = Path(base).stem[:80].strip(" .") or "receipt"
+    prefix = re.sub(r"[^A-Za-z0-9]", "", row_id)[:8]
+    with WRITE_LOCK:
+        config.RECEIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        target = free_name(config.RECEIPTS_DIR, f"{prefix}-{stem}{suffix}" if prefix else f"{stem}{suffix}")
+        target.write_bytes(data)
+    assert receipts.safe_attachment_name(target.name)
+    return target.name
+
+
+def dollars_to_cents(value, what: str) -> int:
+    """An amount typed in dollars (a number or text) as integer cents. Raises receipts.ReceiptError."""
+    cents = receipts.to_cents(str(value if value is not None else ""), what, "the amount")
+    if cents is None:
+        raise receipts.ReceiptError(f"{what}: type an amount")
+    return cents
+
+
+def save_typed_receipt(row_id: str, lines: list[dict], tax=0, shipping=0, discount=0, attachment: str | None = None) -> None:
+    """Itemize one row from a typed receipt: `lines` are its items ({"name", "quantity" optional,
+    "amount" in dollars as typed, positive, "category" optional, a spending one}); tax, shipping and
+    discount are dollars too, the discount typed positive. Written to receipts.csv, replacing the row's
+    old receipt, and the row's split is removed (a row has one kind of hand itemizing); then the rules
+    re-run. `attachment` is a name save_attachment returned, linked to the receipt; None keeps the
+    link the old receipt had. The receipt is checked against the row first: it must exist and not be a
+    transfer, contribution, investment or income row, every item needs a name and an amount, and items plus
+    tax and shipping less the discount must equal the row's amount to the cent, else
+    receipts.ReceiptError says why and nothing changes. A rerun problem raises as rerun_rules does."""
+    with WRITE_LOCK:
+        config.reload_categories()
+        with closing(db.connect()) as connection:
+            found = connection.execute("SELECT amount, category FROM transactions WHERE id = ?", (row_id,)).fetchone()
+        if found is None:
+            raise receipts.ReceiptError("that row isn't among the transactions")
+        if found[1] in config.OTHER_CATEGORIES or found[1] in config.INCOME_CATEGORIES:  # an income category of your own too
+            raise receipts.ReceiptError(f"it is a {found[1]} row, which can't be itemized")
+        if found[0] >= 0:
+            raise receipts.ReceiptError("a receipt itemizes a charge, not a deposit")
+        if attachment and not (receipts.safe_attachment_name(attachment) and (config.RECEIPTS_DIR / attachment).is_file()):
+            raise receipts.ReceiptError("that attachment isn't in the receipts folder")
+        spending = set(config.spending_names())
+        items = []
+        for number, line in enumerate(lines, start=1):
+            name = (line.get("name") or "").strip()
+            category = category_name(line.get("category") or "")
+            if not name:
+                raise receipts.ReceiptError(f"item {number}: type a name")
+            if category and category not in spending:
+                raise receipts.ReceiptError(f"item {number}: {category!r} isn't a spending category")
+            quantity = receipts.to_quantity(str(line.get("quantity") or ""), f"item {number}")
+            items.append({"kind": "item", "name": name, "quantity": quantity, "category": category,
+                          "cents": dollars_to_cents(line.get("amount"), f"item {number}")})
+        extras = {"tax": dollars_to_cents(tax or 0, "the tax"), "shipping": dollars_to_cents(shipping or 0, "the shipping"),
+                  "discount": dollars_to_cents(discount or 0, "the discount")}
+        if not items:
+            raise receipts.ReceiptError("a receipt needs at least one item")
+        total = sum(item["cents"] for item in items) + extras["tax"] + extras["shipping"] - extras["discount"]
+        row_cents = categorize.cents_of(found[0])
+        if total != row_cents:
+            raise receipts.ReceiptError(f"the items, tax and shipping less the discount add up to "
+                                        f"{receipts.format_cents(total)}, not the row's {receipts.format_cents(row_cents)}")
+        old = receipts.read_typed().get(row_id, [])
+        link = attachment or next((entry["attachment"] for entry in old if entry["attachment"]), "")
+        saved = [*items, *({"kind": kind, "name": "", "quantity": 1, "category": "", "cents": cents}
+                           for kind, cents in extras.items() if cents)]
+        if link:
+            saved[0]["attachment"] = link
+        receipts.set_typed(row_id, saved)
+        existing = categorize.read_splits()
+        if existing.pop(row_id, None) is not None:
+            write_split_file(existing, config.SPLITS_PATH)
+    rerun_rules()
 
 
 # ---------------------------------------------------------------- teaching a new file
@@ -380,7 +945,7 @@ def replace_checked(path: Path, text: str, check) -> None:
     bad addition never replaces a good file. The trial is removed either way, and an error names
     the real file, not the trial."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    trial = path.with_name(path.name + ".new")
+    trial = trial_path(path)
     trial.write_text(text, encoding="utf-8")
     try:
         check(trial)
@@ -434,6 +999,21 @@ def teach_csv(path: Path, fields: dict, header: list[str], account: str) -> list
     """Save a CSV layout for the file, then import it; returns load's result."""
     layout = layout_from(fields, header, account)
     lines = ["[[csv]]"] + [f"{key} = {budget.toml_value(value)}" for key, value in layout.items() if value]
+    add_to_formats("\n".join(lines) + "\n")
+    return import_files([path])
+
+
+def teach_receipt(path: Path, fields: dict, header: list[str]) -> list[dict]:
+    """Save a store's order history as a [[receipt]] layout in formats.toml, then import the file; returns
+    load's results. `fields` holds name, hint (what the charge's description contains), order_id, date,
+    item, amount and spending_is, and optionally quantity, tax, shipping and total, each a column of
+    `header`. The layout is checked before it is written (receipts.check_receipt_layout)."""
+    layout = {"name": fields["name"].strip(), "headers": [formats.header_key(cell) for cell in header if cell.strip()],
+              "hint": fields["hint"].strip(), "spending_is": fields["spending_is"]}
+    for key in ("order_id", "date", "item", "amount", "quantity", "tax", "shipping", "total"):
+        if fields.get(key):
+            layout[key] = fields[key]
+    lines = ["[[receipt]]"] + [f"{key} = {budget.toml_value(value)}" for key, value in layout.items() if value]
     add_to_formats("\n".join(lines) + "\n")
     return import_files([path])
 
@@ -545,6 +1125,49 @@ def teach_fidelity(path: Path, choices: dict[str, dict], matched: Iterable[str] 
                 blocks.append(transfer_block([other, key]))
     replace_checked(config.ACCOUNTS_PATH, text.rstrip("\n") + "\n" + "".join(blocks), config.read_accounts)
     config.reload_accounts()
+    return import_files([path, *again])
+
+
+def example_pairs(key: str, accounts: Iterable[str]) -> list[dict]:
+    """The example's [[transfer]] entries, as written, between its account `key` and one of
+    `accounts`: the pairs that come with that account when it's added back (teach_built_in)."""
+    _, pairs = example_setup()
+    accounts = set(accounts)
+    return [pair for pair in pairs if key in pair["accounts"]
+            and all(side == key or side in accounts for side in pair["accounts"])]
+
+
+def teach_built_in(path: Path, institution: str, name: str = "", paid_from: str | None = None,
+                   payment_hint: str = "", again: Iterable[Path] = ()) -> list[dict]:
+    """Add the account a Bank of America or Amex file goes to (load.BUILT_IN_ACCOUNTS) when it isn't
+    among yours, then import the file, and the files in `again` (others waiting on the same
+    account), and return load's results.
+
+    The account is the example's, under its key, so rows already filed under that key (imported
+    while the page ran on the example) are found again; `name`, when given, is what the page calls
+    it. With it come the example's transfer pairs between it and accounts of yours (example_pairs).
+    For a card, `paid_from` (one of your accounts) and its `payment_hint` add the pair that pays it,
+    as add_account's do. All of it is one write to accounts.toml, checked before it replaces the
+    old. An account already there (another form added it) is left as it is."""
+    key = load.BUILT_IN_ACCOUNTS[institution]
+    if key not in config.ACCOUNTS:
+        examples, _ = example_setup()
+        text = accounts_text()
+        present = {entry["key"] for entry in tomllib.loads(text).get("account", [])}
+        if paid_from and paid_from not in present:
+            raise config.AccountsError(f"{paid_from} isn't one of your accounts, so it can't pay this card. "
+                                       "Choose another, or None of these and add it later.")
+        blocks = [] if key in present else [account_block({**examples[key], "name": name.strip() or examples[key]["name"]})]
+        pairs = [(pair["accounts"], pair.get("hints")) for pair in example_pairs(key, present)]
+        if paid_from:
+            pairs.append(([paid_from, key], {paid_from: payment_hint.strip().upper()} if payment_hint.strip() else None))
+        paired = {frozenset(pair["accounts"]) for pair in tomllib.loads(text).get("transfer", [])}
+        for accounts, hints in pairs:
+            if frozenset(accounts) not in paired:
+                paired.add(frozenset(accounts))
+                blocks.append(transfer_block(accounts, hints))
+        replace_checked(config.ACCOUNTS_PATH, text.rstrip("\n") + "\n" + "".join(blocks), config.read_accounts)
+        config.reload_accounts()
     return import_files([path, *again])
 
 

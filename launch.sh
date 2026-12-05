@@ -9,6 +9,9 @@
 # With phone access on (phone.py), a LaunchAgent runs `launch.sh --serve-always 8501` instead,
 # which keeps the page up with no idle stop; the Desktop app then just opens it.
 #
+# After a move to a server, server.url in the data folder holds the page's address there, and
+# this opens that instead (README, On a server).
+#
 # The page runs with no Terminal window. Streamlit can't tell when its last tab closes, so the
 # launcher watches the page's open connections (each tab holds one) and stops the page once it
 # has had none for twenty minutes. It takes the first free port from 8501 up, and a page this copy
@@ -47,6 +50,22 @@ mkdir -p "$(dirname "$LOG")" 2>/dev/null
 # Keep the log from growing forever: past 1 MB, keep its last 200 KB.
 if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 1000000 ]; then
   tail -c 200000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+
+# After a move to a server (README, On a server), the page lives there: server.url in the data
+# folder holds its address, and opening Personal Finance opens that instead of starting a page on
+# the copy left here. Delete the file to use this copy's page again.
+MOVED="${FINANCE_DATA_DIR:-$ROOT/data}/server.url"
+if [ $# -eq 0 ] && [ -s "$MOVED" ]; then
+  read -r url <"$MOVED"
+  url=$(printf '%s' "$url" | tr -d '\r')   # a file saved on Windows
+  case $url in
+    https://?*) ;;
+    *) fail "$MOVED should hold the page's address on your server, starting https://. Fix it, or delete it to use the page on this Mac again." ;;
+  esac
+  if [ -n "${PF_NO_BROWSER:-}" ]; then echo "$url"; exit 0; fi   # for tests
+  open "$url" 2>/dev/null || fail "No browser opened. Open $url in yours."
+  exit 0
 fi
 
 UV=

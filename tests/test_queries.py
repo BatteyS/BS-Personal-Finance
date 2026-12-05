@@ -318,9 +318,9 @@ def test_add_rule_refuses_a_rule_that_matches_none_of_its_rows(tmp_path):
 def test_an_import_with_broken_rules_keeps_the_rows_visible(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
     monkeypatch.setattr(config, "RULES_PATH", tmp_path / "rules.csv")
-    (tmp_path / "rules.csv").write_text("pattern,category,match\nCOSTCO,snacks,contains\n")
+    (tmp_path / "rules.csv").write_text("pattern,category,match\nCOSTCO,snacks,contains\n", encoding="utf-8")
     export = tmp_path / "activity.csv"
-    export.write_text("Date,Description,Amount\n10/03/2026,COSTCO WHSE #0123,210.00\n")
+    export.write_text("Date,Description,Amount\n10/03/2026,COSTCO WHSE #0123,210.00\n", encoding="utf-8")
     results = actions.import_files([export])
     assert results[0]["rows_new"] == 1
     assert results[-1]["file"] == "rules.csv" and "files were loaded" in results[-1]["error"]
@@ -343,10 +343,10 @@ def test_add_rule_appends_and_a_bad_rule_changes_nothing(tmp_path):
     path = tmp_path / "rules.csv"
     actions.add_rule("METRA, MOBILE", "transit", rules_path=path)
     assert categorize.read_rules(path)[-1]["pattern"] == "METRA, MOBILE"
-    before = path.read_text()
+    before = path.read_text(encoding="utf-8")
     with pytest.raises(categorize.RulesError, match="rules.csv line"):
         actions.add_rule("COSTCO", "snacks", rules_path=path)
-    assert path.read_text() == before and not (tmp_path / "rules.csv.new").exists()
+    assert path.read_text(encoding="utf-8") == before and not (tmp_path / "rules.csv.new").exists()
 
 
 def test_the_page_renders_its_five_tabs(tmp_path, monkeypatch):

@@ -19,6 +19,7 @@ import budget
 import categorize
 import config
 import db
+import receipts
 from load import normalize
 
 CAP_LABELS = {"401k": "401(k)", "roth": "Roth IRA", "hsa": "HSA"}
@@ -60,6 +61,11 @@ def cents(value: float) -> float:
 def money(value: float) -> str:
     """Whole dollars: "$1,850", "-$500"."""
     return f"-${-value:,.0f}" if value < 0 else f"${value:,.0f}"
+
+
+def money_cents(value: float) -> str:
+    """Dollars and cents, for one row where the cents matter: "$9.49", "-$0.40"."""
+    return f"-${-value:,.2f}" if round(value, 2) < 0 else f"${abs(value):,.2f}"
 
 
 def signed_money(value: float) -> str:
@@ -214,8 +220,8 @@ def spending_by_category(month: str, db_path: Path | None = None) -> pd.DataFram
     """
     placeholders = ",".join("?" for _ in config.SPENDING_CATEGORIES)
     rows = read(
-        f"SELECT category, -SUM(amount) AS amount FROM transactions"
-        f" WHERE month = ? AND category IN ({placeholders}) GROUP BY category",
+        f"SELECT parent AS category, -SUM(amount) AS amount FROM transaction_lines"
+        f" WHERE month = ? AND parent IN ({placeholders}) GROUP BY parent",
         (month, *config.SPENDING_CATEGORIES),
         db_path,
     )
@@ -227,11 +233,25 @@ def spending_by_category(month: str, db_path: Path | None = None) -> pd.DataFram
 
 
 def spending_between(first: str, last: str, db_path: Path | None = None) -> pd.Series:
-    """Net spending per spending category over the months first through last, as positive amounts."""
+    """Net spending per top-level spending category over the months first through last, as positive
+    amounts; a subcategory's spending counts toward its parent."""
     placeholders = ",".join("?" for _ in config.SPENDING_CATEGORIES)
     rows = read(
-        f"SELECT category, -SUM(amount) AS spent FROM transactions"
-        f" WHERE month BETWEEN ? AND ? AND category IN ({placeholders}) GROUP BY category",
+        f"SELECT parent AS category, -SUM(amount) AS spent FROM transaction_lines"
+        f" WHERE month BETWEEN ? AND ? AND parent IN ({placeholders}) GROUP BY parent",
+        (first, last, *config.SPENDING_CATEGORIES),
+        db_path,
+    )
+    return rows.set_index("category")["spent"].round(2) + 0.0
+
+
+def subcategory_spending(first: str, last: str, db_path: Path | None = None) -> pd.Series:
+    """Net spending per subcategory (parent/child) over the months first through last, as positive
+    amounts, and per parent for its lines no subcategory took (indexed by the parent's own name)."""
+    placeholders = ",".join("?" for _ in config.SPENDING_CATEGORIES)
+    rows = read(
+        f"SELECT category, -SUM(amount) AS spent FROM transaction_lines"
+        f" WHERE month BETWEEN ? AND ? AND parent IN ({placeholders}) GROUP BY category",
         (first, last, *config.SPENDING_CATEGORIES),
         db_path,
     )
@@ -251,8 +271,14 @@ def budget_vs_actual(plan: dict, month: str, db_path: Path | None = None) -> tup
     table, with a total row last, and the year-to-date start month."""
     first = year_start(month, db_path)
     counted = int(month[5:7]) - int(first[5:7]) + 1
-    planned = budget.budget_by_category(plan).set_index("category")
+    by_name = budget.budget_by_category(plan)  # a line may name a subcategory
+    by_name["parent"] = by_name["category"].map(config.parent)
+    planned = (by_name.groupby("parent", sort=False)
+               .agg(monthly=("monthly", "sum"), lines=("lines", lambda lines: ", ".join(lines)))
+               .sort_values("monthly", ascending=False, kind="stable"))
+    sub_planned = by_name[by_name["category"].str.contains(config.SUB, regex=False)].set_index("category")
     spent, spent_ytd = spending_between(month, month, db_path), spending_between(first, month, db_path)
+    sub_spent, sub_ytd = subcategory_spending(month, month, db_path), subcategory_spending(first, month, db_path)
     extra = [name for name in config.SPENDING_CATEGORIES
              if name not in planned.index and (spent.get(name, 0) or spent_ytd.get(name, 0))]
     rows = []
@@ -263,8 +289,19 @@ def budget_vs_actual(plan: dict, month: str, db_path: Path | None = None) -> tup
             "budget": monthly, "spent": spent.get(name, 0.0),
             "ytd_budget": monthly * counted, "ytd_spent": spent_ytd.get(name, 0.0),
         })
+        # Its subcategories under it, where one is budgeted or spent: a detail of the parent's
+        # figures, never added to the total a second time.
+        for sub in config.named([name], config.SUBCATEGORIES)[1:]:
+            sub_monthly = sub_planned["monthly"].get(sub, 0.0)
+            if sub_monthly or sub_spent.get(sub, 0) or sub_ytd.get(sub, 0):
+                rows.append({
+                    "category": sub, "lines": sub_planned["lines"].get(sub, ""),
+                    "budget": sub_monthly, "spent": sub_spent.get(sub, 0.0),
+                    "ytd_budget": sub_monthly * counted, "ytd_spent": sub_ytd.get(sub, 0.0),
+                })
     frame = pd.DataFrame(rows, columns=["category", "lines", "budget", "spent", "ytd_budget", "ytd_spent"])
-    totals = frame[["budget", "spent", "ytd_budget", "ytd_spent"]].sum()
+    top = ~frame["category"].str.contains(config.SUB, regex=False)
+    totals = frame.loc[top, ["budget", "spent", "ytd_budget", "ytd_spent"]].sum()
     frame.loc[len(frame)] = {"category": "Total", "lines": "", **totals}
     for column in ("budget", "spent", "ytd_budget", "ytd_spent"):
         frame[column] = frame[column].astype(float).round(2) + 0.0
@@ -274,11 +311,14 @@ def budget_vs_actual(plan: dict, month: str, db_path: Path | None = None) -> tup
 
 
 def line_items(month: str, category: str, limit: int = 10, db_path: Path | None = None) -> pd.DataFrame:
-    """The month's biggest rows in one category, largest spend first: date, description, account and
-    amount spent (a refund shows as negative)."""
+    """The month's biggest lines in one top-level category, largest spend first: date, description,
+    account and amount spent (a refund shows as negative), with the row's id, its line, the line's
+    own category (a subcategory where it has one), its memo, whether it comes from a split, and its
+    source (splits, receipt or rules). An itemized row shows as its lines in this category."""
     rows = read(
-        "SELECT date, description, account, -amount AS spent FROM transactions"
-        " WHERE month = ? AND category = ? ORDER BY spent DESC, date, id LIMIT ?",
+        "SELECT id, line, date, description, account, category, memo, source = 'splits' AS itemized, source,"
+        " -amount AS spent FROM transaction_lines"
+        " WHERE month = ? AND parent = ? ORDER BY spent DESC, date, id, line LIMIT ?",
         (month, category, limit),
         db_path,
     )
@@ -288,12 +328,130 @@ def line_items(month: str, category: str, limit: int = 10, db_path: Path | None 
     return rows
 
 
+UNCATEGORIZED_COLUMNS = ["merchant", "count", "total", "pattern", "descriptions", "rows", "source_category",
+                         "suggested", "suggested_from"]
+
+
 def uncategorized(month: str, db_path: Path | None = None) -> pd.DataFrame:
     """The month's uncategorized rows by merchant key, largest total first: merchant, count, total,
-    a suggested rule pattern, and the descriptions in the group."""
+    a suggested rule pattern, the descriptions in the group, the bank's own category, and a
+    suggested category with where it came from (both "" when there's no fair guess, or when
+    rules.csv or categories.toml can't be read, which the sidebar reports)."""
     with closing(db.connect(db_path)) as connection:
         groups = categorize.uncategorized_report(connection, month)
-    return pd.DataFrame(groups, columns=["merchant", "count", "total", "pattern", "descriptions"])
+    try:
+        rules = categorize.read_rules(config.RULES_PATH if config.RULES_PATH.exists() else categorize.RULES_EXAMPLE)
+        mapping = config.read_source_categories(config.CATEGORIES_PATH).get("amex", {})
+    except (categorize.RulesError, config.CategoriesError, OSError):
+        rules, mapping = [], {}
+    allowed = set(config.all_categories()) - {"uncategorized"}
+    for group in groups:
+        group["suggested"], group["suggested_from"] = categorize.suggest_category(group, rules, mapping, allowed)
+    return pd.DataFrame(groups, columns=UNCATEGORIZED_COLUMNS)
+
+
+def uncategorized_rows(month: str, db_path: Path | None = None) -> pd.DataFrame:
+    """The month's uncategorized rows one by one, not yet itemized (by a split or a receipt), largest spend first: id, date,
+    description, account (its name) and amount (signed)."""
+    rows = read("SELECT id, date, description, account, amount FROM transactions WHERE month = ?"
+                f" AND category = 'uncategorized' AND id NOT IN (SELECT id FROM splits) AND id NOT IN ({db.TAKEN_BY_RECEIPT})"
+                " ORDER BY amount, date, id",
+                (month,), db_path)
+    rows["date"] = pd.to_datetime(rows["date"]).dt.date
+    rows["account"] = rows["account"].map(lambda key: config.ACCOUNTS.get(key, {}).get("name", key))
+    return rows
+
+
+def transaction(row_id: str, db_path: Path | None = None) -> dict | None:
+    """One row's date, description, amount (signed), category, subcategory and account, or None."""
+    rows = read("SELECT date, description, amount, category, subcategory, account FROM transactions WHERE id = ?",
+                (row_id,), db_path)
+    return None if rows.empty else rows.iloc[0].to_dict()
+
+
+def split_problems(db_path: Path | None = None) -> list[dict]:
+    """Each split in splits.csv that isn't counted, with why (categorize.split_problems)."""
+    with closing(db.connect(db_path)) as connection:
+        return categorize.split_problems(connection)
+
+
+def receipt(row_id: str, db_path: Path | None = None) -> dict | None:
+    """The receipt that itemizes a row, or None when none does: {"kind" ("typed" or "imported"),
+    "source" (amazon, a layout's name, or typed), "order_id", "order_date", "ship_date", "total" (dollars,
+    positive), "file" (the export it came from; a typed receipt's attachment name, "" for none) and
+    "lines"} where lines is receipt_lines(row_id)."""
+    found = read("SELECT r.receipt_id, r.source, r.order_id, r.order_date, r.ship_date, r.total, r.file"
+                 " FROM receipts AS r WHERE r.matched_id = ? AND r.receipt_id IN (SELECT receipt_id FROM receipt_items)",
+                 (row_id,), db_path)
+    if found.empty:
+        return None
+    entry = found.iloc[0]
+    return {"kind": "typed" if entry["source"] == "typed" else "imported", "source": entry["source"],
+            "order_id": entry["order_id"] or "", "order_date": entry["order_date"], "ship_date": entry["ship_date"],
+            "total": cents(entry["total"]), "file": entry["file"] or "", "lines": receipt_lines(row_id, db_path)}
+
+
+def receipt_lines(row_id: str, db_path: Path | None = None) -> pd.DataFrame:
+    """A row's receipt items, in line order: name, quantity, subtotal (the item's own price), amount (its
+    share of the charge, spent as a positive number, a refund negative), category, memo and ruled
+    (an item rule or a typed category chose the category). Empty when no receipt itemizes the row."""
+    lines = read("SELECT i.name, i.quantity, i.subtotal, -i.amount AS amount, i.category, i.memo, i.ruled"
+                 " FROM receipt_items AS i JOIN receipts AS r ON r.receipt_id = i.receipt_id"
+                 " WHERE r.matched_id = ? ORDER BY i.line", (row_id,), db_path)
+    lines["amount"] = lines["amount"].round(2) + 0.0
+    lines["ruled"] = lines["ruled"].astype(bool)
+    return lines
+
+
+ITEM_COLUMNS = ["merchant", "count", "total", "pattern", "descriptions", "rows", "category"]
+
+
+def items_without_rule(month: str, db_path: Path | None = None) -> pd.DataFrame:
+    """The month's receipt items no item rule or typed category named, grouped by their key (the first
+    four words of the name, digits removed), largest total first. Columns: merchant (the key), count,
+    total (spent, dollars), pattern (a suggested contains pattern every name in the group matches),
+    descriptions (the names, for the page only), rows ({"description", "account", "amount"} of each
+    item, the amount signed as its charge is, for add_item_rules' examples) and category (the one the items
+    fell back to, the row's own, the commonest when they differ)."""
+    items = read("SELECT i.name, i.amount, i.category, t.account FROM receipt_items AS i"
+                 " JOIN receipts AS r ON r.receipt_id = i.receipt_id JOIN transactions AS t ON t.id = r.matched_id"
+                 " WHERE i.ruled = 0 AND t.month = ? AND r.matched_id NOT IN (SELECT id FROM splits)"
+                 " ORDER BY t.date, r.receipt_id, i.line", (month,), db_path)
+    groups: dict[str, dict] = {}
+    for name, amount, category, account in items.itertuples(index=False):
+        key = receipts.item_key(name) or normalize(name)
+        group = groups.setdefault(key, {"merchant": key, "count": 0, "cents": 0, "descriptions": [], "rows": [],
+                                        "categories": {}})
+        group["count"] += 1
+        group["cents"] += round(float(amount) * 100)
+        group["descriptions"].append(name)
+        group["rows"].append({"description": name, "account": account, "amount": float(amount)})
+        group["categories"][category] = group["categories"].get(category, 0) + 1
+    for group in groups.values():
+        group["total"] = cents(-group.pop("cents") / 100)
+        group["pattern"] = categorize.suggested_pattern(group["descriptions"])
+        counts = group.pop("categories")
+        group["category"] = min(counts, key=lambda name: (-counts[name], name))
+    ordered = sorted(groups.values(), key=lambda group: (-abs(group["total"]), group["merchant"]))
+    return pd.DataFrame(ordered, columns=ITEM_COLUMNS)
+
+
+def receipt_problems(db_path: Path | None = None) -> dict:
+    """What the last rebuild of the receipts found (categorize.receipt_summary): counts of matched,
+    typed and paid-another-way receipts, the unmatched ones by order date and total only, and the
+    problems, with no product names. For the import panel."""
+    with closing(db.connect(db_path)) as connection:
+        return categorize.receipt_summary(connection)
+
+
+def receipt_counts(db_path: Path | None = None) -> list[dict]:
+    """Imported receipts by source, for the import panel: {"source", "matched", "paid_other_way",
+    "unmatched"} counts of charge groups, in source order. Typed receipts are not counted here."""
+    found = read("SELECT source, SUM(matched_id IS NOT NULL) AS matched, SUM(paid_other_way = 1) AS paid,"
+                 " SUM(matched_id IS NULL AND paid_other_way = 0) AS unmatched FROM receipts"
+                 " WHERE source != 'typed' GROUP BY source ORDER BY source", (), db_path)
+    return [{"source": row.source, "matched": int(row.matched), "paid_other_way": int(row.paid),
+             "unmatched": int(row.unmatched)} for row in found.itertuples()]
 
 
 def income_and_spending(db_path: Path | None = None) -> pd.DataFrame:
@@ -302,9 +460,9 @@ def income_and_spending(db_path: Path | None = None) -> pd.DataFrame:
     income = ",".join("?" for _ in config.INCOME_CATEGORIES)
     spending = ",".join("?" for _ in config.SPENDING_CATEGORIES)
     frame = read(
-        f"SELECT month, SUM(CASE WHEN category IN ({income}) THEN amount ELSE 0 END) AS income,"
-        f" -SUM(CASE WHEN category IN ({spending}) THEN amount ELSE 0 END) AS spending"
-        " FROM transactions GROUP BY month",
+        f"SELECT month, SUM(CASE WHEN parent IN ({income}) THEN amount ELSE 0 END) AS income,"
+        f" -SUM(CASE WHEN parent IN ({spending}) THEN amount ELSE 0 END) AS spending"
+        " FROM transaction_lines GROUP BY month",
         (*config.INCOME_CATEGORIES, *config.SPENDING_CATEGORIES),
         db_path,
     )
@@ -358,7 +516,7 @@ def balance_rows(db_path: Path | None = None) -> pd.DataFrame:
 
 
 def month_end_balance(kind: str, account_readings: pd.DataFrame, account_rows: pd.DataFrame, month: str,
-                      reach_from: date | None = None) -> dict | None:
+                      reach_from: date | None = None, end: date | None = None) -> dict | None:
     """One account's balance at a month end, from its readings (oldest first) and its transactions:
     {"balance", "as_of" (the reading's date), "exact", "estimated"}, or None when it can't be known.
 
@@ -372,10 +530,13 @@ def month_end_balance(kind: str, account_readings: pd.DataFrame, account_rows: p
     reach_from, the earliest transaction from the account's institution: before it, the exports
     don't cover the gap. There an investment account's balance is an estimate: the first reading
     less the money put in between, as if the market stood still.
+
+    end is the day the balance is for: the month's last day unless given (today, for the month
+    under way: see today_balances).
     """
     if account_readings.empty:
         return None
-    end = month_end(month)
+    end = end or month_end(month)
     first = account_readings.iloc[0]
     if (first["as_of"] - end).days > READING_WINDOW_DAYS:
         if reach_from is None or end < reach_from:
@@ -411,17 +572,18 @@ def money_in(account_rows: pd.DataFrame, month: str) -> float:
     return cents(own["amount"].sum())
 
 
-def as_of_label(kind: str, as_of: date, exact: bool, month: str, estimated: bool = False) -> str:
+def as_of_label(kind: str, as_of: date, exact: bool, month: str, estimated: bool = False,
+                end: date | None = None) -> str:
     """How a month-end balance was known: the reading's day; "carried" after it for an older
     investment reading; "est. from" it for an investment balance estimated back from a later
-    reading; "from transactions" when a cash, card or loan reading was brought to the month end by
-    the transactions in between."""
+    reading; "from transactions" when a cash, card or loan reading was brought to the month end (or
+    to end, the day the balance is for) by the transactions in between."""
     day = f"{as_of:%b} {as_of.day}"
     if estimated:
         return f"est. from {day}"
     if kind in config.INVESTMENT_KINDS:
         return day if exact else f"{day}, carried"
-    return day if as_of == month_end(month) else f"{day}, from transactions"
+    return day if as_of == (end or month_end(month)) else f"{day}, from transactions"
 
 
 def reach_dates(rows: pd.DataFrame) -> dict[str, date]:
@@ -460,9 +622,35 @@ def month_end_balances(today: date | None = None, db_path: Path | None = None) -
     return (months[months.index(shown[0]):] if shown else []), balances
 
 
+def today_balances(today: date, db_path: Path | None = None) -> dict[str, dict]:
+    """Every account's balance today, for the Net worth tab's last point, when some reading on or
+    before today belongs to the month under way (served_month): a positions download from the 28th,
+    or the 15th, which no month end before today can use. {account: month_end_balance with end set
+    to today}, by the month-end rules: an investment reading within READING_WINDOW_DAYS of today is
+    exact, an older one is carried; a cash, card or loan reading is brought to today by the
+    transactions since. Empty when no reading is that new, so a download from the 2nd, which stands
+    for the month just ended, adds no point of its own."""
+    all_readings = readings(db_path)
+    this_month = today.strftime("%Y-%m")
+    if not any(day <= today and served_month(day) == this_month for day in all_readings["as_of"]):
+        return {}
+    all_rows = balance_rows(db_path)
+    reach = reach_dates(all_rows)
+    found = {}
+    for key, spec in config.ACCOUNTS.items():
+        own_readings = all_readings[(all_readings["account"] == key) & (all_readings["as_of"] <= today)].reset_index(drop=True)
+        balance = month_end_balance(spec["kind"], own_readings, all_rows[all_rows["account"] == key], this_month,
+                                    reach.get(key), end=today)
+        if balance:
+            found[key] = balance
+    return found
+
+
 def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     """Everything the Net worth tab shows, for the month ends before today from the first one any
-    account has a balance for:
+    account has a balance for, then today, when a reading belongs to the month under way
+    (today_balances; "today" is then that date, and the month under way, the last of "months",
+    stands for today rather than its end; else "today" is None):
 
     "months": those months; "by_kind": a table of each kind's total per month (debts negative);
     "by_account": each account's month-end balance per month, a column per account key that has
@@ -475,8 +663,14 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     """
     today = today or date.today()
     empty = {"months": [], "by_kind": pd.DataFrame(), "by_account": pd.DataFrame(), "total": pd.Series(dtype=float),
-             "accounts": pd.DataFrame(), "estimated": [], "latest": None, "previous": None, "change": None, "market": None, "you": None}
+             "accounts": pd.DataFrame(), "estimated": [], "latest": None, "previous": None, "change": None, "market": None,
+             "you": None, "today": None}
     months, balances = month_end_balances(today, db_path)
+    current = today_balances(today, db_path)
+    if current:
+        months = [*months, today.strftime("%Y-%m")]
+        for key, found in current.items():
+            balances.setdefault(key, {})[months[-1]] = found
     if not months:
         return empty
     all_rows = balance_rows(db_path)
@@ -496,7 +690,7 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     latest, previous = months[-1], (months[-2] if len(months) > 1 else None)
     rows = []
     for key, spec in config.ACCOUNTS.items():
-        now = balances[key].get(latest)
+        now = balances.get(key, {}).get(latest)
         if now is None:
             continue
         before = balances[key].get(previous) if previous else None
@@ -520,7 +714,7 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
             "estimated": estimated,
             "latest": latest,
             "previous": previous, "change": change, "market": market,
-            "you": cents(change - market) if market is not None else None}
+            "you": cents(change - market) if market is not None else None, "today": today if current else None}
 
 
 HOLDING_COLUMNS = ["key", "as_of", "symbol", "description", "quantity", "price", "value", "cost_basis", "gain"]
@@ -643,7 +837,8 @@ WHERE account.kind = 'cash' AND partner_account.kind IN ('brokerage', 'retiremen
 
 def category_totals(first: str, last: str, db_path: Path | None = None) -> pd.Series:
     """The sum of amounts in each category over the months first through last, signed, to cents."""
-    rows = read("SELECT category, SUM(amount) AS amount FROM transactions WHERE month BETWEEN ? AND ? GROUP BY category",
+    rows = read("SELECT parent AS category, SUM(amount) AS amount FROM transaction_lines"
+                " WHERE month BETWEEN ? AND ? GROUP BY parent",
                 (first, last), db_path)
     return rows.set_index("category")["amount"].round(2) + 0.0
 

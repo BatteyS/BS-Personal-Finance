@@ -142,11 +142,11 @@ def test_fidelity_keeps_bom_line_endings_labels_and_footer(tmp_path):
 
 def test_a_positions_file_keeps_its_labels_and_zeroes_every_number(tmp_path):
     source = tmp_path / "Portfolio_Positions_Nov-02-2026.csv"
-    source.write_text(POSITIONS, newline="")
+    source.write_text(POSITIONS, newline="", encoding="utf-8")
     target, counts = scrub.scrub_file(source, tmp_path / "samples", [], 1, {})
 
     assert target.name == "Portfolio_Positions_Nov-02-2026.scrubbed.csv"  # the download's date stays in the name
-    text = target.read_text()
+    text = target.read_text(encoding="utf-8")
     for secret in ["12345678", "87654321", "1,234.56", "1234.56", "2,941.26", "280.12", "10.5", "1.20", "12.60",
                    "341.26", "2,600.00", "247.62", "29.57", "70.07", "13.13", "0.43", "15.00"]:
         assert secret not in text
@@ -244,7 +244,7 @@ def test_header_with_no_data_rows_is_refused():
 
 def test_cli_prints_counts_never_values(tmp_path, capsys):
     source = tmp_path / "stmt.csv"
-    source.write_text(BOFA)
+    source.write_text(BOFA, encoding="utf-8")
     assert scrub.main([str(source), "--out", str(tmp_path / "samples"), "--redact", "Jane Example"]) == 0
     printed = capsys.readouterr().out
     assert "stmt.scrubbed.csv" in printed and "5 data rows" in printed
@@ -254,7 +254,7 @@ def test_cli_prints_counts_never_values(tmp_path, capsys):
 
 def test_existing_output_is_kept_unless_forced(tmp_path):
     source = tmp_path / "stmt.csv"
-    source.write_text(BOFA)
+    source.write_text(BOFA, encoding="utf-8")
     out_dir = tmp_path / "samples"
     scrub.scrub_file(source, out_dir, [], 1, {})
     with pytest.raises(ValueError, match="already exists"):
@@ -264,7 +264,7 @@ def test_existing_output_is_kept_unless_forced(tmp_path):
 
 def test_unrecognized_file_is_refused_without_echoing_it(tmp_path, capsys):
     source = tmp_path / "mystery.csv"
-    source.write_text("Name,Balance\nTEST PERSON,12345.67\n")
+    source.write_text("Name,Balance\nTEST PERSON,12345.67\n", encoding="utf-8")
     assert scrub.main([str(source), "--out", str(tmp_path / "samples")]) == 1
     printed = capsys.readouterr()
     assert "no header row" in printed.err

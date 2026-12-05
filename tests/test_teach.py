@@ -1,9 +1,10 @@
 """Tests for teaching the tracker a new file: reading it, guessing its columns, previewing it,
-adding an account, and saving a layout, an OFX match or what a Fidelity file's accounts are, then
-the page's forms. All made up."""
+adding an account, and saving a layout, an OFX match, what a Fidelity file's accounts are or the
+account a Bank of America or Amex file goes to, then the page's forms. All made up."""
 
 import shutil
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ import config
 import db
 import formats
 import load
+import queries
 
 CARD = """Transaction Date,Post Date,Description,Category,Type,Amount,Memo
 10/14/2026,10/15/2026,CORNER CAFE,Food & Drink,Sale,-12.50,
@@ -47,7 +49,7 @@ def data_folder(tmp_path, monkeypatch):
 
 def write(tmp_path: Path, name: str, text: str) -> Path:
     path = tmp_path / name
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8", newline="")  # as downloaded: Windows mustn't add \r to a \r\n
     return path
 
 
@@ -127,7 +129,7 @@ def test_teaching_debit_and_credit_columns(tmp_path):
 def test_teaching_an_ofx_account(tmp_path):
     [result] = actions.teach_ofx(write(tmp_path, "statement.qfx", OFX), "4321", "bofa_checking")
     assert result["rows_new"] == 1
-    assert 'account_ends = "4321"' in config.FORMATS_PATH.read_text()
+    assert 'account_ends = "4321"' in config.FORMATS_PATH.read_text(encoding="utf-8")
 
 
 def test_a_bad_layout_changes_nothing(tmp_path):
@@ -331,7 +333,7 @@ def test_a_page_started_setup_learns_its_fidelity_accounts(started_by_the_page, 
     assert categories == {"roth_ira": "retirement", "cash_management_individual": "transfer"}  # not spending
     again = write(tmp_path, "Accounts_History (1).csv", FIDELITY_HISTORY)
     assert actions.import_files([again])[0]["rows_duplicate"] == 5  # the next download just imports
-    text = (tmp_path / "accounts.toml").read_text()
+    text = (tmp_path / "accounts.toml").read_text(encoding="utf-8")
     assert '\n\n[[account]]\nkey = "individual_tod"\nname = "Individual - TOD"\ninstitution = "fidelity"\n' in text
     assert "Z00000002" not in text  # never an account number
 
@@ -394,7 +396,7 @@ def test_rows_filed_under_an_example_account_before_are_found_again(first_run, t
     whose rows those were, and choosing it brings them back under its key, with nothing counted twice."""
     actions.import_files([write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY)])
     (tmp_path / "accounts.toml").write_text(actions.FIRST_ACCOUNTS + actions.account_block(
-        {"key": "rewards_card", "name": "Rewards Card", "institution": "chase", "kind": "credit"}))
+        {"key": "rewards_card", "name": "Rewards Card", "institution": "chase", "kind": "credit"}), encoding="utf-8")
     config.reload_accounts()
     monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
     path = write(tmp_path, "Accounts_History (1).csv", FIDELITY_HISTORY)
@@ -419,10 +421,10 @@ def test_an_account_fidelity_renamed_keeps_its_key_and_its_old_name(tmp_path):
     [unknown] = actions.import_files([path])
     assert unknown["labels"] == ["Joint Account", "WIDGETCO 401(K) PLAN"]
     assert unknown["matched"] == ["fidelity_cash", "fidelity_hsa", "fidelity_roth"]
-    before = (tmp_path / "accounts.toml").read_text()
+    before = (tmp_path / "accounts.toml").read_text(encoding="utf-8")
     actions.teach_fidelity(path, {"Joint Account": {"key": "fidelity_household"},
                                   "WIDGETCO 401(K) PLAN": {"name": "New job 401(k)", "kind": "retirement", "cap": "401k"}})
-    after = (tmp_path / "accounts.toml").read_text()
+    after = (tmp_path / "accounts.toml").read_text(encoding="utf-8")
     assert after.startswith(before.replace('fidelity_label = "JOINT WROS"',
                                            'fidelity_label = "JOINT WROS"\nfidelity_names = ["JOINT ACCOUNT"]').rstrip("\n"))
     assert "# rollovers between the plans" in after  # comments and layout kept
@@ -447,10 +449,10 @@ def test_an_account_fidelity_renamed_keeps_its_key_and_its_old_name(tmp_path):
 ])
 def test_a_bad_answer_changes_nothing(tmp_path, choices, message):
     path = write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY.replace("Individual - TOD", "Joint Account"))
-    before = (tmp_path / "accounts.toml").read_text()
+    before = (tmp_path / "accounts.toml").read_text(encoding="utf-8")
     with pytest.raises(config.AccountsError, match=message):
         actions.teach_fidelity(path, choices)
-    assert (tmp_path / "accounts.toml").read_text() == before and stored() == []
+    assert (tmp_path / "accounts.toml").read_text(encoding="utf-8") == before and stored() == []
 
 
 def test_two_names_for_one_fidelity_account_are_refused(tmp_path):
@@ -622,3 +624,154 @@ def test_accounts_a_positions_file_skipped_can_be_added_from_the_sidebar(tmp_pat
     with closing(db.connect()) as connection:
         readings = connection.execute("SELECT account, as_of, balance FROM balances ORDER BY account").fetchall()
     assert readings == [("fidelity_brokerage", "2026-11-02", 2500.0), ("kids_savings", "2026-11-02", 300.0)]
+
+
+# ---------------------------------------------------------------- Bank of America and Amex accounts that aren't yours yet
+
+BOFA_STATEMENT = ("Date,Description,Amount,Running Bal.\n"
+                  "10/02/2026,AMERICAN EXPRESS DES:ACH PMT,-250.00,1750.00\n"
+                  "10/17/2026,CORNER CAFE,-12.50,1737.50\n")
+AMEX_ACTIVITY = ("Date,Description,Amount\n"
+                 "10/03/2026,AUTOPAY PAYMENT - THANK YOU,-250.00\n"
+                 "10/04/2026,BLUE BOTTLE COFFEE,5.00\n")
+
+
+def balances() -> list[tuple]:
+    with closing(db.connect()) as connection:
+        return connection.execute("SELECT account, as_of, balance FROM balances ORDER BY account, as_of").fetchall()
+
+
+def categories(amount: float) -> list[tuple]:
+    """(account, category) of every row moving this much money, either way."""
+    with closing(db.connect()) as connection:
+        return connection.execute("SELECT account, category FROM transactions WHERE abs(amount) = ? ORDER BY account",
+                                  (amount,)).fetchall()
+
+
+def test_a_page_started_setup_adds_bank_of_america_then_amex(started_by_the_page, tmp_path):
+    """After teaching a card first, accounts.toml has neither bofa_checking nor amex. A Bank of
+    America file then asks for its account instead of filing rows under one that isn't yours, and
+    adding it keeps the key the rows always have; adding Amex after it brings the example's
+    card-payment pair, so the payment is a transfer on both sides."""
+    bofa = write(tmp_path, "stmt.csv", BOFA_STATEMENT)
+    [unknown] = actions.import_files([bofa])
+    assert (unknown["unknown"], unknown["path"]) == ("bofa", str(bofa))
+    assert "bofa_checking, which isn't among your accounts yet" in unknown["error"]
+    assert stored() == [] and balances() == []  # nothing filed under an account that isn't yours
+    [result] = actions.teach_built_in(bofa, "bofa")
+    assert result["rows_new"] == 2
+    assert config.ACCOUNTS["bofa_checking"] == {"institution": "bofa", "kind": "cash", "cap_key": None,
+                                                "name": "BofA checking"}
+    assert config.TRANSFER_PAIRS == []  # none of the example's pairs has a side that's yours yet
+    assert balances() == [("bofa_checking", "2026-10-02", 1750.0), ("bofa_checking", "2026-10-17", 1737.5)]
+
+    amex = write(tmp_path, "activity.csv", AMEX_ACTIVITY)
+    [unknown] = actions.import_files([amex])
+    assert unknown["unknown"] == "amex" and len(stored()) == 2
+    [result] = actions.teach_built_in(amex, "amex", name="Blue Cash")
+    assert result["rows_new"] == 2
+    assert list(config.ACCOUNTS) == ["rewards_card", "bofa_checking", "amex"]
+    assert config.ACCOUNTS["amex"] == {"institution": "amex", "kind": "credit", "cap_key": None, "name": "Blue Cash"}
+    assert config.TRANSFER_PAIRS == [{"accounts": ("bofa_checking", "amex"),
+                                      "hints": {"bofa_checking": "AMERICAN EXPRESS", "amex": "PAYMENT"}}]
+    assert categories(250) == [("amex", "transfer"), ("bofa_checking", "transfer")]  # neither spending nor income
+    assert actions.import_files([write(tmp_path, "stmt (1).csv", BOFA_STATEMENT)])[0]["rows_duplicate"] == 2
+    text = (tmp_path / "accounts.toml").read_text(encoding="utf-8")
+    assert '\n\n[[account]]\nkey = "bofa_checking"\nname = "BofA checking"\ninstitution = "bofa"\nkind = "cash"\n' in text
+
+
+def test_a_fresh_install_imports_bank_of_america_and_amex_on_the_example_accounts_as_before(first_run, tmp_path):
+    results = actions.import_files([write(tmp_path, "stmt.csv", BOFA_STATEMENT),
+                                    write(tmp_path, "activity.csv", AMEX_ACTIVITY)])
+    assert [result["rows_new"] for result in results] == [2, 2] and not (tmp_path / "accounts.toml").exists()
+    assert categories(250) == [("amex", "transfer"), ("bofa_checking", "transfer")]
+
+
+def test_amex_without_bank_of_america_is_paid_from_the_account_you_choose(started_by_the_page, tmp_path):
+    actions.add_account("Chase checking", "cash", "chase")
+    amex = write(tmp_path, "activity.csv", AMEX_ACTIVITY)
+    actions.import_files([amex])
+    before = (tmp_path / "accounts.toml").read_text(encoding="utf-8")
+    with pytest.raises(config.AccountsError, match="bofa_checking isn't one of your accounts"):
+        actions.teach_built_in(amex, "amex", paid_from="bofa_checking")
+    assert (tmp_path / "accounts.toml").read_text(encoding="utf-8") == before and stored() == []
+    actions.teach_built_in(amex, "amex", paid_from="chase_checking", payment_hint="amex epayment")
+    assert config.TRANSFER_PAIRS == [{"accounts": ("chase_checking", "amex"), "hints": {"chase_checking": "AMEX EPAYMENT"}}]
+    assert len(stored()) == 2
+
+
+def test_bofa_checking_comes_with_the_example_pairs_to_accounts_you_have(started_by_the_page, tmp_path):
+    """Only pairs whose other side is yours: here Amex and Fidelity's Cash Management, both added
+    back from the example first, but not the example's brokerage, which isn't yours."""
+    actions.teach_built_in(write(tmp_path, "activity.csv", AMEX_ACTIVITY), "amex")
+    examples, _ = actions.example_setup()
+    (tmp_path / "accounts.toml").write_text((tmp_path / "accounts.toml").read_text(encoding="utf-8")
+                                            + actions.account_block(examples["fidelity_cash"]), encoding="utf-8")
+    config.reload_accounts()
+    actions.teach_built_in(write(tmp_path, "stmt.csv", BOFA_STATEMENT), "bofa")
+    assert sorted(sorted(pair["accounts"]) for pair in config.TRANSFER_PAIRS) == [
+        ["amex", "bofa_checking"], ["bofa_checking", "fidelity_cash"]]
+
+
+def test_rows_filed_under_bofa_checking_before_are_found_again(first_run, tmp_path, monkeypatch):
+    """A setup from before the page kept them: Bank of America was imported on the example
+    accounts, then teaching a card started an accounts.toml without bofa_checking, leaving its rows
+    and balances under an account that isn't yours, out of Net worth. The next Bank of America file
+    asks for the account on the page; adding it, under the same key, finds them again, with
+    nothing counted twice."""
+    from streamlit.testing.v1 import AppTest
+
+    actions.import_files([write(tmp_path, "stmt.csv", BOFA_STATEMENT)])
+    (tmp_path / "accounts.toml").write_text(actions.FIRST_ACCOUNTS + actions.account_block(
+        {"key": "rewards_card", "name": "Rewards Card", "institution": "chase", "kind": "credit"}), encoding="utf-8")
+    config.reload_accounts()
+    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
+    assert list(actions.unclaimed_accounts()) == ["bofa_checking"]
+    assert queries.net_worth(date(2026, 11, 15))["accounts"].empty  # the orphaned balances count nowhere
+    [unknown] = actions.import_files([write(tmp_path, "stmt (1).csv", BOFA_STATEMENT)])
+    assert unknown["unknown"] == "bofa"
+    prefix = f"bofa_{unknown['file']}"
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = [unknown]
+    page.run()
+    assert not page.exception
+    assert any("imported before are already filed under it" in caption.value for caption in page.caption)
+    assert page.text_input(key=f"{prefix}_name").value == "BofA checking"
+    page.button(key=f"{prefix}_save").click().run()
+    assert not page.exception
+    [result] = page.session_state["import_results"]
+    assert (result["rows_new"], result["rows_duplicate"]) == (0, 2)
+    assert actions.unclaimed_accounts() == {}
+    accounts = queries.net_worth(date(2026, 11, 15))["accounts"]
+    assert accounts[["key", "balance"]].values.tolist() == [["bofa_checking", 1737.5]]
+
+
+def test_the_page_adds_bank_of_america_and_amex_from_one_import(started_by_the_page, tmp_path):
+    """Two Bank of America files and an Amex one in one upload. Amex asks which account pays it,
+    since nothing of yours does yet. Saving the first Bank of America form imports the other file
+    too; then Amex is paid by it, as in the example, and no longer asks."""
+    from streamlit.testing.v1 import AppTest
+
+    files = [write(tmp_path, "stmt.csv", BOFA_STATEMENT), write(tmp_path, "Sep.csv", BOFA_STATEMENT),
+             write(tmp_path, "activity.csv", AMEX_ACTIVITY)]
+    results = actions.import_files(files)
+    assert [result["unknown"] for result in results] == ["bofa", "bofa", "amex"]
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = results
+    page.run()
+    assert not page.exception
+    assert page.subheader[0].value == "Teach these 3 files"
+    assert sum("Bank of America's account isn't among yours yet" in warning.value for warning in page.warning) == 2
+    assert page.selectbox(key="amex_activity.csv_payer").options == ["None of these"]  # the card pays nothing
+    page.button(key="bofa_stmt.csv_save").click().run()
+    assert not page.exception
+    assert page.subheader[0].value == "Teach this file"
+    assert [(result["file"], result.get("rows_new")) for result in page.session_state["import_results"]] == [
+        ("activity.csv", None), ("stmt.csv", 2), ("Sep.csv", 0)]
+    assert "amex_activity.csv_payer" not in [box.key for box in page.selectbox]
+    assert any("between it and BofA checking is matched up as transfers" in caption.value for caption in page.caption)
+    page.button(key="amex_activity.csv_save").click().run()
+    assert not page.exception
+    assert not [heading for heading in page.subheader if heading.value.startswith("Teach")]
+    assert list(config.ACCOUNTS) == ["rewards_card", "bofa_checking", "amex"]
+    assert categories(250) == [("amex", "transfer"), ("bofa_checking", "transfer")]

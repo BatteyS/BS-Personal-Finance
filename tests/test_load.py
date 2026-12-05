@@ -271,6 +271,34 @@ def test_a_bad_amount_names_its_row(tmp_path):
     assert result["error"] == "row 2: the amount 'abc' is not a number"
 
 
+def without_bofa_and_amex(monkeypatch) -> None:
+    """Accounts with neither bofa_checking nor amex, as an accounts.toml the page started has."""
+    monkeypatch.setattr(config, "ACCOUNTS", {key: spec for key, spec in config.ACCOUNTS.items()
+                                             if key not in load.BUILT_IN_ACCOUNTS.values()})
+
+
+def test_a_bofa_or_amex_file_whose_account_is_not_yours_is_a_file_to_teach(tmp_path, monkeypatch):
+    """Their rows always go to bofa_checking and amex. With those not among your accounts, each file
+    stops as one for the page to teach, with nothing stored under an account no one has."""
+    without_bofa_and_amex(monkeypatch)
+    db_path = tmp_path / "finance.db"
+    paths = [write(tmp_path, "stmt.csv", BOFA), write(tmp_path, "activity.csv", AMEX)]
+    results = load.load_files(paths, db_path)
+    assert [(result["unknown"], result["path"]) for result in results] == [("bofa", str(paths[0])), ("amex", str(paths[1]))]
+    assert results[0]["error"] == ("its rows go to the account bofa_checking, which isn't among your accounts yet: add it "
+                                   "on the page, or copy its [[account]] from accounts.example.toml into accounts.toml")
+    assert stored(db_path) == []
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT count(*) FROM balances").fetchone() == (0,)
+
+
+def test_a_broken_bofa_file_says_what_is_wrong_before_asking_for_its_account(tmp_path, monkeypatch):
+    without_bofa_and_amex(monkeypatch)
+    text = "Date,Description,Amount,Running Bal.\n10/04/2026,COFFEE,abc,0.00\n"
+    [result] = load.load_files([write(tmp_path, "stmt.csv", text)], tmp_path / "finance.db")
+    assert result["error"] == "row 2: the amount 'abc' is not a number" and "unknown" not in result
+
+
 def test_the_accounts_table_follows_config(tmp_path):
     db_path = tmp_path / "finance.db"
     db.connect(db_path).close()

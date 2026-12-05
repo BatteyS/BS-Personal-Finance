@@ -33,6 +33,56 @@ def test_the_charts_take_the_palette_from_each_theme():
     assert theme["dark"]["chartSequentialColors"][-1] == theme["dark"]["textColor"]  # ends at the cream ink
 
 
+def test_the_theme_holds_the_design_systems_colors():
+    """config.toml can't read assets/tokens.css, so it repeats its values: they must agree. The
+    cards behind are the surface in dark and the step below it in light. The charts' palettes are
+    the design system's chart group: its slots that name a token are checked here, and the colors
+    only charts use (the dimmed gold, the tan, the ramps) are set only in config.toml."""
+    import tokens
+
+    with (ROOT / ".streamlit" / "config.toml").open("rb") as file:
+        theme = tomllib.load(file)["theme"]
+    roles = {"primaryColor": "accent", "linkColor": "accent", "backgroundColor": "bg", "textColor": "text",
+             "borderColor": "border", "redColor": "danger", "redBackgroundColor": "danger-soft",
+             "orangeColor": "warn", "orangeBackgroundColor": "warn-soft", "greenColor": "ok",
+             "greenBackgroundColor": "ok-soft", "blueColor": "accent", "blueBackgroundColor": "accent-soft"}
+    for mode, colors in tokens.read().items():
+        assert {option: theme[mode][option] for option in roles} == {option: colors[name] for option, name in roles.items()}
+        assert theme[mode]["secondaryBackgroundColor"] in (colors["surface"], colors["surface-2"])
+        slots = theme[mode]["chartCategoricalColors"]
+        other = colors["text"] if mode == "dark" else colors["muted"]  # light's cream ink is the quieter brown
+        assert [slots[0], slots[1], slots[4], slots[5]] == [colors["accent"], other, colors["bg"], colors["border"]]
+
+
+def test_every_chart_mark_stands_out_from_the_page():
+    """The marks (gold, the other lines, the dimmed gold of money taken out, spending's tan) are data,
+    so each holds 3:1 against the page in both modes. The ring's paler steps don't: its slices are
+    labeled with their names and amounts."""
+    with (ROOT / ".streamlit" / "config.toml").open("rb") as file:
+        theme = tomllib.load(file)["theme"]
+
+    def luminance(color: str) -> float:
+        channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    for mode in ("light", "dark"):
+        page = luminance(theme[mode]["backgroundColor"])
+        for mark in theme[mode]["chartCategoricalColors"][:4]:
+            light, dark = sorted((luminance(mark), page), reverse=True)
+            assert (light + 0.05) / (dark + 0.05) >= 3, (mode, mark)
+
+
+def test_the_style_rules_use_the_tokens_and_follow_the_theme():
+    """Every token is a variable on the page; a color that differs by mode is light-dark(light, dark),
+    and nothing forces the dark scheme on a light page."""
+    import tokens
+
+    css = tokens.css()
+    assert "--accent: light-dark(#8f6208, #f2c14e);" in css and "--font-mono: ui-monospace" in css
+    assert "color-scheme" not in css
+
+
 def this_month_page(tmp_path, monkeypatch):
     """The page on made-up rows: four kinds of spending in October, and money into brokerage in
     September and back out in October."""
@@ -99,7 +149,7 @@ def test_the_ring_fades_fast_from_darkest_yellow_and_the_smallest_share_off_whit
     assert pie["marker"]["line"] == {"color": "#000005", "width": 2}  # a gap of background between slices
 
 
-def test_brokerage_bars_are_gold_for_money_in_and_a_step_off_the_background_for_money_out(tmp_path, monkeypatch):
+def test_brokerage_bars_are_gold_for_money_in_and_a_dimmed_gold_for_money_out(tmp_path, monkeypatch):
     charts = this_month_page(tmp_path, monkeypatch)
     inflow = charts["inflow"]["data"][0]
     assert inflow["type"] == "bar"
@@ -121,17 +171,17 @@ def test_safari_gets_the_app_icon_at_an_address_of_its_own(tmp_path, monkeypatch
     import icon
 
     (tmp_path / "favicon.png").write_bytes(b"streamlit's logo")
-    (tmp_path / "index.html").write_text(STREAMLIT_PAGE)
+    (tmp_path / "index.html").write_text(STREAMLIT_PAGE, encoding="utf-8")
     assert icon.install_favicon(tmp_path)
     assert (tmp_path / "favicon.png").read_bytes() == icon.draw(icon.FAVICON_SIZE, square=True)
-    page = (tmp_path / "index.html").read_text()
+    page = (tmp_path / "index.html").read_text(encoding="utf-8")
     first = re.search(r'<link rel="shortcut icon" href="\./favicon\.png\?v=([0-9a-f]{12})" />', page)
     assert first and page.count("favicon") == 1
     assert not icon.install_favicon(tmp_path)  # already so: nothing written
 
     monkeypatch.setattr(icon, "draw", lambda size, square=False: b"a new icon")
     assert icon.install_favicon(tmp_path)
-    again = re.search(r'favicon\.png\?v=([0-9a-f]{12})"', (tmp_path / "index.html").read_text())
+    again = re.search(r'favicon\.png\?v=([0-9a-f]{12})"', (tmp_path / "index.html").read_text(encoding="utf-8"))
     assert again.group(1) != first.group(1) and (tmp_path / "favicon.png").read_bytes() == b"a new icon"
 
 
@@ -144,17 +194,17 @@ def test_safari_favorites_find_the_home_screen_icon_in_streamlits_page(tmp_path,
     import icon
 
     (tmp_path / "favicon.png").write_bytes(b"streamlit's logo")
-    (tmp_path / "index.html").write_text(STREAMLIT_PAGE)
+    (tmp_path / "index.html").write_text(STREAMLIT_PAGE, encoding="utf-8")
     assert icon.install_favicon(tmp_path)
     assert (tmp_path / "apple-touch-icon.png").read_bytes() == icon.draw(icon.TOUCH_SIZE, square=True)
     assert (f'<link rel="shortcut icon" href="./favicon.png?v={icon.version()}" />'
             f'<link rel="apple-touch-icon" href="./apple-touch-icon.png?v={icon.version()}" />'
-            ) in (tmp_path / "index.html").read_text()
+            ) in (tmp_path / "index.html").read_text(encoding="utf-8")
     assert not icon.install_favicon(tmp_path)  # already so: nothing written
 
     monkeypatch.setattr(icon, "draw", lambda size, square=False: b"a new icon, %d px" % size)
     assert icon.install_favicon(tmp_path)
-    page = (tmp_path / "index.html").read_text()
+    page = (tmp_path / "index.html").read_text(encoding="utf-8")
     assert page.count('rel="apple-touch-icon"') == 1 and f"apple-touch-icon.png?v={icon.version()}" in page
     assert (tmp_path / "apple-touch-icon.png").read_bytes() == b"a new icon, 180 px"
 
@@ -195,12 +245,12 @@ def test_the_installed_streamlit_is_where_the_icon_goes():
 
 
 def test_every_launcher_puts_the_icon_in_the_tab_before_the_page_starts():
-    launch = (ROOT / "launch.sh").read_text()
+    launch = (ROOT / "launch.sh").read_text(encoding="utf-8")
     for mode in ("--serve-always", "--serve"):
         block = launch[launch.index(f'if [ "${{1:-}}" = {mode} ]; then'):]
         assert block.index("tab_icon") < block.index("streamlit run")
     assert "icon.py --favicon" in launch
-    assert re.search(r"RUN .*icon\.py .*--favicon", (ROOT / "Dockerfile").read_text())
+    assert re.search(r"RUN .*icon\.py .*--favicon", (ROOT / "Dockerfile").read_text(encoding="utf-8"))
 
 
 def test_a_click_on_the_monogram_opens_seanbattey_com(tmp_path, monkeypatch):

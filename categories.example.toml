@@ -1,0 +1,11 @@
+# Categories of your own, added on the page. You can edit this by hand too, then click Re-run rules.
+# A spending category counts as spending (the ring, Budget vs actual, the income statement's
+# expenses); an income category counts as income. The built-in categories are in config.py.
+# Copy it to the data folder as categories.toml to start from these made-up examples.
+spending = ["pets"]
+income = ["side work"]
+
+[sub]  # subcategories: a parent = its subcategories, which count toward the parent
+utilities = ["electric", "internet", "phone"]
+groceries = ["household"]
+pets = ["vet", "food"]

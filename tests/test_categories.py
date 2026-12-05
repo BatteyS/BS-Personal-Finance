@@ -1,4 +1,4 @@
-"""Tests for categories of your own: adding one, where it shows up at once (rules, the add-rule form,
+"""Tests for categories of your own: adding one, where it shows up at once (rules, the Uncategorized table,
 the budget, spending and income), renaming or removing one that nothing uses, hand edits, and
 existing data carrying on as it was. All made up; conftest gives each test an empty categories.toml
 path and the built-in lists."""
@@ -43,7 +43,7 @@ def stored_categories() -> dict[str, str]:
 
 def budget_with_vet_line() -> None:
     """The example budget plus a Vet line compared with pets."""
-    config.BUDGET_PATH.write_text(budget.BUDGET_EXAMPLE.read_text() + VET_LINE)
+    config.BUDGET_PATH.write_text(budget.BUDGET_EXAMPLE.read_text(encoding="utf-8") + VET_LINE, encoding="utf-8")
 
 
 # ---------------------------------------------------------------- with none of your own
@@ -144,10 +144,10 @@ def test_a_budget_line_can_be_compared_with_a_new_spending_category():
 ])
 def test_a_name_that_is_taken_or_unusable_changes_nothing(name, kind, problem):
     actions.add_category("pets", "spending")
-    before = config.CATEGORIES_PATH.read_text()
+    before = config.CATEGORIES_PATH.read_text(encoding="utf-8")
     with pytest.raises(config.CategoriesError, match=problem):
         actions.add_category(name, kind)
-    assert config.CATEGORIES_PATH.read_text() == before
+    assert config.CATEGORIES_PATH.read_text(encoding="utf-8") == before
     assert config.YOUR_CATEGORIES == {"spending": ["pets"], "income": []}
     assert not config.CATEGORIES_PATH.with_name("categories.toml.new").exists()
 
@@ -202,8 +202,8 @@ def test_the_built_in_categories_stay():
 
 
 def test_a_hand_edited_categories_file_counts_from_re_run_rules():
-    config.CATEGORIES_PATH.write_text('spending = ["Garden"]\n')
-    config.RULES_PATH.write_text("pattern,category,match\nHOME DEPOT,garden,contains\n")
+    config.CATEGORIES_PATH.write_text('spending = ["Garden"]\n', encoding="utf-8")
+    config.RULES_PATH.write_text("pattern,category,match\nHOME DEPOT,garden,contains\n", encoding="utf-8")
     rows(("h1", "amex", "2026-10-03", -45.0, "THE HOME DEPOT #1950", "uncategorized"))
     actions.rerun_rules()
     assert config.SPENDING_CATEGORIES[-2:] == ["garden", "uncategorized"]
@@ -211,12 +211,12 @@ def test_a_hand_edited_categories_file_counts_from_re_run_rules():
 
 
 def test_a_broken_categories_file_is_named_and_changes_nothing(tmp_path):
-    config.CATEGORIES_PATH.write_text('spending = ["groceries"]\n')
+    config.CATEGORIES_PATH.write_text('spending = ["groceries"]\n', encoding="utf-8")
     with pytest.raises(config.CategoriesError, match="categories.toml: 'groceries' is already a category"):
         actions.rerun_rules()
     assert config.SPENDING_CATEGORIES == config.BUILT_IN_SPENDING
     export = tmp_path / "activity.csv"
-    export.write_text("Date,Description,Amount\n10/03/2026,COSTCO WHSE #0123,210.00\n")
+    export.write_text("Date,Description,Amount\n10/03/2026,COSTCO WHSE #0123,210.00\n", encoding="utf-8")
     results = actions.import_files([export])
     assert results[0]["rows_new"] == 1  # the file is loaded all the same
     assert results[-1]["file"] == "categories.toml" and "files were loaded" in results[-1]["error"]
@@ -225,13 +225,21 @@ def test_a_broken_categories_file_is_named_and_changes_nothing(tmp_path):
 # ---------------------------------------------------------------- on the page
 
 
-def test_the_page_adds_a_category_that_the_rule_form_offers_at_once():
+def rule_table_categories(page) -> list[str]:
+    """The categories the Uncategorized table's Category column offers."""
+    import json
+
+    [table] = [frame for frame in page.dataframe if frame.proto.editing_mode]
+    return json.loads(table.proto.columns)["category"]["type_config"]["options"]
+
+
+def test_the_page_adds_a_category_that_the_rule_table_offers_at_once():
     from streamlit.testing.v1 import AppTest
 
     rows(("v1", "amex", "2026-10-03", -80.0, "PAWS VET CLINIC 0042", "uncategorized"))
     page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
     assert not page.exception
-    assert "pets" not in page.selectbox(key="rule_category").options
+    assert "pets" not in rule_table_categories(page)
     [name] = [box for box in page.sidebar.text_input if box.label == "New category"]
     name.input("Pets")
     [add] = [button for button in page.sidebar.button if button.label == "Add category"]
@@ -239,8 +247,7 @@ def test_the_page_adds_a_category_that_the_rule_form_offers_at_once():
     assert not page.exception
     assert "Added pets" in page.sidebar.success[0].value
     assert config.read_categories(config.CATEGORIES_PATH)["spending"] == ["pets"]
-    picker = page.selectbox(key="rule_category")
-    assert "pets" in picker.options and picker.value == "pets"  # the rule form starts on the new one
+    assert "pets" in rule_table_categories(page)
 
     assert page.selectbox(key="category_pick").value == "pets"
     [rename_to] = [box for box in page.sidebar.text_input if box.label == "Rename to"]
@@ -249,7 +256,7 @@ def test_the_page_adds_a_category_that_the_rule_form_offers_at_once():
     rename.click().run()
     assert not page.exception
     assert "Renamed pets to animals." in page.sidebar.success[0].value
-    options = page.selectbox(key="rule_category").options
+    options = rule_table_categories(page)
     assert "animals" in options and "pets" not in options
 
 

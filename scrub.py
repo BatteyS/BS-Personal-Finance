@@ -26,6 +26,14 @@ digits, or four digits that are not a year, becomes a stand-in of the same lengt
 run the same digits always get the same stand-in, so distinct accounts and references stay
 distinct.
 
+An Amazon order history (Retail.OrderHistory*.csv, alone or inside the .zip Amazon sends, whose
+other members are ignored and never extracted) is scrubbed too: the address, gift, tracking and
+carrier columns are dropped (header and cells); Payment Instrument Type keeps its column but each
+value becomes CARD, BANK or OTHER (gift card, points, rewards); each product name becomes
+"ITEM <n>" (the same name, the same n) unless --keep-items is passed; order ids keep their shape
+but their digits are replaced, the same id always by the same stand-in; amounts are rounded as
+above. Each order-history member becomes <member name>.scrubbed.csv.
+
 A file is refused, and nothing is written for it, when no header row or no data rows can be
 found. The script prints counts, never values. Read every output before you share it.
 """
@@ -38,7 +46,9 @@ import csv
 import io
 import re
 import sys
+import zipfile
 from collections import Counter
+from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
@@ -64,6 +74,32 @@ NAME_FIELDS = [
 ]
 
 REPORT_ORDER = ["data rows", "amounts rounded", "numbers zeroed", "numbers masked", "names redacted"]
+
+
+AMAZON_REPORT_ORDER = [
+    "data rows", "amounts rounded", "items renamed", "columns dropped", "numbers masked", "names redacted",
+]
+# The columns an Amazon order history must have, by normalized header name. Kept in one place so a
+# scrubbed sample can correct them.
+AMAZON_ORDER_ID = "order id"
+AMAZON_PRODUCT = "product name"
+AMAZON_PAYMENT = "payment instrument type"
+AMAZON_REQUIRED = [AMAZON_ORDER_ID, "order date", AMAZON_PRODUCT]
+# Columns dropped entirely: addresses, gift details, tracking and carrier, phone numbers, recipients,
+# and anything that names the product as surely as its name does (its ASIN or ISBN, a serial number).
+AMAZON_DROP = re.compile(r"address|gift|tracking|carrier|phone|recipient|\bship(ping)? to\b|billing"
+                         r"|\basin\b|\bisbn\b|serial")
+AMAZON_MONEY = re.compile(r"price|tax|charge|discount|subtotal|total|amount|refund")
+AMAZON_FILE = re.compile(r"^Retail\.OrderHistory.*\.csv$", re.IGNORECASE)
+MAX_ZIP_MEMBER = 1 << 30  # bytes; a larger member is refused rather than read into memory
+
+
+@dataclass
+class AmazonMaps:
+    """Stand-ins shared across a run so the same product or order id is always replaced the same way."""
+
+    items: dict[str, str] = field(default_factory=dict)
+    orders: dict[str, str] = field(default_factory=dict)
 
 
 def normalize_header(name: str) -> str:
@@ -213,9 +249,97 @@ def is_data_row(row: list[str], header: list[str], date_column: int | None) -> b
     return date_column is not None and len(row) > date_column and bool(DATE.match(row[date_column]))
 
 
-def scrub_text(text: str, redact: list[str], step: int, stand_ins: dict[str, str]) -> tuple[str, Counter[str]]:
+def is_amazon_header(row: list[str]) -> bool:
+    """True when a row names an order id column and a product name column."""
+    names = {normalize_header(cell) for cell in row}
+    return AMAZON_ORDER_ID in names and AMAZON_PRODUCT in names
+
+
+def payment_class(cell: str) -> str:
+    """CARD, BANK or OTHER (gift card, points, rewards, anything unrecognized); empty stays empty."""
+    # "Gift Certificate/Card" is a gift card: its "/card" must not read as a card.
+    text = re.sub(r"gift\s*(?:certificates?\s*/\s*cards?|cards?\s*/\s*certificates?|cards?|certificates?)", " ", cell.lower())
+    if not cell.strip():
+        return cell
+    if re.search(r"visa|master|amex|american express|discover|credit|debit|\bcard\b", text):
+        return "CARD"
+    if re.search(r"bank|checking|savings|\bach\b|\beft\b", text):
+        return "BANK"
+    return "OTHER"
+
+
+def mask_order_id(order_id: str, orders: dict[str, str]) -> str:
+    """Keep the id's shape (digits and separators), replace its digits; one id, one stand-in."""
+    key = order_id.strip()
+    if key not in orders:
+        total = sum(len(run) for run in DIGITS.findall(key))
+        digits = iter(str(len(orders) + 1).zfill(total)[-total:] if total else "")
+        orders[key] = re.sub(r"\d", lambda _: next(digits), key)
+    return orders[key]
+
+
+def scrub_amazon_text(
+    text: str, redact: list[str], step: int, stand_ins: dict[str, str],
+    keep_items: bool = False, maps: AmazonMaps | None = None,
+) -> tuple[str, Counter[str]]:
+    """Scrub an Amazon order history. Returns the scrubbed text and counts of what changed."""
+    maps = maps if maps is not None else AmazonMaps()
+    rows = [row for row in csv.reader(io.StringIO(text, newline="")) if any(cell.strip() for cell in row)]
+    if not rows or not is_amazon_header(rows[0]):
+        raise ValueError("not an Amazon order history (no header row naming Order ID and Product Name)")
+    header = rows[0]
+    names = [normalize_header(cell) for cell in header]
+    missing = [name for name in AMAZON_REQUIRED if name not in names]
+    if missing:
+        raise ValueError(f"order history is missing required column(s): {', '.join(missing)}")
+    keep = [i for i, name in enumerate(names) if name == AMAZON_PAYMENT or not AMAZON_DROP.search(name)]
+    phrases = sorted({phrase.strip() for phrase in redact if phrase.strip()}, key=len, reverse=True)
+    counts: Counter[str] = Counter()
+    counts["columns dropped"] = len(header) - len(keep)
+
+    def scrub_cell(i: int, cell: str) -> str:
+        name = names[i]
+        if not cell.strip():
+            return cell
+        if name == AMAZON_ORDER_ID:
+            counts["numbers masked"] += 1
+            return mask_order_id(cell, maps.orders)
+        if name == AMAZON_PAYMENT:
+            return payment_class(cell)
+        if name == AMAZON_PRODUCT:
+            if keep_items:
+                return mask_text(cell, phrases, stand_ins, counts)
+            key = " ".join(cell.split()).casefold()
+            if key not in maps.items:
+                maps.items[key] = f"ITEM {len(maps.items) + 1}"
+            counts["items renamed"] += 1
+            return maps.items[key]
+        if "date" in name or re.search(r"\b(quantity|qty|status)\b", name):
+            return cell
+        if AMAZON_MONEY.search(name) and NUMBER.match(cell):
+            return round_amount(cell, step, counts)
+        return scrub_data_cell(cell, "text", phrases, step, stand_ins, counts)
+
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\r\n" if "\r\n" in text else "\n")
+    writer.writerow([header[i] for i in keep])
+    for row in rows[1:]:
+        counts["data rows"] += 1
+        writer.writerow([scrub_cell(i, row[i]) if i < len(row) else "" for i in keep])
+    if counts["data rows"] == 0:
+        raise ValueError("found a header but no data rows")
+    return out.getvalue(), counts
+
+
+def scrub_text(
+    text: str, redact: list[str], step: int, stand_ins: dict[str, str],
+    keep_items: bool = False, maps: AmazonMaps | None = None,
+) -> tuple[str, Counter[str]]:
     """Scrub one export's text. Returns the scrubbed text and counts of what changed."""
     rows = list(csv.reader(io.StringIO(text, newline="")))
+    first = next((row for row in rows if any(cell.strip() for cell in row)), None)
+    if first is not None and is_amazon_header(first):
+        return scrub_amazon_text(text, redact, step, stand_ins, keep_items, maps)
     found = find_header(rows)
     if found is None:
         raise ValueError("no header row found (looked for a row naming a date column and an amount column, "
@@ -253,7 +377,11 @@ def scrub_text(text: str, redact: list[str], step: int, stand_ins: dict[str, str
 
 def read_export(path: Path) -> tuple[str, str]:
     """The file's text, and the encoding to write it back in (a UTF-8 byte-order mark is kept)."""
-    raw = path.read_bytes()
+    return decode_bytes(path.read_bytes())
+
+
+def decode_bytes(raw: bytes) -> tuple[str, str]:
+    """Decode a download's bytes and name the encoding to write it back in."""
     if raw.startswith(codecs.BOM_UTF8):
         return raw.decode("utf-8-sig"), "utf-8-sig"
     for encoding in ("utf-8", "cp1252"):
@@ -265,7 +393,8 @@ def read_export(path: Path) -> tuple[str, str]:
 
 
 def scrub_file(
-    source: Path, out_dir: Path, redact: list[str], step: int, stand_ins: dict[str, str], force: bool = False
+    source: Path, out_dir: Path, redact: list[str], step: int, stand_ins: dict[str, str], force: bool = False,
+    keep_items: bool = False, maps: AmazonMaps | None = None,
 ) -> tuple[Path, Counter[str]]:
     """Scrub `source` into out_dir/<stem>.scrubbed.csv. Never overwrites the input."""
     target = out_dir / f"{source.stem}.scrubbed.csv"
@@ -274,10 +403,57 @@ def scrub_file(
     if target.exists() and not force:
         raise ValueError(f"{target.name} already exists in {out_dir}; pass --force to replace it")
     text, encoding = read_export(source)
-    scrubbed, counts = scrub_text(text, redact, step, stand_ins)
+    try:
+        scrubbed, counts = scrub_text(text, redact, step, stand_ins, keep_items, maps)
+    except ValueError:
+        if AMAZON_FILE.match(source.name) and not is_amazon_text(text):
+            raise ValueError("looks like an Amazon order history but has no Order ID and Product Name columns") from None
+        raise
     out_dir.mkdir(parents=True, exist_ok=True)
     target.write_text(scrubbed, encoding=encoding, newline="")
     return target, counts
+
+
+def is_amazon_text(text: str) -> bool:
+    """True when the text's first non-blank row is an Amazon order-history header."""
+    rows = csv.reader(io.StringIO(text, newline=""))
+    first = next((row for row in rows if any(cell.strip() for cell in row)), None)
+    return first is not None and is_amazon_header(first)
+
+
+def scrub_zip(
+    source: Path, out_dir: Path, redact: list[str], step: int, stand_ins: dict[str, str], force: bool = False,
+    keep_items: bool = False, maps: AmazonMaps | None = None,
+) -> list[tuple[Path, Counter[str]]]:
+    """Scrub every Retail.OrderHistory*.csv member of an Amazon .zip, read in memory (nothing is
+    extracted), into out_dir/<member name>.scrubbed.csv. Other members are ignored."""
+    maps = maps if maps is not None else AmazonMaps()
+    results: list[tuple[Path, Counter[str]]] = []
+    try:
+        archive = zipfile.ZipFile(source)
+    except zipfile.BadZipFile:
+        raise ValueError("not a readable zip file") from None
+    with archive:
+        members = [info for info in archive.infolist()
+                   if not info.is_dir() and AMAZON_FILE.match(Path(info.filename.replace("\\", "/")).name)]
+        if not members:
+            raise ValueError("no Retail.OrderHistory*.csv member found in the zip")
+        targets = []
+        for info in members:
+            name = Path(info.filename.replace("\\", "/")).name
+            target = out_dir / f"{Path(name).stem}.scrubbed.csv"
+            if target.exists() and not force:
+                raise ValueError(f"{target.name} already exists in {out_dir}; pass --force to replace it")
+            if info.file_size > MAX_ZIP_MEMBER:
+                raise ValueError("an order-history member is too large to read")
+            targets.append((info, target))
+        for info, target in targets:
+            text, encoding = decode_bytes(archive.read(info))
+            scrubbed, counts = scrub_amazon_text(text, redact, step, stand_ins, keep_items, maps)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            target.write_text(scrubbed, encoding=encoding, newline="")
+            results.append((target, counts))
+    return results
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -290,22 +466,32 @@ def main(argv: list[str] | None = None) -> int:
         help="text to replace with REDACTED wherever it appears, such as your name; repeatable",
     )
     parser.add_argument("--step", type=int, default=1, help="round amounts to this many dollars (default: 1)")
+    parser.add_argument("--keep-items", action="store_true",
+                        help="keep Amazon product names instead of replacing them with ITEM <n>")
     parser.add_argument("--force", action="store_true", help="replace outputs that already exist")
     args = parser.parse_args(argv)
     if args.step < 1:
         parser.error("--step must be at least 1")
 
     stand_ins: dict[str, str] = {}
+    maps = AmazonMaps()
     failed = False
     for source in args.files:
         try:
-            target, counts = scrub_file(source, args.out, args.redact, args.step, stand_ins, args.force)
+            if source.suffix.lower() == ".zip":
+                results = scrub_zip(source, args.out, args.redact, args.step, stand_ins, args.force,
+                                    args.keep_items, maps)
+            else:
+                results = [scrub_file(source, args.out, args.redact, args.step, stand_ins, args.force,
+                                      args.keep_items, maps)]
         except (OSError, ValueError, csv.Error) as error:
             print(f"{source.name}: not scrubbed: {error}", file=sys.stderr)
             failed = True
             continue
-        summary = ", ".join(f"{counts[key]} {key}" for key in REPORT_ORDER)
-        print(f"{source.name} -> {target}: {summary}")
+        for target, counts in results:
+            order = AMAZON_REPORT_ORDER if "items renamed" in counts or "columns dropped" in counts else REPORT_ORDER
+            summary = ", ".join(f"{counts[key]} {key}" for key in order)
+            print(f"{source.name} -> {target}: {summary}")
     if not failed:
         print("Read each output before sharing it: names, account numbers and balances should be gone.")
     return 1 if failed else 0

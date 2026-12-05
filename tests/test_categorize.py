@@ -31,7 +31,7 @@ def results(connection) -> dict[str, tuple[str, str | None]]:
 
 def rules_from(tmp_path: Path, text: str) -> list[dict]:
     path = tmp_path / "rules.csv"
-    path.write_text("pattern,category,match\n" + text)
+    path.write_text("pattern,category,match\n" + text, encoding="utf-8")
     return categorize.read_rules(path)
 
 
@@ -238,7 +238,7 @@ def test_the_suggested_pattern_matches_every_row_it_came_from(descriptions, patt
 
 def test_the_rules_file_starts_from_the_example(tmp_path):
     path = categorize.ensure_rules_file(tmp_path / "data" / "rules.csv")
-    assert path.read_text() == categorize.RULES_EXAMPLE.read_text()
+    assert path.read_text(encoding="utf-8") == categorize.RULES_EXAMPLE.read_text(encoding="utf-8")
     assert [rule["category"] for rule in categorize.read_rules(path)][:2] == ["groceries", "groceries"]
 
 

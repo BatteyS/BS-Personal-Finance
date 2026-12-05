@@ -260,7 +260,7 @@ def test_salary_and_expenses_equal_this_months_income_and_spending(tmp_path):
 
 
 def test_categories_of_your_own_get_their_own_lines_and_the_cash_flow_still_reconciles(tmp_path):
-    (tmp_path / "categories.toml").write_text('spending = ["pets"]\nincome = ["freelance"]\n')
+    (tmp_path / "categories.toml").write_text('spending = ["pets"]\nincome = ["freelance"]\n', encoding="utf-8")
     config.reload_categories()  # conftest points it at this test's folder
     rows = OCTOBER_ROWS + SEPTEMBER_ROWS + [("gig", "bofa_checking", "2026-10-18", 400.0, "UPWORK ESCROW", "freelance", None),
                                             ("vet", "amex", "2026-10-09", -100.0, "PAWS VET", "pets", None)]

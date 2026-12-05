@@ -61,7 +61,7 @@ def budget_file(tmp_path: Path, lines=LINES, inputs: str = BUDGET) -> Path:
     blocks = [f'[[line]]\ngroup = "{group}"\nitem = "{item}"\nclass = "{kind}"\n{amount}\n'
               for group, item, kind, amount in lines]
     path = tmp_path / "budget.toml"
-    path.write_text(inputs + "\n" + "\n".join(blocks))
+    path.write_text(inputs + "\n" + "\n".join(blocks), encoding="utf-8")
     return path
 
 
@@ -253,4 +253,4 @@ def test_the_interview_asks_a_category_only_for_lines_it_cannot_match(tmp_path):
     assert not any("Spending category for Rent" in question for question in asked)  # matched by name, never asked
     assert {line["item"]: line.get("category") for line in result["line"]}["Storage unit"] == "housing"
     budget.save(result, tmp_path / "saved.toml")
-    assert 'category = "housing"' in (tmp_path / "saved.toml").read_text()
+    assert 'category = "housing"' in (tmp_path / "saved.toml").read_text(encoding="utf-8")

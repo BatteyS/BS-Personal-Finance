@@ -223,9 +223,10 @@ def funnel_on(config: dict, host: str) -> bool:
 
 def listening(port: int) -> bool:
     """Whether anything on this Mac takes a connection on `port`: a page, or any other program.
-    Only a refused connection says nothing is there."""
+    Only a refused connection says nothing is there. Windows takes about two seconds to refuse one
+    (a Mac, none), so the timeout is longer than that, as launch.pyw's is."""
     try:
-        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        socket.create_connection(("127.0.0.1", port), timeout=3).close()
         return True
     except ConnectionRefusedError:
         return False

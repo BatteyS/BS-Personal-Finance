@@ -18,6 +18,10 @@ They live in data/formats.toml (formats.example.toml shows the shape):
     account_ends = "1234"                       # the last four digits of the file's account number
     account = "chase_checking"
 
+    [[receipt]]                                 # a store's order history, which itemizes charges already imported
+    name = "Example store orders"               # (its keys are explained in receipts.check_receipt_layout)
+    hint = "EXAMPLE STORE"
+
 A CSV file is recognized by its header row: the lowercased names of its columns must be exactly a
 layout's headers. Only the last four digits of an account number are kept, never the whole number.
 """
@@ -37,11 +41,14 @@ class FormatsError(Exception):
 
 
 def read_formats(path: Path | None = None) -> dict[str, list[dict]]:
-    """The CSV layouts and OFX matches in formats.toml, checked against the accounts; empty lists
-    when the file doesn't exist. Raises FormatsError naming the first problem."""
+    """The CSV layouts, OFX matches and receipt layouts ([[receipt]], receipts.check_receipt_layout) in
+    formats.toml, checked against the accounts; empty lists when the file doesn't exist. Raises
+    FormatsError naming the first problem."""
+    import receipts  # receipts reads this module's names, so it can't be imported above
+
     path = path or config.FORMATS_PATH
     if not path.exists():
-        return {"csv": [], "ofx": []}
+        return {"csv": [], "ofx": [], "receipt": []}
     try:
         with path.open("rb") as file:
             raw = tomllib.load(file)
@@ -58,7 +65,9 @@ def read_formats(path: Path | None = None) -> dict[str, list[dict]]:
         if entry.get("account") not in config.ACCOUNTS:
             raise FormatsError(f"{where}: account must be a key in accounts.toml")
         matches.append({"account_ends": ends, "account": entry["account"]})
-    return {"csv": layouts, "ofx": matches}
+    stores = [receipts.check_receipt_layout(entry, f"{path.name}, receipt layout {number}")
+              for number, entry in enumerate(raw.get("receipt", []), start=1)]
+    return {"csv": layouts, "ofx": matches, "receipt": stores}
 
 
 def check_layout(entry: dict, where: str) -> dict:

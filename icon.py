@@ -52,10 +52,13 @@ import sys
 import zlib
 from pathlib import Path
 
-BACKGROUND = (23, 18, 13)  # #17120d, the site's background
-TOP = (44, 36, 28)         # #2c241c: the filled square fades from this at the top to BACKGROUND
-RING = (242, 193, 78)      # #f2c14e, its gold
-SLICE = (242, 233, 216)    # #f2e9d8, its cream text
+import tokens
+
+# The design system's dark colors (tokens.py, from assets/tokens.css): an image can't follow the theme.
+BACKGROUND = tokens.rgb("bg")  # the site's background, #17120d
+TOP = tokens.rgb("surface-2")  # #2c241c: the filled square fades from this at the top to BACKGROUND
+RING = tokens.rgb("accent")    # #f2c14e, its gold
+SLICE = tokens.rgb("text")     # #f2e9d8, its cream text
 ICONSET_SIZES = [16, 32, 64, 128, 256, 512, 1024]
 ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
 FAVICON_SIZE = 64  # sharp in a tab on a Retina screen

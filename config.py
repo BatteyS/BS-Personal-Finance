@@ -21,6 +21,14 @@ ACCOUNTS_PATH = DATA_DIR / "accounts.toml"  # copied from accounts.example.toml 
 ACCOUNTS_EXAMPLE = Path(__file__).resolve().parent / "accounts.example.toml"
 FORMATS_PATH = DATA_DIR / "formats.toml"  # layouts taught on the page, for institutions with no built-in parser
 CATEGORIES_PATH = DATA_DIR / "categories.toml"  # categories of your own, added on the page
+SPLITS_PATH = DATA_DIR / "splits.csv"  # rows itemized or overridden by hand, on the page
+ITEM_RULES_PATH = DATA_DIR / "item_rules.csv"  # product-name rules for receipt items; created from item_rules.example.csv
+ITEM_RULES_EXAMPLE = Path(__file__).resolve().parent / "item_rules.example.csv"
+RECEIPTS_PATH = DATA_DIR / "receipts.csv"  # receipts typed on the page, one line per item, tax, shipping or discount
+RECEIPTS_DIR = DATA_DIR / "receipts"  # PDFs and photos attached to typed receipts: stored and opened, never read
+# Exports saved here are imported by the page itself (see docs/spec.md, Easier updates and finer
+# detail, 7a). On the server it is its own share, mounted where FINANCE_INBOX_DIR says.
+INBOX_DIR = Path(os.environ.get("FINANCE_INBOX_DIR") or DATA_DIR / "inbox")
 
 # IRS caps by year. Add next year's row when the IRS announces it
 # (401(k) and IRA in October or November, HSA in May).
@@ -130,6 +138,10 @@ def reload_accounts() -> None:
     CONTRIBUTIONS_PER_YEAR.clear()
     CONTRIBUTIONS_PER_YEAR.update(settings["contributions_per_year"])
 TRANSFER_WINDOW_DAYS = 5
+# Receipts (docs/spec.md, 7c): a charge matches a receipt's charge group dated 0 to this many days
+# after its ship (or order) date, on a row whose description holds one of the source's hints.
+RECEIPT_WINDOW_DAYS = 7
+AMAZON_HINTS = ("AMAZON", "AMZN", "AMZ")
 
 # Pass 1 of categorization: rows on investment accounts and every Fidelity account, matched against
 # the description as whole words, plurals included ("FEE" matches FEES but not COFFEE or FEEDING);
@@ -162,7 +174,9 @@ BUILT_IN_SPENDING = [
 OTHER_CATEGORIES = ["income", "retirement", "employer_match", "investment", "transfer"]
 # Categories of your own, added on the page, are each spending or income.
 CATEGORY_KINDS = ("spending", "income")
-CATEGORY_NAME = re.compile(r"^[a-z][a-z0-9 &'/-]*$")
+# A name of your own: a top-level category or one subcategory. The slash is kept for parent/child.
+CATEGORY_NAME = re.compile(r"^[a-z][a-z0-9 &'-]*$")
+SUB = "/"  # between a parent and its subcategory: "utilities/electric"
 RESERVED_CATEGORIES = {"total"}  # Budget vs actual's last row
 
 
@@ -191,12 +205,89 @@ def read_categories(path: Path) -> dict[str, list[str]]:
         for name in (" ".join(name.split()).lower() for name in names):
             if not CATEGORY_NAME.match(name) or len(name) > 30:
                 raise CategoriesError(f"{path.name}: {name!r} can't be a category name: up to 30 letters, digits, "
-                                      "spaces and & ' / -, starting with a letter")
+                                      "spaces and & ' -, starting with a letter" + (
+                                          f" (a slash makes a subcategory: add it under [sub] instead)" if SUB in name else ""))
             if name in taken:
                 raise CategoriesError(f"{path.name}: {name!r} is already a category")
             taken.add(name)
             yours[kind].append(name)
     return yours
+
+
+def read_source_categories(path: Path) -> dict[str, dict[str, str]]:
+    """How a bank's own categories map to yours, from categories.toml's [source_categories.<bank>]
+    tables: {"amex": {"Restaurant-Restaurant": "dining"}}. Empty when there is no file or no table.
+    A mapping only suggests a category for a new rule; rules still decide every row. Each target
+    must be a category a rule can name. Raises CategoriesError naming the first problem."""
+    if not path.exists():
+        return {}
+    try:
+        with path.open("rb") as file:
+            raw = tomllib.load(file).get("source_categories", {})
+    except tomllib.TOMLDecodeError as error:
+        raise CategoriesError(f"{path.name} isn't valid TOML: {error}") from None
+    if not isinstance(raw, dict):
+        raise CategoriesError(f"{path.name}: source_categories must be tables, like [source_categories.amex]")
+    yours = read_categories(path)
+    subs = read_subcategories(path, yours)
+    spending, income = with_yours(yours)
+    allowed = {*named(spending, subs), *named(income, subs), *OTHER_CATEGORIES} - {"uncategorized"}
+    mappings: dict[str, dict[str, str]] = {}
+    for bank, table in raw.items():
+        if not INSTITUTION_NAME.match(bank) or not isinstance(table, dict):
+            raise CategoriesError(f"{path.name}: [source_categories.{bank}] must be a table of the bank's names and yours")
+        mappings[bank] = {}
+        for theirs, mine in table.items():
+            if not isinstance(mine, str) or " ".join(mine.split()).lower() not in allowed:
+                raise CategoriesError(f"{path.name}: [source_categories.{bank}] maps {theirs!r} to {mine!r}, "
+                                      "which isn't a category")
+            mappings[bank][theirs.strip()] = " ".join(mine.split()).lower()
+    return mappings
+
+
+def read_subcategories(path: Path, yours: dict[str, list[str]] | None = None) -> dict[str, list[str]]:
+    """Subcategories from categories.toml's [sub] table, {"utilities": ["electric", "phone"]}, each
+    list in file order; empty when there is none. A parent is a spending or income category, built
+    in or yours (never uncategorized, transfer or the others passes 1 and 2 give). Raises
+    CategoriesError naming the first problem."""
+    if not path.exists():
+        return {}
+    try:
+        with path.open("rb") as file:
+            raw = tomllib.load(file).get("sub", {})
+    except tomllib.TOMLDecodeError as error:
+        raise CategoriesError(f"{path.name} isn't valid TOML: {error}") from None
+    if not isinstance(raw, dict):
+        raise CategoriesError(f"{path.name}: sub must be a table, like [sub] then utilities = [\"electric\"]")
+    spending, income = with_yours(yours if yours is not None else read_categories(path))
+    parents = [name for name in (*spending, *income) if name != "uncategorized"]
+    subs: dict[str, list[str]] = {}
+    for parent, children in raw.items():
+        parent = " ".join(parent.split()).lower()
+        if parent not in parents:
+            raise CategoriesError(f"{path.name}: [sub] {parent!r} isn't a spending or income category, so it can't "
+                                  "have subcategories")
+        if not isinstance(children, list) or not all(isinstance(child, str) for child in children):
+            raise CategoriesError(f"{path.name}: [sub] {parent} must be a list of names, like {parent} = [\"other\"]")
+        subs[parent] = []
+        for child in (" ".join(child.split()).lower() for child in children):
+            if not CATEGORY_NAME.match(child) or len(child) > 30:
+                raise CategoriesError(f"{path.name}: {parent}/{child} can't be a subcategory: up to 30 letters, "
+                                      "digits, spaces and & ' -, starting with a letter")
+            if child in subs[parent]:
+                raise CategoriesError(f"{path.name}: {parent}/{child} is listed twice")
+            subs[parent].append(child)
+    return {parent: children for parent, children in subs.items() if children}
+
+
+def parent(name: str) -> str:
+    """A category's top level: "utilities/electric" counts as "utilities"; a top-level name is its own."""
+    return name.split(SUB, 1)[0]
+
+
+def named(parents: list[str], subs: dict[str, list[str]]) -> list[str]:
+    """Each parent followed by its subcategories as parent/child, in order."""
+    return [name for top in parents for name in (top, *(f"{top}{SUB}{child}" for child in subs.get(top, [])))]
 
 
 def with_yours(yours: dict[str, list[str]]) -> tuple[list[str], list[str]]:
@@ -206,21 +297,37 @@ def with_yours(yours: dict[str, list[str]]) -> tuple[list[str], list[str]]:
 
 
 YOUR_CATEGORIES = read_categories(CATEGORIES_PATH)
-# What counts as spending (the ring, Budget vs actual, expenses) and what counts as income.
+# What counts as spending (the ring, Budget vs actual, expenses) and what counts as income: top-level
+# names only, since every measure sums by a row's parent.
 SPENDING_CATEGORIES, INCOME_CATEGORIES = with_yours(YOUR_CATEGORIES)
+SUBCATEGORIES = read_subcategories(CATEGORIES_PATH, YOUR_CATEGORIES)
+
+
+def spending_names() -> list[str]:
+    """Every name that counts as spending, subcategories included, each after its parent: what a
+    budget line, a rule or a split line may name."""
+    return named(SPENDING_CATEGORIES, SUBCATEGORIES)
+
+
+def income_names() -> list[str]:
+    """Every name that counts as income, subcategories included."""
+    return named(INCOME_CATEGORIES, SUBCATEGORIES)
 
 
 def all_categories() -> list[str]:
-    """Every category a rule can name: spending, then income, then the rest."""
-    return list(dict.fromkeys([*SPENDING_CATEGORIES, *INCOME_CATEGORIES, *OTHER_CATEGORIES]))
+    """Every category a rule can name: spending, then income (each with its subcategories), then the rest."""
+    return list(dict.fromkeys([*spending_names(), *income_names(), *OTHER_CATEGORIES]))
 
 
 def reload_categories() -> None:
     """Read categories.toml again, after the page (or a hand edit) changed it. The lists above are
     updated in place, so every module and picker that reads them sees the change without a restart."""
     yours = read_categories(CATEGORIES_PATH)
+    subs = read_subcategories(CATEGORIES_PATH, yours)
     spending, income = with_yours(yours)
     YOUR_CATEGORIES.clear()
     YOUR_CATEGORIES.update(yours)
     SPENDING_CATEGORIES[:] = spending
     INCOME_CATEGORIES[:] = income
+    SUBCATEGORIES.clear()
+    SUBCATEGORIES.update(subs)

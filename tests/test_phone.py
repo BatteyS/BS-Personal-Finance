@@ -35,9 +35,9 @@ def test_the_page_answers_the_mac_and_the_account_set_up_for_it(headers, access,
 def test_access_is_read_from_phone_json(tmp_path):
     path = tmp_path / "phone.json"
     assert phone.read_access(path) is None
-    path.write_text('{"host": "mymac.example-tailnet.ts.net", "login": "pat@example.com"}')
+    path.write_text('{"host": "mymac.example-tailnet.ts.net", "login": "pat@example.com"}', encoding="utf-8")
     assert phone.read_access(path)["login"] == "pat@example.com"
-    path.write_text("not json")
+    path.write_text("not json", encoding="utf-8")
     assert phone.read_access(path) is None
 
 
@@ -181,7 +181,7 @@ def test_a_page_keeps_one_watch_on_its_address(monkeypatch):
 
 def test_the_job_search_tools_old_worker_is_replaced_by_one_that_removes_itself(tmp_path):
     assert phone.install_service_worker(tmp_path)
-    worker = (tmp_path / "sw.js").read_text()
+    worker = (tmp_path / "sw.js").read_text(encoding="utf-8")
     assert "skipWaiting" in worker and "registration.unregister()" in worker
     assert 'startsWith("bs-job-search-")' in worker and "caches.delete" in worker
     assert '"fetch"' not in worker  # it answers nothing: every request goes to the Mac

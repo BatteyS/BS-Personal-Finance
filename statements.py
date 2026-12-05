@@ -2,7 +2,7 @@
 period's end, an income statement for the period on a cash basis, and a cash flow by the indirect
 method, reconciled to the balance sheet. See docs/spec.md, Finance mode.
 
-A statement is a DataFrame of lines: label, level (section, line, subtotal, total), amount, prior
+A statement is a DataFrame of lines: label, level (section, line, detail, subtotal, total), amount, prior
 and change, where an amount that can't be known is None, shown as a dash. Every figure here equals
 its Personal-mode counterpart: the balance sheet is Net worth's month-end balances, regrouped, and
 the income statement's salary (with your own income categories) and expenses are This month's
@@ -165,6 +165,8 @@ def period_figures(months: list[str], data_months: set[str], db_path: Path | Non
     totals = queries.category_totals(first, last, db_path)
     income = queries.investment_income(first, last, db_path)
     expenses = queries.spending_between(first, last, db_path)
+    details = queries.subcategory_spending(first, last, db_path)
+    details = details[details.index.str.contains(config.SUB, regex=False) & (details != 0)]
     yours = pd.Series({name: queries.cents(totals.get(name, 0.0)) for name in config.YOUR_CATEGORIES["income"]},
                       dtype=float)
     figures = {
@@ -174,6 +176,7 @@ def period_figures(months: list[str], data_months: set[str], db_path: Path | Non
         "investment_income": queries.cents(income["amount"].sum()),
         "kept": queries.cents(income.loc[income["kind"].isin(config.INVESTMENT_KINDS), "amount"].sum()),
         "expenses": expenses[expenses != 0],
+        "details": details,
         "contributions": queries.contributions_between(first, last, db_path),
         "legs": queries.cash_legs(first, last, db_path),
         "non_cash": queries.non_cash_investing(first, last, db_path),
@@ -229,7 +232,25 @@ def expense_lines(now: dict | None, prior: dict | None) -> list[dict]:
             categories.update(figures["expenses"].index)
     ordered = sorted(categories, key=lambda category: (category == "uncategorized", -(spent(now, category) or 0.0),
                                                        -(spent(prior, category) or 0.0), category))
-    return [line(category_label(category), "line", spent(now, category), spent(prior, category)) for category in ordered]
+    lines = []
+    for category in ordered:
+        lines.append(line(category_label(category), "line", spent(now, category), spent(prior, category)))
+        lines.extend(detail_lines(now, prior, category))
+    return lines
+
+
+def detail_lines(now: dict | None, prior: dict | None, category: str) -> list[dict]:
+    """A spending category's subcategories with spending in either period, in the order they were
+    added: a detail of the category's line, which already counts them, so never in a total."""
+    def detail(figures: dict | None, name: str) -> float | None:
+        return None if figures is None else queries.cents(figures["details"].get(name, 0.0))
+
+    present = set()
+    for figures in (now, prior):
+        if figures is not None:
+            present.update(figures["details"].index)
+    return [line(name.partition(config.SUB)[2].capitalize(), "detail", detail(now, name), detail(prior, name))
+            for name in config.named([category], config.SUBCATEGORIES)[1:] if name in present]
 
 
 def caps_with_accounts() -> list[str]:
