@@ -36,7 +36,7 @@ hints = { card = "PAYMENT" }
 
 def write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "accounts.toml"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return path
 
 

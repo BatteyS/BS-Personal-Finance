@@ -11,6 +11,7 @@ def test_the_engine_is_shared_and_private_files_are_not():
     assert export_public.is_engine("dashboard.py")
     assert export_public.is_engine("tests/test_load.py")
     assert export_public.is_engine(".github/workflows/tests.yml")
+    assert export_public.is_engine("tokens.py") and export_public.is_engine("assets/tokens.css")  # icon.py needs them
     for private in ("docs/spec.md", "samples/stmt.scrubbed.csv", "tests/accounts.samples.toml",
                     "tests/test_samples.py", "tests/test_export_due.py", "export_due.py", "CLAUDE.local.md",
                     "data/finance.db", "data/budget.toml", "VERSION"):
@@ -54,7 +55,7 @@ def test_personal_terms_match_whole_words_without_regard_to_case():
 def test_the_fidelity_names_the_page_learned_are_personal_terms_too(tmp_path):
     path = tmp_path / "accounts.toml"
     path.write_text('[[account]]\nkey = "a"\nname = "Rainy Day"\nfidelity_label = "STORMY"\n'
-                    'fidelity_names = ["DRIZZLE FUND", "MIST"]\n')
+                    'fidelity_names = ["DRIZZLE FUND", "MIST"]\n', encoding="utf-8")
     assert export_public.account_terms(path) == ["Rainy Day", "STORMY", "DRIZZLE FUND", "MIST"]
 
 
@@ -63,7 +64,7 @@ def test_fidelitys_own_names_for_its_accounts_are_never_personal(tmp_path, monke
     about whose it is, so it mustn't stop an export. A nickname of your own still does."""
     path = tmp_path / "accounts.toml"
     path.write_text('[[account]]\nkey = "a"\nname = "Individual - TOD"\ninstitution = "fidelity"\nkind = "brokerage"\n'
-                    'fidelity_names = ["INDIVIDUAL  - TOD", "RAINY DAY FUND"]\n')
+                    'fidelity_names = ["INDIVIDUAL  - TOD", "RAINY DAY FUND"]\n', encoding="utf-8")
     monkeypatch.setattr(export_public.config, "ACCOUNTS_PATH", path)
     monkeypatch.setattr(export_public.config, "BUDGET_PATH", tmp_path / "budget.toml")  # never the data folder's
     monkeypatch.setattr(export_public, "PHONE", tmp_path / "phone.json")

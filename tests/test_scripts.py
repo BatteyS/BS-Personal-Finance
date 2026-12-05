@@ -43,15 +43,15 @@ def test_the_installer_is_for_macos_only(tmp_path):
 
 
 def test_the_page_stops_after_twenty_idle_minutes_unless_told_otherwise():
-    assert "IDLE_MINUTES=${PF_IDLE_MINUTES:-20}" in (ROOT / "launch.sh").read_text()
+    assert "IDLE_MINUTES=${PF_IDLE_MINUTES:-20}" in (ROOT / "launch.sh").read_text(encoding="utf-8")
 
 
 def test_the_launcher_draws_the_phone_icon_again_once_icon_py_is_newer(tmp_path):
     """launch.sh's draw_icon on its own, with a stand-in for uv that counts drawings: it draws when
     there's no icon, leaves a current one alone, and draws again after an update changes icon.py."""
-    function = re.search(r"^draw_icon\(\) \{$.*?^\}$", (ROOT / "launch.sh").read_text(), re.M | re.S).group(0)
+    function = re.search(r"^draw_icon\(\) \{$.*?^\}$", (ROOT / "launch.sh").read_text(encoding="utf-8"), re.M | re.S).group(0)
     uv = tmp_path / "uv"
-    uv.write_text("#!/bin/sh\necho drawn >>drawings\nmkdir -p static && touch static/apple-touch-icon.png\n")
+    uv.write_text("#!/bin/sh\necho drawn >>drawings\nmkdir -p static && touch static/apple-touch-icon.png\n", encoding="utf-8")
     uv.chmod(0o755)
     icon = tmp_path / "icon.py"
     icon.touch()
@@ -64,12 +64,12 @@ def test_the_launcher_draws_the_phone_icon_again_once_icon_py_is_newer(tmp_path)
     launch()  # the icon is newer than icon.py
     os.utime(icon, (time.time() + 60, time.time() + 60))  # an update brought a new icon.py
     launch()
-    assert (tmp_path / "drawings").read_text().split() == ["drawn", "drawn"]
+    assert (tmp_path / "drawings").read_text(encoding="utf-8").split() == ["drawn", "drawn"]
 
 
 def test_the_installer_tells_the_desktop_app_to_answer_the_launch_link():
     """The source alone, so it runs anywhere: the applet handles open location and gets the scheme."""
-    installer = (ROOT / "install.sh").read_text()
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
     assert "on open location" in installer
     assert 'URL_SCHEME="bs-personal-finance"' in installer
     assert "plutil -insert CFBundleURLTypes" in installer
@@ -80,7 +80,7 @@ def test_the_desktop_app_answers_the_launch_link(tmp_path):
     """Builds the app with the installer's own make_app (its functions, then one call) and looks at
     what came out: the bs-personal-finance scheme in Info.plist, and an open location handler in
     the compiled script, so bs-personal-finance://launch opens the page like a double-click."""
-    functions = (ROOT / "install.sh").read_text().split('step "Personal Finance"')[0]
+    functions = (ROOT / "install.sh").read_text(encoding="utf-8").split('step "Personal Finance"')[0]
     app = tmp_path / "Personal Finance.app"
     log = tmp_path / "install.log"
     script = functions + "\n".join([
@@ -93,7 +93,7 @@ def test_the_desktop_app_answers_the_launch_link(tmp_path):
     ])
     try:
         built = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
-        assert built.returncode == 0, log.read_text() if log.exists() else built.stderr
+        assert built.returncode == 0, log.read_text(encoding="utf-8") if log.exists() else built.stderr
         url_types = subprocess.run(
             ["plutil", "-extract", "CFBundleURLTypes", "json", "-o", "-", str(app / "Contents/Info.plist")],
             capture_output=True, text=True, check=True).stdout
@@ -116,7 +116,7 @@ def old_app(folder: Path, script: str = "on run\nend run\n", bundle_id: str = AP
     and no CFBundleURLTypes, sealed, with Finder's info on it, as an app that has sat on the Desktop
     has."""
     source = folder / "main.applescript"
-    source.write_text(script)
+    source.write_text(script, encoding="utf-8")
     app = folder / "Personal Finance.app"
     subprocess.run(["osacompile", "-o", str(app), str(source)], check=True)
     subprocess.run(["plutil", "-replace", "CFBundleIdentifier", "-string", bundle_id,
@@ -167,7 +167,7 @@ def test_install_link_leaves_the_app_as_it_was_when_it_cant_seal_it(tmp_path):
     plist = (app / "Contents/Info.plist").read_bytes()
     stand_ins = tmp_path / "bin"
     stand_ins.mkdir()
-    (stand_ins / "codesign").write_text("#!/bin/sh\nexit 1\n")
+    (stand_ins / "codesign").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     (stand_ins / "codesign").chmod(0o755)
     failed = install_link(tmp_path / "home", app, path_first=stand_ins)
     assert failed.returncode == 1 and "Couldn't give" in failed.stderr
@@ -189,15 +189,15 @@ def test_the_launcher_asks_for_the_link_for_the_app_that_ran_it_once_that_app_ha
     """launch.sh's link_app on its own, run by a real applet as Personal Finance on the Desktop runs
     the launcher, with a stand-in install.sh that writes down what it was asked and whether the
     app was still running. Run from a terminal, or by an app that has the link, it asks nothing."""
-    function = re.search(r"^link_app\(\) \{$.*?^\}$", (ROOT / "launch.sh").read_text(), re.M | re.S).group(0)
+    function = re.search(r"^link_app\(\) \{$.*?^\}$", (ROOT / "launch.sh").read_text(encoding="utf-8"), re.M | re.S).group(0)
     copy = tmp_path / "copy"
     copy.mkdir()
     asked = copy / "asked"
     (copy / "install.sh").write_text(
         f'pgrep -f "$3/Contents/MacOS/applet" >/dev/null && echo still running >>{shlex.quote(str(asked))}\n'
-        f'echo "$@" >>{shlex.quote(str(asked))}\n')
+        f'echo "$@" >>{shlex.quote(str(asked))}\n', encoding="utf-8")
     launcher = copy / "launch.sh"
-    launcher.write_text(f"ROOT={shlex.quote(str(copy))}\nLOG={shlex.quote(str(copy / 'launch.log'))}\n{function}\nlink_app\n")
+    launcher.write_text(f"ROOT={shlex.quote(str(copy))}\nLOG={shlex.quote(str(copy / 'launch.log'))}\n{function}\nlink_app\n", encoding="utf-8")
     app = old_app(tmp_path, f'on run\n\tdo shell script "/bin/sh " & quoted form of "{launcher}"\nend run\n',
                   bundle_id=APP_ID + ".test")
 
@@ -205,7 +205,7 @@ def test_the_launcher_asks_for_the_link_for_the_app_that_ran_it_once_that_app_ha
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline and not asked.exists():
             time.sleep(0.2)
-        return asked.read_text() if asked.exists() else ""
+        return asked.read_text(encoding="utf-8") if asked.exists() else ""
 
     try:
         subprocess.run(["sh", str(launcher)], check=True)  # from a terminal: no app ran it
@@ -224,7 +224,58 @@ def test_the_launcher_asks_for_the_link_for_the_app_that_ran_it_once_that_app_ha
 
 
 def test_the_launcher_brings_the_copy_up_to_date_before_starting_a_page():
-    launcher = (ROOT / "launch.sh").read_text()
+    launcher = (ROOT / "launch.sh").read_text(encoding="utf-8")
     assert 'run --quiet updates.py update' in launcher and "PF_NO_UPDATE" in launcher
     assert launcher.count("\n  update_copy\n") == 1  # under phone access's LaunchAgent
     assert "rm -f \"$PIDFILE\"\nupdate_copy\n" in launcher  # before a fresh page, never for one already up
+
+
+def run_launcher(copy: Path, *args: str, data: Path | None = None) -> subprocess.CompletedProcess:
+    """launch.sh from a copy of its own, with a home of its own and no browser. PATH holds a
+    stand-in uv only when the copy has a bin folder, so a run that gets past the move needs one."""
+    env = {"HOME": str(copy / "home"), "PATH": f"{copy / 'bin'}:/usr/bin:/bin", "PF_NO_BROWSER": "1",
+           "PF_NO_UPDATE": "1"}
+    if data:
+        env["FINANCE_DATA_DIR"] = str(data)
+    return subprocess.run(["/bin/sh", str(copy / "launch.sh"), *args], env=env, capture_output=True, text=True,
+                          timeout=30)
+
+
+def test_a_copy_moved_to_a_server_opens_the_page_there(tmp_path):
+    """After the move, server.url in the data folder sends Personal Finance on the Desktop to the
+    server's page, without starting one here or needing uv. A file saved on Windows works too."""
+    copy = tmp_path / "copy"
+    (copy / "data").mkdir(parents=True)
+    shutil.copy(ROOT / "launch.sh", copy / "launch.sh")
+    (copy / "data" / "server.url").write_text("https://finance.example.ts.net\r\n", encoding="utf-8")
+    opened = run_launcher(copy)
+    assert opened.returncode == 0 and opened.stdout == "https://finance.example.ts.net\n", opened.stderr
+    assert not (copy / ".page.pid").exists()
+
+    elsewhere = tmp_path / "elsewhere"   # FINANCE_DATA_DIR names the data folder, as the page's own
+    elsewhere.mkdir()
+    (elsewhere / "server.url").write_text("https://other.example.ts.net\n", encoding="utf-8")
+    assert run_launcher(copy, data=elsewhere).stdout == "https://other.example.ts.net\n"
+
+
+@pytest.mark.parametrize("address", ["http://finance.example.ts.net", "finance.example.ts.net", "https://"])
+def test_a_server_address_that_isnt_https_is_refused_with_the_way_back(tmp_path, address):
+    copy = tmp_path / "copy"
+    (copy / "data").mkdir(parents=True)
+    shutil.copy(ROOT / "launch.sh", copy / "launch.sh")
+    (copy / "data" / "server.url").write_text(address + "\n", encoding="utf-8")
+    refused = run_launcher(copy)
+    assert refused.returncode == 1 and not refused.stdout
+    assert "starting https://" in refused.stderr and "delete it" in refused.stderr
+
+
+def test_stop_still_stops_this_copys_page_after_the_move(tmp_path):
+    copy = tmp_path / "copy"
+    (copy / "data").mkdir(parents=True)
+    (copy / "bin").mkdir()
+    shutil.copy(ROOT / "launch.sh", copy / "launch.sh")
+    (copy / "bin" / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (copy / "bin" / "uv").chmod(0o755)
+    (copy / "data" / "server.url").write_text("https://finance.example.ts.net\n", encoding="utf-8")
+    stopped = run_launcher(copy, "--stop")
+    assert stopped.returncode == 0 and "https://" not in stopped.stdout

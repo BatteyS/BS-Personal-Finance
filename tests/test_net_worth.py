@@ -52,7 +52,7 @@ def positions(footer: bool = True) -> str:
 
 def write(folder: Path, name: str, text: str) -> Path:
     path = folder / name
-    path.write_text(text, newline="")
+    path.write_text(text, newline="", encoding="utf-8")
     return path
 
 
@@ -257,7 +257,8 @@ def test_the_months_run_from_the_first_reading_to_the_month_end_before_today(tmp
     assert queries.net_worth(TODAY, path)["months"] == ["2026-09", "2026-10"]
     assert queries.net_worth(date(2026, 10, 15), path)["months"] == ["2026-09"]
     mid_month = database(tmp_path / "later", readings=(("bofa_checking", "2026-11-15", 100.0),))
-    assert queries.net_worth(date(2026, 11, 20), mid_month)["months"] == []  # November hasn't ended
+    worth = queries.net_worth(date(2026, 11, 20), mid_month)
+    assert worth["months"] == ["2026-11"] and worth["today"] == date(2026, 11, 20)  # November hasn't ended: today
 
 
 def test_nothing_recorded_means_nothing_to_show(tmp_path):
@@ -347,9 +348,11 @@ def test_a_late_first_reading_is_estimated_back_to_the_month_before(tmp_path):
     path = database(tmp_path, rows=(row("a", "fidelity_brokerage", "2026-10-03", 100.0),),
                     readings=(("fidelity_brokerage", "2026-11-20", 3000.0),))
     worth = queries.net_worth(date(2026, 11, 25), path)
-    assert worth["months"] == ["2026-10"] and worth["estimated"] == ["2026-10"]
-    brokerage = account_row(worth, "fidelity_brokerage")
-    assert (brokerage["balance"], brokerage["estimated"], brokerage["exact"]) == (3000.0, True, False)
+    assert worth["months"] == ["2026-10", "2026-11"] and worth["estimated"] == ["2026-10"]
+    assert worth["by_account"]["fidelity_brokerage"].tolist() == [3000.0, 3000.0]  # the 100 came in before Oct 31
+    _, balances = queries.month_end_balances(date(2026, 11, 25), path)
+    october = balances["fidelity_brokerage"]["2026-10"]
+    assert (october["balance"], october["estimated"], october["exact"]) == (3000.0, True, False)
 
 
 def test_the_tab_marks_estimates_in_the_chart_and_the_table(tmp_path, monkeypatch):
@@ -366,8 +369,8 @@ def test_the_tab_marks_estimates_in_the_chart_and_the_table(tmp_path, monkeypatc
     assert not page.exception
     worth = page.tabs[1]
     chart = next(element for element in worth.get("plotly_chart"))
-    assert '"Estimated"' in chart.proto.spec and "circle-open" in chart.proto.spec
-    assert worth.table[0].value.set_index("Account").loc["Individual", "As of"] == "est. from Nov 20"
+    assert '"Estimated"' in chart.proto.spec and "circle-open" in chart.proto.spec and '"Today"' in chart.proto.spec
+    assert worth.table[0].value.set_index("Account").loc["Individual", "As of"] == "Nov 20"  # today's, from the reading
 
 
 def test_each_account_has_its_own_line(tmp_path):
@@ -413,3 +416,71 @@ def test_the_lines_toggle_and_the_axis_fits_the_ones_shown(tmp_path, monkeypatch
     lines.set_value([]).run()
     assert not page.tabs[1].get("plotly_chart")
     assert any("Pick a line" in caption.value for caption in page.tabs[1].caption)
+
+
+# ---------------------------------------------------------------- today, before the month ends
+
+
+def test_a_positions_download_late_in_the_month_shows_today_with_its_growth(tmp_path):
+    """The download from the 28th stands for the 30th, which hasn't come: the tab shows it as today,
+    after October, instead of waiting for December."""
+    db_path = tmp_path / "finance.db"
+    october = positions(footer=False).replace("$250.00,$1.00", "$240.00,$1.00").replace('"$2,500.00"', '"$2,400.00"')
+    load.load_files([write(tmp_path, "Portfolio_Positions_Oct-31-2026.csv", october)], db_path)
+    load.load_files([write(tmp_path, "Portfolio_Positions_Nov-28-2026.csv", positions(footer=False))], db_path)
+    worth = queries.net_worth(date(2026, 11, 28), db_path)
+    assert worth["months"] == ["2026-10", "2026-11"] and worth["latest"] == "2026-11"
+    assert worth["today"] == date(2026, 11, 28)
+    brokerage = account_row(worth, "fidelity_brokerage")
+    assert (brokerage["balance"], brokerage["as_of"], brokerage["exact"]) == (2600.0, date(2026, 11, 28), True)
+    assert (brokerage["change"], brokerage["growth"]) == (100.0, 100.0)  # the fund rose; nothing was put in
+    held = queries.holdings(worth["accounts"], db_path)
+    assert set(held.loc[held["key"] == "fidelity_brokerage", "as_of"]) == {date(2026, 11, 28)}
+    assert worth["total"]["2026-11"] == 11850.0  # 401(k), brokerage and cash, all from the 28th
+
+
+def test_a_mid_month_reading_is_today_carried(tmp_path):
+    path = database(tmp_path, readings=(("fidelity_brokerage", "2026-10-31", 5000.0), ("fidelity_brokerage", "2026-11-15", 5200.0)))
+    worth = queries.net_worth(date(2026, 11, 28), path)
+    brokerage = account_row(worth, "fidelity_brokerage")
+    assert worth["today"] == date(2026, 11, 28) and brokerage["balance"] == 5200.0
+    assert (brokerage["as_of"], brokerage["exact"], brokerage["growth"]) == (date(2026, 11, 15), False, None)
+    assert queries.as_of_label("brokerage", date(2026, 11, 15), False, "2026-11", end=worth["today"]) == "Nov 15, carried"
+
+
+def test_cash_is_brought_to_today_by_the_transactions_since_its_reading(tmp_path):
+    path = database(tmp_path, rows=(row("c", "bofa_checking", "2026-11-20", -200.0, "dining", None, "CAFE"),),
+                    readings=(("bofa_checking", "2026-11-10", 1000.0),))
+    worth = queries.net_worth(date(2026, 11, 28), path)
+    checking = account_row(worth, "bofa_checking")
+    assert (checking["balance"], checking["as_of"]) == (800.0, date(2026, 11, 10))
+    assert queries.as_of_label("cash", date(2026, 11, 28), True, "2026-11", end=date(2026, 11, 28)) == "Nov 28"
+    assert queries.as_of_label("cash", date(2026, 11, 10), True, "2026-11", end=date(2026, 11, 28)) == "Nov 10, from transactions"
+
+
+def test_a_reading_from_the_first_week_stands_for_the_month_just_ended_and_adds_no_today(tmp_path):
+    path = database(tmp_path, readings=(("fidelity_brokerage", "2026-11-02", 5000.0),))
+    worth = queries.net_worth(date(2026, 11, 28), path)
+    assert worth["months"] == ["2026-10"] and worth["today"] is None
+
+
+def test_finance_modes_month_ends_never_include_the_month_under_way(tmp_path):
+    path = database(tmp_path, readings=(("fidelity_brokerage", "2026-10-31", 5000.0), ("fidelity_brokerage", "2026-11-28", 5200.0)))
+    months, balances = queries.month_end_balances(date(2026, 11, 28), path)
+    assert months == ["2026-10"] and set(balances["fidelity_brokerage"]) == {"2026-10"}
+
+
+def test_the_tab_says_today_for_todays_point(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    path = database(tmp_path, readings=(("fidelity_brokerage", "2026-10-31", 5000.0), ("fidelity_brokerage", "2026-11-28", 5200.0)))
+    for name, value in {"DB_PATH": path, "RULES_PATH": tmp_path / "rules.csv", "EXPORTS_DIR": tmp_path / "exports",
+                        "BUDGET_PATH": tmp_path / "budget.toml"}.items():
+        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(queries, "date", type("Today", (date,), {"today": staticmethod(lambda: date(2026, 11, 28))}))
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
+    assert not page.exception
+    worth = page.tabs[1]
+    assert worth.metric[0].label == "Net worth, today, Nov 28" and worth.metric[0].value == "$5,200"
+    assert "Accounts, today, Nov 28" in [heading.value for heading in worth.subheader]
+    assert worth.table[0].value.set_index("Account").loc["Individual", "As of"] == "Nov 28"

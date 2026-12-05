@@ -1,0 +1,7 @@
+pattern,category,match
+PAPER TOWEL,shopping,contains
+DOG FOOD,shopping,contains
+BATTERIES,shopping,contains
+VITAMIN,health,contains
+COFFEE,groceries,contains
+^USB,hobbies,regex

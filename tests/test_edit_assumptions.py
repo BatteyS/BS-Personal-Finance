@@ -62,7 +62,7 @@ def test_new_brackets_keep_the_list_one_pair_to_a_line_with_its_comment(tmp_path
     old = [over for over, _ in budget.load(budget.BUDGET_EXAMPLE)["tax"]["federal_brackets"] if over]
     assert old and not [over for over in old if f"{over:_}" in text]  # the example's own list is gone
     path = tmp_path / "budget.toml"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     assert budget.load(path)["tax"]["federal_brackets"] == brackets
 
 
@@ -115,7 +115,7 @@ def test_edited_lines_are_written_in_place_and_new_ones_go_before_the_surplus(tm
     rows.remove(by_item["Social Security"])
     rows.append({"group": "Lifestyle", "item": "Pet care", "class": "Discretionary", "monthly": 60.0,
                  "calculated": None, "category": None, "note": "New"})
-    path.write_text(budget.with_lines(path.read_text(), budget.edited_lines(plan["line"], rows)))
+    path.write_text(budget.with_lines(path.read_text(encoding="utf-8"), budget.edited_lines(plan["line"], rows)), encoding="utf-8")
     saved = {line["item"]: line for line in budget.load(path)["line"]}
     assert list(saved)[-2:] == ["Pet care", "Unallocated"]
     assert saved["Pet care"] == {"group": "Lifestyle", "item": "Pet care", "class": "Discretionary", "monthly": 60,
@@ -130,10 +130,10 @@ def test_edited_lines_are_written_in_place_and_new_ones_go_before_the_surplus(tm
 
 
 def test_a_table_keeps_its_comments_and_keys_this_code_does_not_know(tmp_path):
-    text = budget_file(tmp_path).read_text().replace(
+    text = budget_file(tmp_path).read_text(encoding="utf-8").replace(
         'item = "Rent"\n', 'item = "Rent"\n# the landlord raises it in June\nlandlord = "Acme"\n')
     path = tmp_path / "budget.toml"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     plan = budget.load(path)
     rows = rows_of(plan)
     next(row for row in rows if row["item"] == "Rent")["monthly"] = 1_650.0
@@ -163,7 +163,7 @@ def test_rows_that_cannot_be_lines_are_named(tmp_path, change, message):
 
 def test_a_first_save_starts_your_budget_from_the_example():
     assert actions.save_budget_inputs({"income": {"salary": 90_000}})
-    text = config.BUDGET_PATH.read_text()
+    text = config.BUDGET_PATH.read_text(encoding="utf-8")
     assert text.startswith(actions.FIRST_BUDGET + "# Lines mirror a budget spreadsheet")
     assert "Example budget" not in text
     assert budget.load(config.BUDGET_PATH)["income"]["salary"] == 90_000
@@ -178,28 +178,28 @@ def test_nothing_changed_writes_nothing():
 
 def test_a_budget_that_would_not_load_is_not_written(tmp_path):
     path = budget_file(tmp_path)
-    before = path.read_text()
+    before = path.read_text(encoding="utf-8")
     with pytest.raises(budget.BudgetError, match="employer can't be more than the limit"):
         actions.save_budget_inputs({"hsa": {"employer": 9_000}})
-    assert path.read_text() == before and not list(tmp_path.glob("*.new"))
+    assert path.read_text(encoding="utf-8") == before and not list(tmp_path.glob("*.new"))
 
 
 def test_lines_changed_by_hand_since_the_page_showed_them_are_not_overwritten(tmp_path):
     path = budget_file(tmp_path)
     plan = budget.load(path)
-    path.write_text(path.read_text().replace("monthly = 200", "monthly = 250"))  # edited by hand meanwhile
+    path.write_text(path.read_text(encoding="utf-8").replace("monthly = 200", "monthly = 250"), encoding="utf-8")  # edited by hand meanwhile
     rows = rows_of(plan)
     rows[8]["monthly"] = 1_650.0
     with pytest.raises(budget.BudgetError, match="changed after the page showed them"):
         actions.save_budget_lines(budget.edited_lines(plan["line"], rows), plan["line"])
-    assert "monthly = 250" in path.read_text() and "1_650" not in path.read_text()
+    assert "monthly = 250" in path.read_text(encoding="utf-8") and "1_650" not in path.read_text(encoding="utf-8")
 
 
 def test_the_pay_schedule_is_saved_with_your_accounts_and_read_again_in_place():
     per_year = config.CONTRIBUTIONS_PER_YEAR  # the dict the queries read
-    before = config.ACCOUNTS_PATH.read_text()
+    before = config.ACCOUNTS_PATH.read_text(encoding="utf-8")
     assert actions.save_pay_schedule({"401k": 24, "hsa": 24, "roth": 12}, ["hsa"])
-    assert changed_lines(before, config.ACCOUNTS_PATH.read_text()) == [
+    assert changed_lines(before, config.ACCOUNTS_PATH.read_text(encoding="utf-8")) == [
         ("401k = 26", "401k = 24"), ("hsa = 26", "hsa = 24"), ("caps = []", 'caps = ["hsa"]')]
     assert per_year == {"401k": 24, "hsa": 24, "roth": 12} and config.CONTRIBUTIONS_PER_YEAR is per_year
     assert config.PLANNED_CAPS == {"hsa"}
@@ -253,13 +253,13 @@ def test_saving_an_assumption_updates_every_tab_at_once(tmp_path):
     assert table_value(page, 4, TAKE_HOME) == "$3,540.90"
     assert table_value(page, 4, "401(k) contributions a year") == "24"
     assert table_value(page, 3, "Gross income") == "$6,000.00"  # the Budget tab, on the same run
-    assert "salary = 72_000\n" in config.BUDGET_PATH.read_text()
+    assert "salary = 72_000\n" in config.BUDGET_PATH.read_text(encoding="utf-8")
     assert config.CONTRIBUTIONS_PER_YEAR["401k"] == 24
 
 
 def test_a_save_with_nothing_changed_says_so(tmp_path):
     path = budget_file(tmp_path)
-    before = path.read_text()
+    before = path.read_text(encoding="utf-8")
     page = open_page()
     page.toggle(key="edit_assumptions").set_value(True).run()
     page.button(key="save_assumptions").click().run()
@@ -268,7 +268,7 @@ def test_a_save_with_nothing_changed_says_so(tmp_path):
     page.button(key="save_lines").click().run()
     assert not page.exception and not page.error
     assert [toast.value for toast in page.toast] == ["Nothing changed."]
-    assert path.read_text() == before
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_a_refused_save_keeps_the_editor_open_and_names_the_problem(tmp_path):
@@ -279,7 +279,7 @@ def test_a_refused_save_keeps_the_editor_open_and_names_the_problem(tmp_path):
     page.button(key="save_assumptions").click().run()
     assert "employer can't be more than the limit" in page.error[0].value
     assert page.toggle(key="edit_assumptions").value
-    assert "employer = 1_000" in config.BUDGET_PATH.read_text()
+    assert "employer = 1_000" in config.BUDGET_PATH.read_text(encoding="utf-8")
 
 
 def test_on_the_example_accounts_the_pay_schedule_shows_but_is_not_yours_to_edit(monkeypatch):

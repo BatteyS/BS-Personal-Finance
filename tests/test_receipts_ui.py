@@ -1,0 +1,235 @@
+"""Phase 7c, the page: the import panel's receipt line, Items without a rule, the receipt under a line
+item and the Teach this file form's receipt option. Every order, row and name is made up; conftest
+points every data file at the test's own folder."""
+
+import csv
+import io
+import zipfile
+import zlib
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+import actions
+import config
+import db
+import queries
+
+DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
+HEADER = ["Order ID", "Order Date", "Ship Date", "Product Name", "Quantity", "Unit Price", "Unit Price Tax",
+          "Shipping Charge", "Total Discounts", "Shipment Item Subtotal", "Shipment Item Subtotal Tax",
+          "Total Owed", "Payment Instrument Type", "Order Status", "Carrier Name & Tracking Number"]
+AMAZON_ROW = "AMAZON.COM*AB12 AMZN.COM/BILL WA"
+RULES = "pattern,category,match\nAMAZON,shopping,contains\n"
+NO_ITEM_RULES = "pattern,category,match\nZZZZ NO SUCH ITEM,shopping,contains\n"
+MONTH = "2026-10"
+
+
+def line(order, ordered, shipped, name, unit, owed, pay="Visa - 0000", track="TBA111"):
+    return [order, ordered, shipped, name, 1, unit, "0.00", "0.00", "0.00", unit, "0.00", owed, pay, "Closed", track]
+
+
+def zip_of(*rows) -> bytes:
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(HEADER)
+    writer.writerows(rows)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("Retail.OrderHistory.1/Retail.OrderHistory.1.csv", out.getvalue())
+    return buffer.getvalue()
+
+
+def store_rows(*entries) -> None:
+    with closing(db.connect()) as connection, connection:
+        connection.executemany(
+            "INSERT INTO transactions (id, account, date, amount, description, category, month, imported_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'test')", [(*entry, entry[2][:7]) for entry in entries])
+
+
+def orders() -> None:
+    """One order matched to a charge, one paid with a gift card and one with no charge."""
+    config.RULES_PATH.write_text(RULES, encoding="utf-8")
+    config.ITEM_RULES_PATH.write_text(NO_ITEM_RULES, encoding="utf-8")
+    store_rows(("c1", "amex", "2026-10-06", -30.0, AMAZON_ROW, "uncategorized"))
+    results = actions.import_files([actions.save_upload("history.zip", zip_of(
+        line("111-0000001-0000001", "2026-10-02", "2026-10-04", "ZORBLAT WIDGET ALPHA", "10.00", "10.00"),
+        line("111-0000001-0000001", "2026-10-02", "2026-10-04", "GLORP GADGET BETA", "20.00", "20.00"),
+        line("111-0000002-0000002", "2026-10-03", "2026-10-03", "FROBNIX THING", "5.00", "5.00", pay="Gift Card",
+             track="TBA222"),
+        line("111-0000003-0000003", "2026-10-09", "2026-10-10", "QUIBBLE ITEM", "42.17", "42.17", track="TBA333")))])
+    assert "error" not in results[0], results
+
+
+def app():
+    from streamlit.testing.v1 import AppTest
+
+    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    assert not page.exception
+    return page
+
+
+def captions(page) -> list[str]:
+    return [caption.value for caption in page.sidebar.caption]
+
+
+def test_the_import_panel_counts_the_receipts_and_lists_unmatched_orders_by_date_and_total():
+    orders()
+    shown = captions(app())
+    assert "Amazon: 1 charge matched, 1 paid another way, 1 didn't match" in shown
+    assert any("order of Oct 9, $42.17" in text for text in shown)
+    assert not any(word in text for text in shown for word in ("QUIBBLE", "ZORBLAT", "GLORP", "FROBNIX"))
+
+
+def test_the_import_panel_says_nothing_of_receipts_when_there_are_none():
+    config.RULES_PATH.write_text(RULES, encoding="utf-8")
+    assert not any("charge" in text and "matched" in text for text in captions(app()))
+
+
+def test_the_uploader_takes_zip_files():
+    page = app()
+    uploader = page.sidebar.get("file_uploader")[0]
+    assert ".zip" in list(uploader.proto.type)
+
+
+def items_editor_key(month: str = MONTH, round_number: int = 0) -> str:
+    loose = queries.items_without_rule(month)
+    return f"item_rules_{month}_{round_number}_{zlib.crc32('|'.join(loose['merchant']).encode())}"
+
+
+def test_items_without_a_rule_saves_a_rule_and_files_the_items_under_it():
+    orders()
+    before = queries.income_and_spending().loc[MONTH, "spending"]
+    page = app()
+    assert any(header.value == "Items without a rule" for header in page.subheader)
+    [save] = [button for button in page.button if button.label.endswith("item rules and re-run")]
+    assert save.disabled and save.proto.type != "primary"
+    page.session_state[items_editor_key()] = {"edited_rows": {0: {"save": True, "pattern": "GLORP", "category": "groceries"}},
+                                              "added_rows": [], "deleted_rows": []}
+    page.run()
+    [save] = [button for button in page.button if button.label == "Save 1 item rule and re-run"]
+    assert not save.disabled and save.proto.type != "primary"
+    save.click().run()
+    assert not page.exception
+    assert "GLORP,groceries,contains" in config.ITEM_RULES_PATH.read_text(encoding="utf-8")
+    assert queries.spending_by_category(MONTH).set_index("category")["amount"].to_dict() == {
+        "groceries": 20.0, "shopping": 10.0}
+    assert queries.items_without_rule(MONTH)["merchant"].tolist() == ["ZORBLAT WIDGET ALPHA"]
+    assert queries.income_and_spending().loc[MONTH, "spending"] == before == 30.0
+
+
+def test_the_items_table_offers_spending_categories_only_and_its_more_switch_adds_conditions():
+    orders()
+    page = app()
+    editor = [frame for frame in page.dataframe if frame.proto.editing_mode and "item_rules" in str(frame.proto.id or "")
+              or frame.proto.editing_mode][-1]
+    assert "account" not in editor.proto.column_order
+    page.toggle(key="item_rules_more").set_value(True).run()
+    editor = [frame for frame in page.dataframe if frame.proto.editing_mode][-1]
+    assert list(editor.proto.column_order)[-4:-1] == ["account", "min", "max"]
+    config_text = editor.proto.columns
+    assert "salary" not in config_text and "groceries" in config_text
+
+
+def test_a_refused_item_rule_is_said_and_saves_nothing_else():
+    orders()
+    page = app()
+    page.session_state[items_editor_key()] = {
+        "edited_rows": {0: {"save": True, "pattern": "GLORP", "category": None},
+                        1: {"save": True, "pattern": "ZORBLAT", "category": "dining"}}, "added_rows": [], "deleted_rows": []}
+    page.run()
+    [save] = [button for button in page.button if button.label == "Save 2 item rules and re-run"]
+    save.click().run()
+    assert any("GLORP GADGET BETA: not saved" in warning.value for warning in page.warning)
+    assert "ZORBLAT,dining,contains" in config.ITEM_RULES_PATH.read_text(encoding="utf-8")
+
+
+def test_a_receipt_row_shows_its_source_and_lines_and_leaves_the_itemize_picker():
+    orders()
+    config.RULES_PATH.write_text("pattern,category,match\nNOTHING AT ALL,shopping,contains\n", encoding="utf-8")
+    actions.rerun_rules()
+    page = app()
+    # The charge is uncategorized yet matched to a receipt: no merchant table, no picker, but its items.
+    assert not [box for box in page.selectbox if box.label == "Itemize a row"]
+    assert any(header.value == "Items without a rule" for header in page.subheader)
+    assert any("Nothing uncategorized this month" in caption.value for caption in page.caption)
+
+
+def test_the_line_items_table_shows_the_receipt_under_a_selected_row():
+    import dashboard
+
+    orders()
+    page = app()
+    items = queries.line_items(MONTH, "shopping")
+    assert set(items["source"]) == {"receipt"} and len(items) == 2
+    page.session_state[dashboard.items_key(MONTH, "shopping", items)] = {
+        "selection": {"rows": [0], "columns": [], "cells": []}}
+    page.run()
+    assert not page.exception
+    assert any(text.value.startswith("**Receipt**: Amazon order of 2026-10-02, $30.00") for text in page.markdown)
+    frames = [frame.value for frame in page.dataframe if "memo" in frame.value.columns and "name" in frame.value.columns]
+    assert frames and sorted(frames[0]["name"]) == ["GLORP GADGET BETA", "ZORBLAT WIDGET ALPHA"]
+    assert round(frames[0]["amount"].sum(), 2) == 30.0
+    assert any(text.value.startswith("**Itemize**") for text in page.markdown)  # a split can still override it
+
+
+def test_line_detail_marks_a_receipt_line():
+    import dashboard
+
+    assert dashboard.line_detail("shopping", "×3", "receipt") == "×3 · receipt"
+    assert dashboard.line_detail("utilities/electric", "", "rules") == "Electric"
+
+
+# ---------------------------------------------------------------- Teach this file
+
+
+def unknown_receipt_file() -> list[dict]:
+    text = ("Order Number,Order Date,Item,Price\n5001,2026-10-02,BIGSTORE ITEM ONE,12.50\n"
+            "5001,2026-10-02,BIGSTORE ITEM TWO,7.50\n")
+    results = actions.import_files([actions.save_upload("bigstore.csv", text.encode())])
+    assert results[0]["unknown"] == "csv"
+    return results
+
+
+def test_teaching_a_file_as_a_receipt_saves_a_layout_and_imports_it():
+    config.RULES_PATH.write_text(RULES, encoding="utf-8")
+    store_rows(("b1", "amex", "2026-10-04", -20.0, "BIGSTORE ONLINE 800", "uncategorized"))
+    from streamlit.testing.v1 import AppTest
+
+    page = AppTest.from_file(DASHBOARD, default_timeout=60)
+    page.session_state["import_results"] = unknown_receipt_file()
+    page.run()
+    assert not page.exception
+    [what] = [radio for radio in page.radio if radio.label == "This file is"]
+    assert what.options == ["an account's activity", "a receipt (an order history)"]
+    what.set_value("receipt").run()
+    assert not page.exception
+    page.text_input(key=next(box.key for box in page.text_input if box.label == "What to call this layout")).set_value("Big store")
+    [hint] = [box for box in page.text_input if box.label == "What its charges read"]
+    hint.set_value("BIGSTORE")
+    for label, value in (("Order id column", "order number"), ("Date column", "order date"), ("Item column", "item"),
+                         ("Amount column", "price")):
+        [box] = [box for box in page.selectbox if box.label == label]
+        box.set_value(value)
+    page.run()
+    [save] = [button for button in page.button if button.label == "Save and import"]
+    assert not save.disabled
+    save.click().run()
+    assert not page.exception, page.exception
+    assert "[[receipt]]" in config.FORMATS_PATH.read_text(encoding="utf-8")
+    assert queries.receipt_counts() == [{"source": "Big store", "matched": 1, "paid_other_way": 0, "unmatched": 0}]
+    assert queries.receipt("b1")["kind"] == "imported"
+
+
+def test_a_receipt_form_without_a_hint_cannot_be_saved():
+    from streamlit.testing.v1 import AppTest
+
+    page = AppTest.from_file(DASHBOARD, default_timeout=60)
+    page.session_state["import_results"] = unknown_receipt_file()
+    page.run()
+    [what] = [radio for radio in page.radio if radio.label == "This file is"]
+    what.set_value("receipt").run()
+    [save] = [button for button in page.button if button.label == "Save and import"]
+    assert save.disabled
+    assert not config.FORMATS_PATH.exists()

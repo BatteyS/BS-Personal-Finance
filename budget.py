@@ -124,8 +124,8 @@ def load(path: Path) -> dict:
             raise BudgetError(f"{where}: from must be one of {', '.join(CALCULATED)}")
         if line.get("from") == "commuter_benefit" and line.get("covers") not in items:
             raise BudgetError(f"{where}: covers must name the line item the benefit pays for")
-        if line.get("category") not in (None, "", *config.SPENDING_CATEGORIES):
-            raise BudgetError(f"{where}: category must be one of {', '.join(config.SPENDING_CATEGORIES)}, or \"\"")
+        if line.get("category") not in (None, "", *config.spending_names()):
+            raise BudgetError(f"{where}: category must be one of {', '.join(config.spending_names())}, or \"\"")
     if [line.get("from") for line in lines].count("surplus") != 1:
         raise BudgetError(f"{path.name}: exactly one line must take the surplus (from = \"surplus\")")
     return budget
@@ -373,10 +373,10 @@ def ask_brackets(brackets: list[list[float]], prompt=input, say=print) -> list[l
 
 def ask_category(item: str, prompt=input, say=print) -> str:
     """Which spending category a line is compared with on Budget vs actual; Enter leaves it out."""
-    names = ", ".join(config.SPENDING_CATEGORIES)
+    names = ", ".join(config.spending_names())
     while True:
         answer = prompt(f"  Spending category for {item} ({names}; Enter to leave it out): ").strip().lower()
-        if answer in ("", *config.SPENDING_CATEGORIES):
+        if answer in ("", *config.spending_names()):
             return answer
         say("  That isn't one of the categories listed.")
 

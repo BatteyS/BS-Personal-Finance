@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -249,7 +250,7 @@ if "streamlit" in args:
         def log_message(self, *args):
             pass
     http.server.HTTPServer(("127.0.0.1", int(args[args.index("--server.port") + 1])), Health).serve_forever()
-""")
+""", encoding="utf-8")
     uv.chmod(0o755)
     port = free_port()
     env = {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "LOCALAPPDATA": str(tmp_path / "local"),
@@ -264,12 +265,12 @@ if "streamlit" in args:
         first = launch()
         assert first.returncode == 0, first.stderr
         assert first.stdout.strip() == f"http://localhost:{port}/"
-        pid, recorded_port = map(int, pidfile.read_text().split())
+        pid, recorded_port = map(int, pidfile.read_text(encoding="utf-8").split())
         assert recorded_port == port
 
         again = launch()
         assert again.stdout.strip() == f"http://localhost:{port}/"
-        assert pidfile.read_text().split()[0] == str(pid)  # the same page, not a second one
+        assert pidfile.read_text(encoding="utf-8").split()[0] == str(pid)  # the same page, not a second one
 
         stopped = launch("--stop")
         assert stopped.stdout.strip() == f"Stopped the page on port {port}."
@@ -284,7 +285,7 @@ if "streamlit" in args:
         assert "starting on port" in (tmp_path / "local" / "Personal Finance" / "Personal Finance.log").read_text(encoding="utf-8")
     finally:
         if pidfile.exists():
-            os.kill(int(pidfile.read_text().split()[0]), 15)
+            os.kill(int(pidfile.read_text(encoding="utf-8").split()[0]), 15)
 
 
 @pytest.fixture
@@ -483,19 +484,21 @@ def test_the_page_restarts_under_the_windows_launcher(tmp_path):
     """On Windows (no os.getuid, no launchctl, no ps, no /bin/sh), the Update button's restart
     starts a fresh launch.pyw under pythonw.exe, two seconds on and opening no tab, then ends
     this page."""
-    (tmp_path / ".page.pid").write_text("4242 8501\n")
+    (tmp_path / ".page.pid").write_text("4242 8501\n", encoding="utf-8")
     scripts = tmp_path / ".venv" / "Scripts"
     scripts.mkdir(parents=True)
     (scripts / "pythonw.exe").touch()
     started, timers = [], []
-    fake_os = types.SimpleNamespace(name="nt", environ={"PATH": "x"}, getpid=lambda: 99, kill=lambda pid, sig: None)
+    # launch.pyw records the uv run it starts; the page's Python is that uv's child
+    fake_os = types.SimpleNamespace(name="nt", environ={"PATH": "x"}, getpid=lambda: 99, getppid=lambda: 4242,
+                                    kill=lambda pid, sig: None)
     fake_subprocess = types.SimpleNamespace(
-        DEVNULL=-3, DETACHED_PROCESS=8, CREATE_NEW_PROCESS_GROUP=512,
+        DEVNULL=-3, DETACHED_PROCESS=8, CREATE_NEW_PROCESS_GROUP=512, SubprocessError=subprocess.SubprocessError,
         run=lambda *args, **kwargs: pytest.fail(f"ran {args[0]}"),
         Popen=lambda args, **kwargs: started.append((args, kwargs)))
     fake_threading = types.SimpleNamespace(Timer=lambda delay, action: types.SimpleNamespace(
         start=lambda: timers.append(delay)))
-    found = dashboard_functions("how_started", "restart_page", os=fake_os, subprocess=fake_subprocess,
+    found = dashboard_functions("agent_pid", "how_started", "restart_page", os=fake_os, re=re, subprocess=fake_subprocess,
                                 threading=fake_threading, signal=types.SimpleNamespace(SIGTERM=15), ROOT=tmp_path,
                                 Path=Path, sys=types.SimpleNamespace(executable=str(scripts / "python.exe")),
                                 AGENT="io.github.batteys.bs-personal-finance.page")
@@ -505,3 +508,45 @@ def test_the_page_restarts_under_the_windows_launcher(tmp_path):
     assert kwargs["env"]["PF_NO_BROWSER"] == "1" and kwargs["creationflags"] == 8 | 512
     assert not (tmp_path / ".page.pid").exists()
     assert timers == [1.0]
+
+
+def test_a_copy_moved_to_a_server_opens_the_page_there(launcher, monkeypatch, tmp_path):
+    """After the move, server.url in the data folder sends the shortcut and the link to the
+    server's page, without uv or a page here. Notepad's BOM and line ending are fine."""
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "server.url").write_text("﻿https://finance.example.ts.net\r\n", encoding="utf-8")
+    monkeypatch.setenv("FINANCE_DATA_DIR", str(data))
+    monkeypatch.setattr(launcher.shutil, "which", lambda name, path=None: pytest.fail("looked for uv"))
+    monkeypatch.setattr(launcher, "start_on", lambda *args: pytest.fail("started a page here"))
+    opened = []
+    monkeypatch.setattr(launcher, "open_url", lambda url, failed: opened.append(url))
+    assert launcher.launch([]) == 0 and opened == ["https://finance.example.ts.net"]
+
+
+@pytest.mark.parametrize("address", ["http://finance.example.ts.net", "finance.example.ts.net", "https://"])
+def test_a_server_address_that_isnt_https_is_refused_with_the_way_back(launcher, monkeypatch, tmp_path, capsys, address):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "server.url").write_text(address, encoding="utf-8")
+    monkeypatch.setenv("FINANCE_DATA_DIR", str(data))
+    with pytest.raises(SystemExit) as stopped:
+        launcher.launch([])
+    assert stopped.value.code == 1
+    assert "starting https://" in capsys.readouterr().err
+
+
+def test_with_no_server_address_the_page_runs_here(launcher, monkeypatch, tmp_path):
+    monkeypatch.setenv("FINANCE_DATA_DIR", str(tmp_path / "data"))   # no such folder, so no server.url
+    assert launcher.server_address() is None
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "server.url").write_text("\n", encoding="utf-8")   # empty: as if absent
+    assert launcher.server_address() is None
+
+
+def test_stop_still_stops_this_copys_page_after_the_move(launcher, monkeypatch, tmp_path, capsys):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "server.url").write_text("https://finance.example.ts.net\n", encoding="utf-8")
+    monkeypatch.setenv("FINANCE_DATA_DIR", str(tmp_path / "data"))
+    assert launcher.launch(["--stop"]) == 0
+    assert "isn't running" in capsys.readouterr().out

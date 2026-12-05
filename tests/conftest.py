@@ -30,6 +30,15 @@ def use_accounts(monkeypatch, path: Path) -> None:
 def test_accounts(monkeypatch, tmp_path):
     use_accounts(monkeypatch, HERE / "accounts.toml")
     monkeypatch.setattr(config, "FORMATS_PATH", tmp_path / "formats.toml")  # no taught layouts unless a test writes some
+    # Every page start checks the inbox: a test's own, empty unless the test puts a file there.
+    monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "inbox")
+    # Never the data folder's database, rules, exports or budget, even for a test that forgets to
+    # point them somewhere: opening the real finance.db would rewrite its accounts table.
+    for name, file in {"DB_PATH": "finance.db", "RULES_PATH": "rules.csv", "EXPORTS_DIR": "exports",
+                       "BUDGET_PATH": "budget.toml", "ACCOUNTS_PATH": "accounts.toml",
+                       "SPLITS_PATH": "splits.csv", "ITEM_RULES_PATH": "item_rules.csv",
+                       "RECEIPTS_PATH": "receipts.csv", "RECEIPTS_DIR": "receipts"}.items():
+        monkeypatch.setattr(config, name, tmp_path / file)
     # Only the built-in categories unless a test adds some. Fresh lists, since adding one updates
     # them in place.
     monkeypatch.setattr(config, "CATEGORIES_PATH", tmp_path / "categories.toml")
@@ -38,6 +47,7 @@ def test_accounts(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "YOUR_CATEGORIES", yours)
     monkeypatch.setattr(config, "SPENDING_CATEGORIES", spending)
     monkeypatch.setattr(config, "INCOME_CATEGORIES", income)
+    monkeypatch.setattr(config, "SUBCATEGORIES", {})
 
 
 @pytest.fixture

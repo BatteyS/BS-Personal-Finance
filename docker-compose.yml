@@ -39,6 +39,8 @@ services:
     volumes:
       # finance.db, exports/, rules.csv, budget.toml and accounts.toml: everything personal.
       - ${FINANCE_DATA:-/mnt/fast/apps/finance/data}:/data
+      # The inbox: exports saved here import when the page opens. Share it over SMB to save into it.
+      - ${FINANCE_INBOX:-/mnt/fast/apps/finance/inbox}:/data/inbox
     depends_on:
       - tailscale
     restart: unless-stopped

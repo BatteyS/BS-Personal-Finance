@@ -331,6 +331,19 @@ ensure_app() {
   mkdir -p "$DESKTOP" 2>/dev/null
   make_app "$APP" || { show_log_tail; die "Couldn't make $APP: see above."; }
   ok "$APP"
+  ensure_inbox_link
+}
+
+# Finance inbox on the Desktop: a link to data/inbox, where a saved export imports by itself when
+# the page opens. Something else by that name is left as it is.
+ensure_inbox_link() {
+  link="$DESKTOP/Finance inbox"
+  mkdir -p "$DIR/data/inbox"
+  if [ -e "$link" ] && [ ! -L "$link" ]; then
+    note "$link is something else, so the inbox has no Desktop link. It is $DIR/data/inbox."
+    return 0
+  fi
+  ln -sfn "$DIR/data/inbox" "$link" && ok "$link"
 }
 
 # ------------------------------------------------------------------- the phone

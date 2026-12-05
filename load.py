@@ -30,6 +30,8 @@ import io
 import re
 import sqlite3
 import sys
+import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime
@@ -49,6 +51,10 @@ DOWNLOADED = re.compile(r"Date downloaded\s+(\S+)", re.IGNORECASE)  # or in its 
 # the Amex-only columns. BofA's checking export always adds Running Bal., so the two can't be confused.
 AMEX_PLAIN_COLUMNS = {"date", "description", "amount"}
 AMEX_ONLY_COLUMNS = {"card member", "account #", "extended details", "appears on your statement as", "reference"}
+# The account every row of a Bank of America or Amex export is filed under, as accounts.example.toml
+# keys them: one checking account and one card, so their files never say which.
+BUILT_IN_ACCOUNTS = {"bofa": "bofa_checking", "amex": "amex"}
+BANK_NAMES = {"bofa": "Bank of America", "amex": "Amex"}  # as the page names them
 
 
 class LoadError(Exception):
@@ -58,9 +64,10 @@ class LoadError(Exception):
 class UnknownLayout(LoadError):
     """A file the tracker hasn't been taught: a CSV whose header matches no layout ("csv"), an
     OFX file whose account matches none of yours ("ofx", with the account number's last four
-    digits), or a Fidelity file naming accounts none of your fidelity_labels match ("fidelity",
-    with those Account names and the keys of the accounts the file's other rows matched). The page
-    offers to teach it."""
+    digits), a Fidelity file naming accounts none of your fidelity_labels match ("fidelity",
+    with those Account names and the keys of the accounts the file's other rows matched), or a
+    Bank of America or Amex file whose account (BUILT_IN_ACCOUNTS) isn't among yours ("bofa" or
+    "amex"). The page offers to teach it."""
 
     def __init__(self, message: str, kind: str, account_ends: str = "", labels: list[str] | None = None,
                  matched: list[str] | None = None):
@@ -200,7 +207,7 @@ def parse_bofa(rows: list[list[str]], header_index: int) -> list[dict]:
     """Bank of America checking. Amounts are already signed the app's way."""
     columns = column_positions(rows[header_index])
     return [
-        transaction("bofa_checking", cell(row, columns["date"]), amount, cell(row, columns["description"]))
+        transaction(BUILT_IN_ACCOUNTS["bofa"], cell(row, columns["date"]), amount, cell(row, columns["description"]))
         for _, row, amount in data_rows(rows, header_index, columns["date"], columns["amount"])
     ]
 
@@ -220,16 +227,22 @@ def bofa_readings(rows: list[list[str]], header_index: int) -> list[dict]:
         return []
     newest_first = dated[0][0] > dated[-1][0]
     by_day = dict(reversed(dated) if newest_first else dated)  # in posting order, the day's last balance wins
-    return [{"account": "bofa_checking", "as_of": day, "balance": balance + 0.0} for day, balance in by_day.items()]
+    return [{"account": BUILT_IN_ACCOUNTS["bofa"], "as_of": day, "balance": balance + 0.0} for day, balance in by_day.items()]
 
 
 def parse_amex(rows: list[list[str]], header_index: int) -> list[dict]:
-    """Amex. The file has charges positive and payments negative, so every sign is flipped."""
+    """Amex. The file has charges positive and payments negative, so every sign is flipped. A
+    download with additional details has a Category column: it is kept as the row's
+    source_category, a suggestion for a rule and never a category itself."""
     columns = column_positions(rows[header_index])
     parsed = []
     for _, row, amount in data_rows(rows, header_index, columns["date"], columns["amount"]):
         flipped = -amount if amount else 0.0  # flipping 0.0 would store -0.0
-        parsed.append(transaction("amex", cell(row, columns["date"]), flipped, cell(row, columns["description"])))
+        row_out = transaction(BUILT_IN_ACCOUNTS["amex"], cell(row, columns["date"]), flipped,
+                              cell(row, columns["description"]))
+        if "category" in columns and cell(row, columns["category"]).strip():
+            row_out["source_category"] = cell(row, columns["category"]).strip()
+        parsed.append(row_out)
     return parsed
 
 
@@ -456,17 +469,25 @@ def row_ids(transactions: list[dict]) -> list[str]:
 
 
 def insert_new(connection: sqlite3.Connection, transactions: list[dict], ids: list[str], imported_at: str) -> int:
-    """Insert the rows whose ids aren't stored yet; return how many were new."""
+    """Insert the rows whose ids aren't stored yet; return how many were new. A row already stored
+    without the bank's own category takes it from this file when this file has one, so a detailed
+    Amex download after a plain one of the same month still brings its categories."""
     before = connection.total_changes
     connection.executemany(
-        "INSERT OR IGNORE INTO transactions (id, account, date, amount, description, category, month, imported_at)"
-        " VALUES (?, ?, ?, ?, ?, 'uncategorized', ?, ?)",  # categorize.py sorts it out; until then it shows
+        "INSERT OR IGNORE INTO transactions (id, account, date, amount, description, category, month, imported_at,"
+        " source_category) VALUES (?, ?, ?, ?, ?, 'uncategorized', ?, ?, ?)",  # categorize.py sorts it out
         [
-            (row_id, row["account"], row["date"], row["amount"], row["description"], row["month"], imported_at)
+            (row_id, row["account"], row["date"], row["amount"], row["description"], row["month"], imported_at,
+             row.get("source_category"))
             for row_id, row in zip(ids, transactions)
         ],
     )
-    return connection.total_changes - before
+    new = connection.total_changes - before
+    connection.executemany(
+        "UPDATE transactions SET source_category = ? WHERE id = ? AND source_category IS NULL",
+        [(row["source_category"], row_id) for row_id, row in zip(ids, transactions) if row.get("source_category")],
+    )
+    return new
 
 
 def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, known: dict | None = None) -> dict:
@@ -476,6 +497,8 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
     Raises LoadError, in which case nothing from the file is inserted.
     """
     known = known if known is not None else formats.read_formats()
+    if path.suffix.lower() == ".zip":  # an Amazon order history: receipts, not transactions
+        return load_receipts(path, connection, imported_at, known)
     try:
         text = read_text(path)
     except OSError as error:
@@ -494,7 +517,16 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
             rows = list(csv.reader(io.StringIO(text, newline="")))
         except csv.Error as error:
             raise LoadError(f"can't read it as CSV: {error}") from None
-        header_index, institution, layout = find_header(rows, text, known["csv"])
+        if rows and receipts_module().amazon_intent(rows[0]):
+            return load_receipts(path, connection, imported_at, known, rows=rows)
+        try:
+            header_index, institution, layout = find_header(rows, text, known["csv"])
+        except UnknownLayout:
+            taught = next(((index, stored) for index, row in enumerate(rows[:30])
+                           if (stored := formats.match_layout(row, known.get("receipt", [])))), None)
+            if taught is None:
+                raise
+            return load_receipts(path, connection, imported_at, known, rows=rows, taught=taught)
         if layout:
             transactions = parse_layout(rows, header_index, layout)
         elif institution == POSITIONS:
@@ -509,6 +541,11 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
                 extra |= {"path": str(path), "matched": sorted({holding["account"] for holding in holdings})}
         else:
             transactions = PARSERS[institution](rows, header_index)
+            account = BUILT_IN_ACCOUNTS.get(institution)
+            if account and account not in config.ACCOUNTS:  # read first, so a broken file says so instead
+                raise UnknownLayout(
+                    f"its rows go to the account {account}, which isn't among your accounts yet: add it on the "
+                    "page, or copy its [[account]] from accounts.example.toml into accounts.toml", institution)
             if institution == "bofa":
                 readings = bofa_readings(rows, header_index)
     ids = row_ids(transactions)
@@ -532,13 +569,59 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
     return {**record, **extra}
 
 
-def load_files(paths: list[Path], db_path: Path | None = None) -> list[dict]:
-    """Load each export as one import run, into config.DB_PATH unless db_path is given.
+def receipts_module():
+    """The receipts module, imported late: it reads this one's helpers, so this can't import it above."""
+    import receipts
+    return receipts
+
+
+def load_receipts(path: Path, connection: sqlite3.Connection, imported_at: str, known: dict,
+                  rows: list[list[str]] | None = None, taught: tuple[int, dict] | None = None) -> dict:
+    """Load a receipt file: an Amazon order-history zip or CSV, or a CSV in a taught [[receipt]]
+    layout (`taught`, its header row's index and the layout, with `rows` the file's). It is already
+    saved in EXPORTS_DIR like any export, and adds no transactions: categorize's pass 5 reads it
+    from there. Records an imports row whose institution is amazon or the layout's name, rows_read
+    its items, rows_new the charge groups no earlier receipt file had, rows_duplicate the rest of
+    rows_read. Raises LoadError, with no product name in it, for a file that can't be used."""
+    receipts = receipts_module()
+    try:
+        if taught:
+            source, items = taught[1]["name"], receipts.read_layout_receipts(rows, taught[0], taught[1])
+        else:
+            source, items = receipts.AMAZON_SOURCE, receipts.read_amazon(path)
+    except receipts.ReceiptError as error:
+        raise LoadError(str(error)) from None
+    except (zipfile.BadZipFile, OSError, UnicodeError, zlib.error, RuntimeError, EOFError,
+            NotImplementedError, ValueError, csv.Error) as error:
+        raise LoadError(f"can't read it ({type(error).__name__})") from None
+    keys ={group["key"] for group in receipts.charge_groups(items, source)}
+    seen: set[str] = set()
+    for earlier, earlier_source, layout in receipts.receipt_files(config.EXPORTS_DIR, known.get("receipt", [])):
+        if earlier.resolve() == path.resolve() or (earlier.parent == path.parent and receipts.upload_order(earlier) > receipts.upload_order(path)):
+            continue  # this file itself, or one saved after it
+        try:
+            seen |= {group["key"] for group in receipts.charge_groups(receipts.read_receipt_file(earlier, layout),
+                                                                       earlier_source)}
+        except Exception:  # noqa: BLE001: an earlier file that can't be read has no groups to compare with
+            continue
+    new = len(keys - seen)
+    record = {"file": path.name, "institution": source, "rows_read": len(items), "rows_new": new,
+              "rows_duplicate": len(items) - new, "imported_at": imported_at}
+    with connection:
+        connection.execute(
+            "INSERT INTO imports (file, institution, rows_read, rows_new, rows_duplicate, imported_at)"
+            " VALUES (:file, :institution, :rows_read, :rows_new, :rows_duplicate, :imported_at)", record)
+    return {**record, "receipt": True}
+
+
+def load_files(paths: list[Path], db_path: Path | None = None, imported_at: str | None = None) -> list[dict]:
+    """Load each export as one import run, into config.DB_PATH unless db_path is given. A caller
+    loading files one call at a time (the inbox) passes one imported_at, so they show as one run.
 
     Returns one result per file: its imports row, or {"file": name, "error": reason} for a file
     that was rejected.
     """
-    imported_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    imported_at = imported_at or datetime.now().astimezone().isoformat(timespec="seconds")
     try:
         known = formats.read_formats()
     except formats.FormatsError as error:
@@ -565,7 +648,7 @@ def csv_files(paths: list[Path]) -> list[Path]:
     files: list[Path] = []
     for path in paths:
         if path.is_dir():
-            files.extend(sorted(child for child in path.iterdir() if child.suffix.lower() == ".csv"))
+            files.extend(sorted(child for child in path.iterdir() if child.suffix.lower() in (".csv", ".zip")))
         else:
             files.append(path)
     return files

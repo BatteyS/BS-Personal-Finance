@@ -78,12 +78,12 @@ def chase_accounts(monkeypatch):
 
 
 def teach(text: str) -> None:
-    config.FORMATS_PATH.write_text(text)
+    config.FORMATS_PATH.write_text(text, encoding="utf-8")
 
 
 def write(tmp_path: Path, name: str, text: str) -> Path:
     path = tmp_path / name
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return path
 
 
