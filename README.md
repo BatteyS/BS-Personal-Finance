@@ -1,5 +1,22 @@
 # Personal Finance
 
+> **Notice, December 2026: the history of this repository was rewritten.**
+> Nothing in the app changed: the releases (v1.20 to v1.50 and later), their files and their dates are the same.
+> Only the commit ids changed, because a line naming the AI tool that helped write each release was removed from the commit messages.
+>
+> **A copy on v1.65 or later handles this itself:** the next time it updates, it moves across, or, if it has commits of
+> your own, names the one command to run. The steps below are for copies older than v1.65.
+>
+> If you installed Personal Finance before this notice, the page's **Update** button (and the update that runs each time you open the app) will stop with "Not possible to fast-forward". Your data is safe: it lives in the `data` folder, which git never touches. To get updates again, open a terminal in your Personal Finance folder (`~/personal-finance` unless you chose another) and run:
+>
+> ```
+> git fetch origin
+> git rebase origin/main
+> ```
+>
+> Then close the page and open it again. If git says "cannot rebase: You have unstaged changes", you edited one of the app's own files: run `git stash`, then the two lines above, then `git stash pop`.
+> Anything that goes wrong can be undone with `git rebase --abort`. If you are stuck, open an issue and say what git printed.
+
 A monthly check of your money from three bank exports: Fidelity, Bank of America and Amex. Once a month you drop the CSV files into a page on your own computer, and it answers:
 
 - **Did money reach your brokerage account?**
