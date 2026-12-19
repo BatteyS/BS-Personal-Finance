@@ -147,6 +147,14 @@ def test_an_xml_ofx_card_statement_loads(tmp_path):
     assert stored(tmp_path / "finance.db") == [("chase_card", "2026-10-11", -30.0, "BOOK NOOK")]
 
 
+def test_ofx_names_and_memos_are_unescaped():
+    text = ("<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKACCTFROM><ACCTID>0004321</BANKACCTFROM><BANKTRANLIST>"
+            "<STMTTRN><DTPOSTED>20261005<TRNAMT>-9.99<NAME>PHONE &amp; CABLE CO<MEMO>MONTHLY &lt;AUTO&gt;</STMTTRN>"
+            "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>")
+    [statement] = ofx.statements(text)
+    assert statement["transactions"][0]["description"] == "PHONE & CABLE CO MONTHLY <AUTO>"
+
+
 def test_an_ofx_account_not_yet_matched_names_its_last_four_digits(tmp_path):
     [result] = load.load_files([write(tmp_path, "statement.qfx", SGML_OFX)], tmp_path / "finance.db")
     assert (result["unknown"], result["account_ends"]) == ("ofx", "4321")
@@ -203,3 +211,12 @@ def test_the_example_formats_file_reads(monkeypatch):
     known = formats.read_formats(Path(__file__).resolve().parent.parent / "formats.example.toml")
     assert [layout["name"] for layout in known["csv"]] == ["Example card", "Example checking"]
     assert known["ofx"] == [{"account_ends": "1234", "account": "example_checking"}]
+
+
+@pytest.mark.parametrize("amount", ["NaN", "inf", "-Infinity", "1e999"])
+def test_an_ofx_amount_that_is_not_finite_refuses_the_file_naming_the_transaction(tmp_path, amount):
+    teach('[[ofx]]\naccount_ends = "4321"\naccount = "chase_checking"\n')
+    bad = SGML_OFX.replace("<TRNAMT>-42.10", f"<TRNAMT>{amount}")
+    [result] = load.load_files([write(tmp_path, "statement.qfx", bad)], tmp_path / "finance.db")
+    assert "GROCERY TOWN" in result["error"] and "not a number" in result["error"]
+    assert "rows_new" not in result

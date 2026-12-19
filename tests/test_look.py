@@ -35,9 +35,12 @@ def test_the_charts_take_the_palette_from_each_theme():
 
 def test_the_theme_holds_the_design_systems_colors():
     """config.toml can't read assets/tokens.css, so it repeats its values: they must agree. The
-    cards behind are the surface in dark and the step below it in light. The charts' palettes are
+    cards behind are the surface (the test also allows surface-2). The charts' palettes are
     the design system's chart group: its slots that name a token are checked here, and the colors
-    only charts use (the dimmed gold, the tan, the ramps) are set only in config.toml."""
+    only charts use (the dimmed gold, the tan, the ramps) are set only in config.toml. Dark's
+    highlight and other lines are the accent and the ink; light's are charts-only colors (#ac8307,
+    espresso #2d1c12), so light checks only the background and grid slots. primaryColor and
+    linkColor are the text gold (--accent), never the mustard fill (--accent-fill)."""
     import tokens
 
     with (ROOT / ".streamlit" / "config.toml").open("rb") as file:
@@ -50,8 +53,9 @@ def test_the_theme_holds_the_design_systems_colors():
         assert {option: theme[mode][option] for option in roles} == {option: colors[name] for option, name in roles.items()}
         assert theme[mode]["secondaryBackgroundColor"] in (colors["surface"], colors["surface-2"])
         slots = theme[mode]["chartCategoricalColors"]
-        other = colors["text"] if mode == "dark" else colors["muted"]  # light's cream ink is the quieter brown
-        assert [slots[0], slots[1], slots[4], slots[5]] == [colors["accent"], other, colors["bg"], colors["border"]]
+        assert [slots[4], slots[5]] == [colors["bg"], colors["border"]]
+        if mode == "dark":
+            assert [slots[0], slots[1]] == [colors["accent"], colors["text"]]
 
 
 def test_every_chart_mark_stands_out_from_the_page():
@@ -79,7 +83,9 @@ def test_the_style_rules_use_the_tokens_and_follow_the_theme():
     import tokens
 
     css = tokens.css()
-    assert "--accent: light-dark(#8f6208, #f2c14e);" in css and "--font-mono: ui-monospace" in css
+    assert "--accent: light-dark(#806000, #f2c14e);" in css
+    assert "--accent-fill: light-dark(#e8b105, #f2c14e);" in css
+    assert "--accent-fill-hover: light-dark(#d59f05, #ffd36e);" in css and "--font-mono: ui-monospace" in css
     assert "color-scheme" not in css
 
 

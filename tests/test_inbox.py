@@ -32,6 +32,7 @@ IL",00000,UNITED STATES,'1',Restaurant-Restaurant
 10/04/2026,AplPay PAWS VET 0042 CHICAGO IL,PAT EXAMPLE,-11111,80.00,,PAWS VET,2 EXAMPLE ST,"ANYTOWN
 IL",00000,UNITED STATES,'2',Merchandise & Supplies-Pet Supplies
 """
+INSTANTLY = -5  # a settle wait that counts a file written just now, even when its change time is ahead of the clock
 UNKNOWN = "Posted,Memo,Value\n10/03/2026,SECRET MEMO TEXT,-5.00\n"
 
 
@@ -42,8 +43,10 @@ def data_folder(tmp_path, monkeypatch):
                         "BUDGET_PATH": tmp_path / "budget.toml", "EXPORTS_DIR": tmp_path / "exports"}.items():
         monkeypatch.setattr(config, name, value)
     # A file written here is new by its change time, which no test can set back, so a file counts as
-    # settled at once; the tests of settling set the wait back to the real one.
-    monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", 0)
+    # settled at once; the tests of settling set the wait back to the real one. Below zero, because
+    # on Windows a new file's change time (its creation time) can land a moment ahead of time.time(),
+    # and with no allowance for that such a file was sometimes passed over until the next check.
+    monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", INSTANTLY)
 
 
 def drop(name: str, text: str, settled: bool = True) -> Path:
@@ -82,6 +85,11 @@ def test_checking_twice_imports_nothing_twice():
     drop("activity.csv", AMEX_PLAIN)  # the same download saved again
     [result] = actions.import_inbox()["results"]
     assert result["rows_new"] == 0 and result["rows_duplicate"] == 2
+
+
+def test_a_file_written_just_now_is_taken_though_its_change_time_is_ahead_of_the_clock():
+    path = drop("activity.csv", AMEX_PLAIN, settled=False)
+    assert actions.inbox_files(now=time.time() - 2) == [path]  # the clock a moment behind the file system's
 
 
 def test_the_inbox_passes_over_what_isnt_an_export_yet(monkeypatch):
@@ -204,6 +212,19 @@ def test_a_lock_left_by_an_import_that_died_is_taken_over():
     outcome = actions.import_inbox()
     assert outcome["busy"] is False and outcome["results"][0]["rows_new"] == 2
     assert not lock.exists()
+
+
+def test_releasing_a_lock_another_session_took_over_leaves_that_lock_alone():
+    config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    lock = config.INBOX_DIR / actions.LOCK_NAME
+    with actions.inbox_lock(config.INBOX_DIR) as mine:
+        assert mine
+        lock.write_text("2026-10-04T09:00:00-05:00 another session", encoding="utf-8")  # it took ours over, as stale
+    assert lock.read_text(encoding="utf-8") == "2026-10-04T09:00:00-05:00 another session"
+    lock.unlink()
+    with actions.inbox_lock(config.INBOX_DIR) as mine:
+        assert mine and lock.exists()
+    assert not lock.exists()  # its own lock is still released
 
 
 def test_the_inbox_folder_can_live_elsewhere(tmp_path):

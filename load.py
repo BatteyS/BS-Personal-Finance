@@ -27,6 +27,7 @@ import codecs
 import csv
 import hashlib
 import io
+import math
 import re
 import sqlite3
 import sys
@@ -44,6 +45,7 @@ import ofx
 
 DATE_FORMATS = ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%Y/%m/%d", "%b %d, %Y", "%B %d, %Y", "%d-%b-%Y", "%d %b %Y",
                 "%b-%d-%Y")
+TIME_AFTER_DATE = re.compile(r"[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp][Mm])?(?:Z|\s?[+-]\d{2}:?\d{2})?$")
 POSITIONS = "fidelity positions"  # the institution of a Fidelity positions download
 POSITIONS_DATE = re.compile(r"Positions_([A-Za-z]{3}-\d{2}-\d{4})")  # the day, in the download's name
 DOWNLOADED = re.compile(r"Date downloaded\s+(\S+)", re.IGNORECASE)  # or in its footer
@@ -143,10 +145,12 @@ def cell(row: list[str], index: int) -> str:
 
 
 def parse_date(text: str) -> str | None:
-    """The ISO date for "10/15/2026", "10/15/26" or "2026-10-15"; None if it isn't a date."""
+    """The ISO date for "10/15/2026", "10/15/26" or "2026-10-15", with or without a time after it
+    ("2026-10-15 00:00:00", "10/15/2026 3:04 PM"); None if it isn't a date."""
+    text = TIME_AFTER_DATE.sub("", text.strip())
     for date_format in DATE_FORMATS:
         try:
-            return datetime.strptime(text.strip(), date_format).date().isoformat()
+            return datetime.strptime(text, date_format).date().isoformat()
         except ValueError:
             continue
     return None
@@ -164,6 +168,8 @@ def parse_amount(text: str, row_number: int) -> float | None:
         value = float(cleaned)
     except ValueError:
         raise LoadError(f"row {row_number}: the amount {text.strip()!r} is not a number") from None
+    if not math.isfinite(value):  # "nan", "inf", "1e999": not money, and SQLite stores nan as NULL
+        raise LoadError(f"row {row_number}: the amount {text.strip()!r} is not a number")
     return round(-value if negative else value, 2)
 
 
@@ -177,6 +183,8 @@ def parse_number(text: str) -> float | None:
         value = float(cleaned[1:-1] if negative else cleaned)
     except ValueError:
         return None
+    if not math.isfinite(value):
+        return None
     return -value if negative else value
 
 
@@ -188,12 +196,26 @@ def data_rows(
     Rows without a date are layout: blank lines and disclaimers. Rows with a date but no amount
     aren't money moving: BofA's beginning balance, Fidelity's share-only transfers.
     """
+    found, undated = False, None
     for number, row in enumerate(rows[header_index + 1 :], start=header_index + 2):
         if parse_date(cell(row, date_column)) is None:
+            undated = undated or not_a_date(number, cell(row, date_column), cell(row, amount_column))
             continue
+        found = True
         amount = parse_amount(cell(row, amount_column), number)
         if amount is not None:
             yield number, row, amount
+    if undated and not found:
+        raise LoadError(undated)
+
+
+def not_a_date(number: int, date_text: str, amount_text: str) -> str | None:
+    """Why a row with no readable date can't just be layout: it has an amount, so money moved on a
+    day the app can't read. None for a blank or disclaimer row, which has none. A file where every
+    row is like this is refused (data_rows, parse_layout), not imported as no rows."""
+    if date_text.strip() and parse_number(amount_text) is not None:
+        return f"row {number}: the date {date_text.strip()!r} is not one this app reads"
+    return None
 
 
 def transaction(account: str, date_text: str, amount: float, description: str) -> dict:
@@ -415,11 +437,13 @@ def parse_layout(rows: list[list[str]], header_index: int, layout: dict) -> list
     """A CSV in a taught layout. One amount column is flipped when spending shows as positive;
     debit and credit columns become credit minus debit."""
     columns = {formats.header_key(name): index for index, name in reversed(list(enumerate(rows[header_index])))}
-    parsed = []
+    parsed, found, undated = [], False, None
     for number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
         date_text = cell(row, columns[layout["date"]])
         if parse_date(date_text) is None:
+            undated = undated or not_a_date(number, date_text, cell(row, columns[layout["amount" if layout["amount"] else "debit"]]))
             continue
+        found = True
         if layout["amount"]:
             amount = parse_amount(cell(row, columns[layout["amount"]]), number)
             if amount is not None and layout["spending_is"] == "positive":
@@ -432,6 +456,8 @@ def parse_layout(rows: list[list[str]], header_index: int, layout: dict) -> list
             continue
         description = " ".join(cell(row, columns[name]).strip() for name in layout["description"]).strip()
         parsed.append(transaction(layout["account"], date_text, amount + 0.0, description))
+    if undated and not found:
+        raise LoadError(undated)
     return parsed
 
 
@@ -439,7 +465,10 @@ def parse_ofx(text: str, matches: list[dict], today: str) -> tuple[list[dict], l
     """An OFX/QFX file: each statement's transactions, on the account its number ends like, and
     the holdings of each investment statement that lists its positions, as of its DTASOF (or
     `today`, an ISO date, without one)."""
-    found = ofx.statements(text)
+    try:
+        found = ofx.statements(text)
+    except ofx.OfxError as problem:
+        raise LoadError(str(problem)) from None
     if not found:
         raise LoadError("it looks like OFX but holds no statement")
     parsed, holdings = [], []

@@ -4,7 +4,7 @@ Once a month, Fidelity, Bank of America and Amex CSV exports go in and one verdi
 
 ## Real financial data stays out of the session
 
-- Never read, print, search or run code over `data/`, `exports/`, the inbox (`data/inbox/`, `FINANCE_INBOX_DIR`, the server's inbox share), any `*.db`, raw bank downloads, or a server's data folder. Anything you run, you read: the loader prints the first lines of a file it rejects, `categorize.py --report` prints merchant totals, `budget.py` prints the budget, and `export_public.py` reads the data folder to know what's personal.
+- Never read, print, search or run code over `data/`, `exports/`, the inbox (`data/inbox/`, `FINANCE_INBOX_DIR`), any `*.db`, raw bank downloads, or a server's data folder. Anything you run, you read: the loader prints the first lines of a file it rejects, `categorize.py --report` prints merchant totals, `budget.py` prints the budget, and `export_public.py` reads the data folder to know what's personal.
 - Work only with scrubbed samples in `samples/` (where this copy has them) and synthetic fixtures written in `tests/`.
 - When you run the loader, categorize or the dashboard yourself, point `FINANCE_DATA_DIR` at a temporary directory.
 - When a check needs real data, give the user the command to run in their own terminal, and ask for a scrubbed excerpt if something fails.

@@ -271,6 +271,31 @@ def test_a_bad_amount_names_its_row(tmp_path):
     assert result["error"] == "row 2: the amount 'abc' is not a number"
 
 
+def test_a_date_with_a_time_after_it_still_loads(tmp_path):
+    text = "Date,Description,Amount\n2026-10-15 00:00:00,COFFEE,5.00\n10/16/2026 3:04 PM,TEA,2.50\n"
+    db_path = tmp_path / "finance.db"
+    [result] = load.load_files([write(tmp_path, "activity.csv", text)], db_path)
+    assert [row[1] for row in stored(db_path)] == ["2026-10-15", "2026-10-16"]
+    assert load.parse_date("2026-10-15T08:30:00Z") == "2026-10-15"
+    assert load.parse_date("10/15/2026 note") is None
+
+
+def test_a_file_whose_every_amount_row_has_an_unreadable_date_is_refused_not_imported_as_nothing(tmp_path):
+    text = "Date,Description,Amount\n15 Oct 26!,COFFEE,5.00\n,,\nDisclaimer text,,\n"
+    db_path = tmp_path / "finance.db"
+    [result] = load.load_files([write(tmp_path, "activity.csv", text)], db_path)
+    assert result["error"] == "row 2: the date '15 Oct 26!' is not one this app reads"
+    assert stored(db_path) == []
+
+
+def test_an_amount_that_is_not_finite_is_refused_with_its_row(tmp_path):
+    for bad in ("nan", "inf", "-Infinity", "1e999"):
+        text = f"Date,Description,Amount\n10/04/2026,COFFEE,{bad}\n"
+        [result] = load.load_files([write(tmp_path, "activity.csv", text)], tmp_path / "finance.db")
+        assert result["error"] == f"row 2: the amount {bad!r} is not a number", bad
+    assert load.parse_number("nan") is None and load.parse_number("inf") is None
+
+
 def without_bofa_and_amex(monkeypatch) -> None:
     """Accounts with neither bofa_checking nor amex, as an accounts.toml the page started has."""
     monkeypatch.setattr(config, "ACCOUNTS", {key: spec for key, spec in config.ACCOUNTS.items()

@@ -12,6 +12,8 @@
   --accent: #f2c14e;
   --accent-hover: #ffd36e;
   --accent-soft: #3a2e13;
+  --accent-fill: #f2c14e;
+  --accent-fill-hover: #ffd36e;
   --on-accent: #1c1508;
   --ok: #93c59f;
   --ok-soft: #1f2c21;
@@ -71,22 +73,24 @@
 }
 
 :root[data-theme="light"] {
-  --bg: #faf6ef;
-  --surface: #fffdf8;
-  --surface-2: #f3ece0;
-  --text: #2a2118;
-  --muted: #6f6252;
-  --border: #e4d9c8;
-  --accent: #8f6208;
-  --accent-hover: #76510a;
-  --accent-soft: #f9eed3;
-  --on-accent: #fffdf8;
-  --ok: #2f7a45;
-  --ok-soft: #ebf4ed;
-  --warn: #a84a14;
-  --warn-soft: #f8e4d4;
+  --bg: #f9eee2;
+  --surface: #fefbf4;
+  --surface-2: #f2e0cd;
+  --text: #47250e;
+  --muted: #715641;
+  --border: #d5b89d;
+  --accent: #806000;
+  --accent-hover: #674e04;
+  --accent-soft: #faecc4;
+  --accent-fill: #e8b105;
+  --accent-fill-hover: #d59f05;
+  --on-accent: #47250e;
+  --ok: #2a703f;
+  --ok-soft: #e1f4e4;
+  --warn: #a34813;
+  --warn-soft: #fdeadc;
   --danger: #b3362a;
-  --danger-soft: #f6dedb;
+  --danger-soft: #fee8e5;
   --tile: #ffffff;
   --mark-ink: #3b2314;
   color-scheme: light;
@@ -94,22 +98,24 @@
 
 @media (prefers-color-scheme: light) {
   :root[data-theme="auto"] {
-    --bg: #faf6ef;
-    --surface: #fffdf8;
-    --surface-2: #f3ece0;
-    --text: #2a2118;
-    --muted: #6f6252;
-    --border: #e4d9c8;
-    --accent: #8f6208;
-    --accent-hover: #76510a;
-    --accent-soft: #f9eed3;
-    --on-accent: #fffdf8;
-    --ok: #2f7a45;
-    --ok-soft: #ebf4ed;
-    --warn: #a84a14;
-    --warn-soft: #f8e4d4;
+    --bg: #f9eee2;
+    --surface: #fefbf4;
+    --surface-2: #f2e0cd;
+    --text: #47250e;
+    --muted: #715641;
+    --border: #d5b89d;
+    --accent: #806000;
+    --accent-hover: #674e04;
+    --accent-soft: #faecc4;
+    --accent-fill: #e8b105;
+    --accent-fill-hover: #d59f05;
+    --on-accent: #47250e;
+    --ok: #2a703f;
+    --ok-soft: #e1f4e4;
+    --warn: #a34813;
+    --warn-soft: #fdeadc;
     --danger: #b3362a;
-    --danger-soft: #f6dedb;
+    --danger-soft: #fee8e5;
     --tile: #ffffff;
     --mark-ink: #3b2314;
     color-scheme: light;

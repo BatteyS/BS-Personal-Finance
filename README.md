@@ -1,22 +1,5 @@
 # Personal Finance
 
-> **Notice, December 2026: the history of this repository was rewritten.**
-> Nothing in the app changed: the releases (v1.20 to v1.50 and later), their files and their dates are the same.
-> Only the commit ids changed, because a line naming the AI tool that helped write each release was removed from the commit messages.
->
-> **A copy on v1.65 or later handles this itself:** the next time it updates, it moves across, or, if it has commits of
-> your own, names the one command to run. The steps below are for copies older than v1.65.
->
-> If you installed Personal Finance before this notice, the page's **Update** button (and the update that runs each time you open the app) will stop with "Not possible to fast-forward". Your data is safe: it lives in the `data` folder, which git never touches. To get updates again, open a terminal in your Personal Finance folder (`~/personal-finance` unless you chose another) and run:
->
-> ```
-> git fetch origin
-> git rebase origin/main
-> ```
->
-> Then close the page and open it again. If git says "cannot rebase: You have unstaged changes", you edited one of the app's own files: run `git stash`, then the two lines above, then `git stash pop`.
-> Anything that goes wrong can be undone with `git rebase --abort`. If you are stuck, open an issue and say what git printed.
-
 A monthly check of your money from three bank exports: Fidelity, Bank of America and Amex. Once a month you drop the CSV files into a page on your own computer, and it answers:
 
 - **Did money reach your brokerage account?**
@@ -101,9 +84,9 @@ cd ~/personal-finance && uv run phone.py disable
 
 ## On a server
 
-The page can run as one container on a home server too, reached only over Tailscale, so the server can be headless and the Mac can sleep. `docker-compose.yml` runs the page beside a Tailscale sidecar that joins your tailnet as the node `finance`: the page is then `https://finance.<your-tailnet>.ts.net`, it has no port on the host at all, and it answers only the Tailscale login you name, the way phone access does on a Mac. With Docker on the server and a clone of this repository:
+The page can run as one container on a home server too, so the server can be headless and the Mac can sleep. It sits behind a reverse proxy such as Caddy that answers only your home network (for example over a VPN like WireGuard): that access rule is the only guard, there is no login page, and the page's port is published to the proxy and to nothing else. With Docker on the server, a reverse proxy and a clone of this repository:
 
-1. Copy `deploy/env.example` to `.env` beside `docker-compose.yml` and fill it in: a Tailscale auth key from your admin console, your Tailscale login, and where the data folder, the inbox and Tailscale's state should live. The data folder must belong to user id 1000, which the page runs as, and that user must be able to delete what lands in the inbox.
+1. Copy `deploy/env.example` to `.env` beside `docker-compose.yml` and fill it in: the address the page's port is published on (`127.0.0.1:8501` for a proxy on the same host, the host's home-network address for a proxy in a container), the name the page is reached by (for example `finance.example.com`) and where the data folder lives. The data folder must belong to user id 1000, which the page runs as.
 2. **Moving from a laptop?** Bring its whole data folder, before the first start. Balances you typed with **Record a balance** live only in `finance.db`, so importing the exports again would lose them. First stop every page on the laptop (`uv run phone.py disable` if phone access is on, and close the page). Then copy the folder from your copy on the laptop, leaving out `inbox` and `phone.json`; the leading `/` keeps each exclusion to the top of the folder:
 
    ```bash
@@ -113,12 +96,12 @@ The page can run as one container on a home server too, reached only over Tailsc
    On the server, move it into the data folder and give it to user id 1000: `sudo cp -a ~/finance-data/. <the data folder>/ && sudo chown -R 1000:1000 <the data folder>`. From then on the server's copy is the one that changes. Once the page answers on the server (step 4), tell the laptop's copy where it went, so Personal Finance on the Desktop opens it there instead of starting a page on the old copy. On a Mac, in your copy's folder:
 
    ```bash
-   echo https://finance.<your-tailnet>.ts.net > data/server.url
+   echo https://finance.example.com > data/server.url
    ```
 
-   On Windows, in PowerShell: `Set-Content data\server.url https://finance.<your-tailnet>.ts.net`. Delete `server.url` to use the laptop's page again.
-3. Run `docker compose up -d --build`. `docker compose logs tailscale` prints the node's address once it has joined.
-4. Open the address on any of your devices. A new data folder starts empty: import your exports from the sidebar (or share the inbox folder, `FINANCE_INBOX` in `.env`, over SMB and save them there).
+   On Windows, in PowerShell: `Set-Content data\server.url https://finance.example.com`. Delete `server.url` to use the laptop's page again.
+3. Point the reverse proxy at the page's port, with its rule that only the home network gets an answer, and let websockets through, which the page needs. Then run `docker compose up -d --build`.
+4. Open the address from a device on your home network. A new data folder starts empty: import your exports by upload in the page's sidebar.
 
 The sidebar's **Update** button doesn't appear in a container; to update, pull and run the same command. The data folder is never touched by an update, and it holds every export and `finance.db`, so back it up the way you would the laptop's.
 
@@ -147,7 +130,7 @@ An update never writes over a change of yours: a copy whose files you've edited 
    - Fidelity again: Portfolio → Positions → **Download**, for Net worth
    - Bank of America: your checking account
    - Amex: your card's activity
-2. **Import them.** Save them into the inbox (**Finance inbox** on your Desktop, `data/inbox` in your copy, or the server's inbox share) and open the page: it imports them by itself and empties the inbox. A file it can't import waits in the inbox's `held` folder, with a note saying why; **Try held files again** in the sidebar retries it. Or drop the files into the sidebar and click Import.
+2. **Import them.** Save them into the inbox (**Finance inbox** on your Desktop, `data/inbox` in your copy; on a server, upload them in the sidebar instead) and open the page: it imports them by itself and empties the inbox. A file it can't import waits in the inbox's `held` folder, with a note saying why; **Try held files again** in the sidebar retries it. Or drop the files into the sidebar and click Import.
 3. **Read the verdict,** then clear **Uncategorized**: one table lists every new merchant. Tick **Save** on each, check the suggested pattern and the category (some come prefilled, and **Why** says where the guess came from), and save them all at once. If no category fits, add one of your own under **Categories** in the sidebar. Every save re-sorts all your months.
    Amex can include its own category in the download: tick the option to include additional transaction details when you export. Map each Amex category to one of yours once, under **Map Amex's categories**, and it's prefilled from then on. It's only a suggestion: your rules still decide.
 4. **Glance at Net worth.** Each Fidelity account should carry the positions file's date, and Bank of America its last posted day. A card or loan you've typed a balance for follows its transactions from there; type a fresh one if it has drifted.

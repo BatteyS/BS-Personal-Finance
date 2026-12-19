@@ -27,7 +27,7 @@ ITEM_RULES_EXAMPLE = Path(__file__).resolve().parent / "item_rules.example.csv"
 RECEIPTS_PATH = DATA_DIR / "receipts.csv"  # receipts typed on the page, one line per item, tax, shipping or discount
 RECEIPTS_DIR = DATA_DIR / "receipts"  # PDFs and photos attached to typed receipts: stored and opened, never read
 # Exports saved here are imported by the page itself (see docs/spec.md, Easier updates and finer
-# detail, 7a). On the server it is its own share, mounted where FINANCE_INBOX_DIR says.
+# detail, 7a). FINANCE_INBOX_DIR puts it elsewhere; on a server it is inbox/ in the mounted data folder.
 INBOX_DIR = Path(os.environ.get("FINANCE_INBOX_DIR") or DATA_DIR / "inbox")
 
 # IRS caps by year. Add next year's row when the IRS announces it

@@ -429,7 +429,7 @@ def test_a_zip_without_order_history_is_held_with_a_reason_and_no_names(tmp_path
 
 
 def test_the_inbox_takes_a_zip_and_holds_one_that_cant_be_used(monkeypatch):
-    monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", -5)  # settled at once, even if the clock is a moment behind
     rows(charge("c1", "2026-10-04", -10.00))
     config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
     good = config.INBOX_DIR / "good.zip"

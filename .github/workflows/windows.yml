@@ -16,6 +16,10 @@ on:
   pull_request:
     paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tests/test_windows.py, .github/workflows/windows.yml]
 
+# Read-only: no job here writes to the repository or its pull requests.
+permissions:
+  contents: read
+
 jobs:
   install:
     runs-on: windows-latest
@@ -26,7 +30,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0  # a full history, to clone from
 

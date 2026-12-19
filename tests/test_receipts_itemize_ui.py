@@ -100,6 +100,29 @@ def test_a_typed_receipt_with_tax_and_a_discount_is_saved_through_the_page():
     assert queries.uncategorized_rows(MONTH).empty
 
 
+def test_a_description_with_markdown_in_it_is_shown_as_typed():
+    start(("r1", "amex", "2026-10-06", -50.0, "HARDWARE ![x](https://example.com/p.png)", "uncategorized"))
+    page = app()
+    select(page)
+    [heading] = [text.value for text in page.markdown if text.value.startswith("**Itemize**")]
+    assert "HARDWARE \\!\\[x\\]\\(https" in heading and "![" not in heading
+
+
+def test_a_description_in_an_uncounted_split_or_receipt_warning_is_shown_as_typed():
+    markup = "HARDWARE ![x](https://example.com/p.png)"
+    start(("r1", "amex", "2026-10-06", -50.0, markup, "uncategorized"),
+          ("r2", "amex", "2026-10-07", -20.0, markup, "uncategorized"))
+    config.SPLITS_PATH.write_text("id,line,category,amount,memo\nr1,1,shopping,10.00,\n", encoding="utf-8")
+    config.RECEIPTS_PATH.write_text("id,line,kind,name,quantity,amount,category,attachment\n"
+                                    "r2,1,item,Nails,1,5.00,shopping,\n", encoding="utf-8")
+    actions.rerun_rules()
+    page = app()
+    [split] = [w.value for w in page.warning if w.value.startswith("Itemized")]
+    [typed] = [w.value for w in page.warning if w.value.startswith("The typed receipt")]
+    for shown in (split, typed):
+        assert "HARDWARE \\!\\[x\\]\\(https" in shown and "![" not in shown
+
+
 def test_the_save_is_refused_until_rest_is_zero():
     start()
     page = app()

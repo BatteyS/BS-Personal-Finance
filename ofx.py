@@ -13,6 +13,8 @@ SECLIST, by the same id (usually a CUSIP) the positions use. OFX has no cost bas
 
 from __future__ import annotations
 
+import html
+import math
 import re
 
 STATEMENT = re.compile(r"<(STMTRS|CCSTMTRS|INVSTMTRS)>(.*?)</\1>", re.S | re.I)
@@ -24,6 +26,10 @@ POSITION = re.compile(r"<INVPOS>(.*?)</INVPOS>", re.S | re.I)
 BALANCE = re.compile(r"<INVBAL>(.*?)</INVBAL>", re.S | re.I)
 SECURITY = re.compile(r"<SECINFO>(.*?)</SECINFO>", re.S | re.I)
 SECURITY_ID = re.compile(r"<SECID>.*?<UNIQUEID>\s*([^<\r\n]+)", re.S | re.I)
+
+
+class OfxError(ValueError):
+    """A file that is OFX but holds a value the loader must refuse rather than skip."""
 
 
 def is_ofx(text: str) -> bool:
@@ -51,9 +57,18 @@ def ofx_number(text: str) -> float | None:
     None if it isn't one."""
     cleaned = text.strip().replace(",", ".") if text.count(",") == 1 and "." not in text else text.strip().replace(",", "")
     try:
-        return float(cleaned)
+        value = float(cleaned)
     except ValueError:
         return None
+    return value if math.isfinite(value) else None  # "NaN", "inf", "1e999" aren't numbers here
+
+
+def is_unusable_number(text: str) -> bool:
+    """Whether text reads as a float but not a finite one: "NaN", "inf", "1e999"."""
+    try:
+        return not math.isfinite(float(text.strip().replace(",", "")))
+    except ValueError:
+        return False
 
 
 def ofx_amount(text: str) -> float | None:
@@ -112,9 +127,12 @@ def statements(text: str) -> list[dict]:
         rows = []
         for block in TRANSACTION.findall(body):
             date, amount = ofx_date(field(block, "DTPOSTED")), ofx_amount(field(block, "TRNAMT"))
+            name, memo = html.unescape(field(block, "NAME")), html.unescape(field(block, "MEMO"))  # &amp; is a &
+            if amount is None and is_unusable_number(field(block, "TRNAMT")):
+                raise OfxError(f"the amount {field(block, 'TRNAMT')!r} of the transaction {date or 'undated'} "
+                               f"{name or field(block, 'TRNTYPE')!r} is not a number")
             if date is None or amount is None:
                 continue
-            name, memo = field(block, "NAME"), field(block, "MEMO")
             description = name if not memo or memo.upper() in name.upper() else f"{name} {memo}".strip()
             rows.append({"date": date, "amount": amount + 0.0, "description": description or field(block, "TRNTYPE")})
         investment = kind.upper() == "INVSTMTRS"

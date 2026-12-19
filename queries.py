@@ -9,6 +9,7 @@ before they are compared or shown.
 from __future__ import annotations
 
 import calendar
+import re
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -61,6 +62,13 @@ def cents(value: float) -> float:
 def money(value: float) -> str:
     """Whole dollars: "$1,850", "-$500"."""
     return f"-${-value:,.0f}" if value < 0 else f"${value:,.0f}"
+
+
+def plain_markdown(text: str) -> str:
+    """Text from a file (a bank's description, a memo) as Streamlit's markdown shows it: as typed.
+    Without this, ![x](https://...) in a memo makes the browser fetch that address, and $...$,
+    :emoji: and [text](link) are read as markup."""
+    return re.sub(r"([\\`*_\[\]()#!|~<>$&:])", r"\\\1", str(text))
 
 
 def money_cents(value: float) -> str:

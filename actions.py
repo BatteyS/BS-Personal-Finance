@@ -14,6 +14,7 @@ import os
 import threading
 import time
 import tomllib
+import uuid
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import closing, contextmanager
@@ -84,11 +85,14 @@ def save_upload(name: str, data: bytes, now: datetime | None = None, exports_dir
     base = Path(name).name or "export.csv"
     target = folder / f"{stamp}_{base}"
     copy = 2
-    while target.exists():
-        target = folder / f"{stamp}_{copy}_{base}"
-        copy += 1
-    target.write_bytes(data)
-    return target
+    while True:
+        try:
+            with open(target, "xb") as handle:  # "x": made only if no file has the name, so two uploads can't share one
+                handle.write(data)
+            return target
+        except FileExistsError:
+            target = folder / f"{stamp}_{copy}_{base}"
+            copy += 1
 
 
 def rerun_rules() -> Counter[str]:
@@ -192,7 +196,9 @@ def free_name(folder: Path, name: str) -> Path:
 def inbox_lock(inbox: Path, now: float | None = None):
     """Yield True while this import holds the inbox, or False when another does. Created with
     O_EXCL, so two sessions can't both take it. A lock older than INBOX_LOCK_SECONDS, by its
-    file's time (a process id means nothing after a container restart), is taken over."""
+    file's time (a process id means nothing after a container restart), is taken over. The lock holds
+    a token of its own, and is released only if it still does: one taken over from this session is
+    another's by then, and is left alone."""
     lock = inbox / LOCK_NAME
     moment = time.time() if now is None else now
     for _ in range(2):
@@ -207,14 +213,16 @@ def inbox_lock(inbox: Path, now: float | None = None):
                 continue  # released just now: try again
             yield False
             return
-        os.write(handle, datetime.now().astimezone().isoformat(timespec="seconds").encode())
+        written = f"{datetime.now().astimezone().isoformat(timespec='seconds')} {uuid.uuid4().hex}"
+        os.write(handle, written.encode())
         os.close(handle)
         try:
             yield True
         finally:
             try:
-                lock.unlink(missing_ok=True)
-            except OSError:
+                if lock.read_text(encoding="utf-8") == written:
+                    lock.unlink(missing_ok=True)
+            except (OSError, ValueError):
                 pass  # left behind, it is taken over once it is INBOX_LOCK_SECONDS old
         return
     yield False

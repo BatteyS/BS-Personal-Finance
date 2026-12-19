@@ -11,12 +11,16 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only: no job here writes to the repository or its pull requests.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - run: uv sync --locked
       - run: uv run pytest
       - run: uv run export_public.py --check
@@ -24,9 +28,9 @@ jobs:
   image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: The compose file is well formed
-        run: TS_AUTHKEY=x FINANCE_TAILSCALE_LOGIN=x docker compose config --quiet
+        run: FINANCE_BIND=127.0.0.1:8501 FINANCE_ALLOWED_HOSTS=finance.example.com FINANCE_DATA=/path/to/finance-data docker compose config --quiet
       - name: The image builds
         run: docker build -t finance-tracker .
       - name: The page starts on an empty data folder and answers

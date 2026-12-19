@@ -139,7 +139,7 @@ def restart_page() -> str:
         except (OSError, ValueError, IndexError):
             pass
         (ROOT / ".page.pid").unlink(missing_ok=True)
-        subprocess.Popen(["/bin/sh", "-c", f"sleep 2; PF_NO_BROWSER=1 exec /bin/sh '{ROOT}/launch.sh'"],
+        subprocess.Popen(["/bin/sh", "-c", 'sleep 2; PF_NO_BROWSER=1 exec /bin/sh "$1"', "sh", str(ROOT / "launch.sh")],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
     threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()  # after this answer is sent
@@ -335,8 +335,9 @@ for (const [tag, attrs] of [
     # Its button rows scroll sideways when full, hiding the last categories; wrap them instead.
     # Finance mode's statements right-align their figures, as statements do; a static table writes its
     # own left alignment on every cell, so the rule has to come from outside it.
-    # Then what the theme can't say: headings as the site's gold monospace section labels, dark ink on
-    # gold buttons, and the charts' text in the page's ink instead of Streamlit's own blue-grays.
+    # Then what the theme can't say: headings as the site's gold monospace section labels (--accent,
+    # the text gold), primary buttons filled with --accent-fill (light's mustard) under --on-accent ink,
+    # the tab rule and the text selection in that fill, and the charts' text in the page's ink instead of Streamlit's own blue-grays.
     # The version (version_line) is lifted out of the sidebar's flow into its header row, between the
     # monogram and the collapse button, level with the monogram, in the headings' monospace.
     # Every color, font and size here is a design-system variable (tokens.py puts them on :root).
@@ -352,7 +353,12 @@ for (const [tag, attrs] of [
                 " [data-testid='stHeading'] :is(h2, h3) {color: var(--accent); font-family: var(--font-mono);"
                 " font-size: var(--text-sm); font-weight: var(--weight-semibold); letter-spacing: var(--tracking-eyebrow);"
                 " text-transform: uppercase;}"
-                " [data-testid='stBaseButton-primary'] {color: var(--on-accent);}"
+                " :is([data-testid='stBaseButton-primary'], [data-testid='stBaseButton-primaryFormSubmit'])"
+                " {background-color: var(--accent-fill); border-color: var(--accent-fill); color: var(--on-accent);}"
+                " :is([data-testid='stBaseButton-primary'], [data-testid='stBaseButton-primaryFormSubmit']):is(:hover, :focus-visible, :active, [aria-expanded='true']):not(:disabled)"
+                " {background-color: var(--accent-fill-hover); border-color: var(--accent-fill-hover); color: var(--on-accent);}"
+                " [role='tablist'] [role='tab'][data-selected] .react-aria-SelectionIndicator {background-color: var(--accent-fill);}"
+                " ::selection {background: var(--accent-fill); color: var(--on-accent);}"
                 " [data-testid='stPlotlyChart'] :is(.slicetext, .annotation-text-g, .legend) text {fill: var(--text) !important;}"
                 " [data-testid='stPlotlyChart'] :is(.xaxislayer-above, .yaxislayer-above) text {fill: var(--muted) !important;}"
                 "</style>", unsafe_allow_html=True)
@@ -389,7 +395,7 @@ def import_panel() -> None:
                 st.warning(f"{result['file']}: a layout this tracker doesn't know yet. Teach it on the right.")
             elif "error" in result:
                 held = " It waits in the inbox's held folder." if result.get("held") else ""
-                st.error(f"{result['file']}: {result['error']}{held}")
+                st.error(f"{result['file']}: {queries.plain_markdown(result['error'])}{held}")
             elif result.get("receipt"):
                 st.caption(f"{result['file']}: receipts, {result['rows_read']} item{'s' * (result['rows_read'] != 1)} read.")
             elif result.get("institution") == load.POSITIONS:
@@ -425,7 +431,7 @@ def split_warnings() -> None:
     """Each itemized row in splits.csv that isn't counted, and why: its row is gone, it no longer
     adds up, or a line names a category that is gone. Until fixed, the row counts as the rules sort it."""
     for problem in queries.split_problems():
-        row = f"{problem['date']} {problem['description']}" if problem["description"] else (problem["id"] or "splits.csv")
+        row = f"{problem['date']} {queries.plain_markdown(problem['description'])}" if problem["description"] else (problem["id"] or "splits.csv")
         st.warning(f"Itemized {row} isn't counted: {problem['reason']}. Itemize it again, or fix splits.csv "
                    "and click Re-run rules.")
 
@@ -454,7 +460,7 @@ def receipt_status() -> None:
         st.caption(f"No charge found for the order of {ordered}, {queries.money_cents(order['total'])}.")
     for problem in found["problems"]:
         if problem["kind"] in ("typed", "category"):
-            row = f"{problem['date']} {problem['description']}" if problem["description"] else (problem["ref"] or "receipts.csv")
+            row = f"{problem['date']} {queries.plain_markdown(problem['description'])}" if problem["description"] else (problem["ref"] or "receipts.csv")
             st.warning(f"The typed receipt for {row} isn't counted: {problem['reason']}. Itemize it again, or fix "
                        "receipts.csv and click Re-run rules.")
         else:
@@ -1031,7 +1037,7 @@ def rules_table(loose: pd.DataFrame, month: str) -> None:
         st.rerun()
     last = st.session_state.get("rules_refused", {})
     for merchant, reason in (last.get("refused", {}) if last.get("month") == month else {}).items():
-        st.warning(f"{merchant}: not saved, {reason}")
+        st.warning(f"{queries.plain_markdown(merchant)}: not saved, {queries.plain_markdown(reason)}")
     unmapped = sorted({source for source in loose["source_category"] if source} - set(mapped_sources()))
     if unmapped:
         with st.expander(f"Map Amex's categories ({len(unmapped)} new)"):
@@ -1105,7 +1111,7 @@ def item_rules_table(month: str) -> None:
         st.rerun()
     last = st.session_state.get("item_rules_refused", {})
     for key, reason in (last.get("refused", {}) if last.get("month") == month else {}).items():
-        st.warning(f"{key}: not saved, {reason}")
+        st.warning(f"{queries.plain_markdown(key)}: not saved, {queries.plain_markdown(reason)}")
 
 
 def text_or_none(value) -> str | None:
@@ -1324,7 +1330,7 @@ def itemize_panel(row_id: str, where: str = "items") -> None:
         typed = []
     if imported:
         receipt_panel(row_id)
-    st.markdown(f"**Itemize** {row['date']} {row['description']}, {queries.money_cents(total)}")
+    st.markdown(f"**Itemize** {row['date']} {queries.plain_markdown(row['description'])}, {queries.money_cents(total)}")
     round_number = st.session_state.get("itemize_round", 0)
     by_receipt = False
     if not imported and total > 0:

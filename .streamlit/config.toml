@@ -8,25 +8,35 @@ gatherUsageStats = false
 headless = true
 # Serves static/ at /app/static/: the phone's home-screen icon, which launch.sh draws there.
 enableStaticServing = true
+# Answer only the names this page is reached by, so a web page can't reach it by pointing its own
+# name at this computer (DNS rebinding). Ports are ignored. The first three are the desktop page and
+# the launchers' own checks. A page reached by any other name needs it added: FINANCE_ALLOWED_HOSTS
+# on a server, and phone access adds the Mac's own address (phone.py hosts, which the launchers
+# and the Dockerfile pass to Streamlit as the whole list).
+allowedHosts = ["localhost", "127.0.0.1", "::1"]
 
 [client]
 # Hide the developer toolbar (Deploy and friends); this page is only ever read.
 toolbarMode = "minimal"
 
 # The look of seanbattey.com: warm near-black with cream ink and a gold accent, the system's own
-# fonts, and pill-shaped buttons. The site is dark only; light mode is a warm off-white palette,
-# its gold deepened so it still reads as text. The page follows the computer's setting.
+# fonts, and pill-shaped buttons. The site is dark only; light mode is a latte page with browner
+# ink and cards a step lighter than the page, its gold deepened (#806000) so it still reads as
+# text. primaryColor and linkColor stay that text gold because Streamlit colors text with them;
+# the mustard fill of the buttons (--accent-fill) comes only from dashboard.py's injected CSS.
+# The page follows the computer's setting.
 # dashboard.py reads each mode's textColor and primaryColor for what a theme can't style.
 #
 # The charts wear the same three colors: gold, cream and the page's brown. Streamlit swaps the
 # placeholder colors a chart is drawn in for these, in the browser, by the theme showing:
 # #000001-#000010 for chartCategoricalColors, #000011-#000020 for chartSequentialColors. The
 # categorical slots are dashboard.py's chart roles, in order: the highlight (gold), the other
-# lines and income (cream; the ink's quieter brown on cream paper), the gold dimmed (money taken
-# out of brokerage), spending (tan), the background itself (the gaps between slices), and the
+# lines and income (cream; in light, espresso #2d1c12), the gold dimmed (money taken out of
+# brokerage; in light, olive #514003), spending (tan; in light #74665c), the background itself (the gaps between slices), and the
 # border's line for the grid and the band behind estimated months; the last four repeat the
-# first. The sequential ramp colors the spending ring by size, the largest the darkest yellow and
-# the smallest the lightest off-white. Both lists are the design system's chart group.
+# first. Light's highlight is its own gold, #ac8307, not the text gold: a mark needs 3:1, not a
+# fill's mustard. The sequential ramp colors the spending ring by size, the largest the darkest yellow and
+# the smallest the lightest off-white (in light, ending in pale mustard). Both lists are the design system's chart group.
 [theme]
 font = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif"
 codeFont = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace"
@@ -65,30 +75,30 @@ chartSequentialColors = ["#b8860b", "#c59320", "#d1a02e", "#dead3c", "#ebba48",
 
 [theme.light]
 base = "light"
-backgroundColor = "#faf6ef"
-secondaryBackgroundColor = "#f3ece0"
-textColor = "#2a2118"
-primaryColor = "#8f6208"
-linkColor = "#8f6208"
-borderColor = "#e4d9c8"
+backgroundColor = "#f9eee2"
+secondaryBackgroundColor = "#fefbf4"
+textColor = "#47250e"
+primaryColor = "#806000"
+linkColor = "#806000"
+borderColor = "#d5b89d"
 # The status colors, from the design system's tokens (assets/tokens.css): st.error, st.warning,
 # st.success and st.info. A notice is never blue: st.info is a gold one.
 redColor = "#b3362a"
 redTextColor = "#b3362a"
-redBackgroundColor = "#f6dedb"
-orangeColor = "#a84a14"
-orangeTextColor = "#a84a14"
-orangeBackgroundColor = "#f8e4d4"
-yellowColor = "#a84a14"
-yellowTextColor = "#a84a14"
-yellowBackgroundColor = "#f8e4d4"
-greenColor = "#2f7a45"
-greenTextColor = "#2f7a45"
-greenBackgroundColor = "#ebf4ed"
-blueColor = "#8f6208"
-blueTextColor = "#8f6208"
-blueBackgroundColor = "#f9eed3"
-chartCategoricalColors = ["#8f6208", "#6f6252", "#b4811a", "#a08c6e", "#faf6ef", "#e4d9c8",
-                          "#8f6208", "#6f6252", "#b4811a", "#a08c6e"]
-chartSequentialColors = ["#8f6208", "#9b6e06", "#ac7d0f", "#be8d16", "#d09d1d",
-                         "#daab3e", "#dcb665", "#dec084", "#e0cba1", "#e2d5bd"]
+redBackgroundColor = "#fee8e5"
+orangeColor = "#a34813"
+orangeTextColor = "#a34813"
+orangeBackgroundColor = "#fdeadc"
+yellowColor = "#a34813"
+yellowTextColor = "#a34813"
+yellowBackgroundColor = "#fdeadc"
+greenColor = "#2a703f"
+greenTextColor = "#2a703f"
+greenBackgroundColor = "#e1f4e4"
+blueColor = "#806000"
+blueTextColor = "#806000"
+blueBackgroundColor = "#faecc4"
+chartCategoricalColors = ["#ac8307", "#2d1c12", "#514003", "#74665c", "#f9eee2", "#d5b89d",
+                          "#ac8307", "#2d1c12", "#514003", "#74665c"]
+chartSequentialColors = ["#806000", "#8d6b03", "#9b7604", "#a98104", "#b88c04",
+                         "#c69704", "#d5a305", "#e4ae05", "#e9bd56", "#e9cd8f"]

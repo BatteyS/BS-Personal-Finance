@@ -3,6 +3,7 @@
     uv run phone.py enable    # set it up (sh install.sh --phone runs this)
     uv run phone.py status    # say whether it works, and why not
     uv run phone.py disable   # back to the Mac alone
+    uv run phone.py hosts     # the names the page answers, for the launchers
 
 Three parts, all on the Mac:
 
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -44,7 +46,6 @@ ROOT = Path(__file__).resolve().parent
 PORT = 8501
 LABEL = "io.github.batteys.bs-personal-finance.page"
 PHONE = config.DATA_DIR / "phone.json"
-LOGIN_VARIABLE = "FINANCE_TAILSCALE_LOGIN"  # a server's stand-in for phone.json: the login the page answers
 LOG = Path.home() / "Library" / "Logs" / "Personal Finance.log"
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 PROTECTED = ["Documents", "Desktop", "Downloads", "Library/Mobile Documents"]
@@ -59,22 +60,18 @@ def say(text: str = "") -> None:
 # ---------------------------------------------------------------- the page's guard
 
 def read_access(path: Path | None = None) -> dict | None:
-    """What phone.json records; on a server with no phone.json, the login FINANCE_TAILSCALE_LOGIN
-    names (docker-compose.yml sets it from .env); None when there is neither, so phone access
-    isn't set up."""
-    path = path or PHONE
+    """What phone.json records; None when there is none, so phone access isn't set up."""
     try:
-        return json.loads(path.read_text())
+        return json.loads((path or PHONE).read_text())
     except (OSError, ValueError):
-        pass
-    login = os.environ.get(LOGIN_VARIABLE, "").strip()
-    return {"login": login} if login else None
+        return None
 
 
 def refusal(headers, access: dict | None) -> str | None:
     """Why the page won't answer this request, or None when it will. A request on the Mac itself
     carries no Tailscale-User-Login; one Tailscale forwarded carries the account asking, which must
-    be the one phone access was set up for."""
+    be the one phone access was set up for. Behind a reverse proxy that only answers your home
+    network, no request carries the header and the proxy's access rule is the guard."""
     login = (headers or {}).get("Tailscale-User-Login")
     if not login:
         return None
@@ -83,6 +80,28 @@ def refusal(headers, access: dict | None) -> str | None:
     if login.lower() != str(access.get("login", "")).lower():
         return "This page answers only the Tailscale account it was set up for."
     return None
+
+
+# ---------------------------------------------------------------- the names the page answers
+
+def allowed_hosts(environ=None, access: dict | None = None) -> list[str]:
+    """The names the page answers (server.allowedHosts): those in .streamlit/config.toml, then each
+    name FINANCE_ALLOWED_HOSTS gives (separated by spaces or commas; a server's deploy sets it),
+    then the Mac's own address phone.json records when phone access is set up. Streamlit has no
+    way to add to the list from outside, so the launchers pass the whole of it."""
+    with (ROOT / ".streamlit" / "config.toml").open("rb") as file:
+        hosts = list(tomllib.load(file)["server"]["allowedHosts"])
+    hosts += (environ if environ is not None else os.environ).get("FINANCE_ALLOWED_HOSTS", "").replace(",", " ").split()
+    access = read_access() if access is None else access
+    if access and access.get("host"):
+        hosts.append(str(access["host"]))
+    return list(dict.fromkeys(hosts))
+
+
+def hosts() -> int:
+    """Print allowed_hosts() on one line, for STREAMLIT_SERVER_ALLOWED_HOSTS."""
+    say(" ".join(allowed_hosts()))
+    return 0
 
 
 # ---------------------------------------------------------------- the LaunchAgent
@@ -276,8 +295,7 @@ def dead_port(config: dict, host: str, port: int) -> int | None:
 def follow(port: int) -> str | None:
     """One check by the page running on `port`: with phone access set up on this Mac, when its
     address forwards to a port nothing listens on, point it at this page. Says what it did, or
-    None when it left the address be. A server has no phone.json and no host: its Tailscale
-    sidecar serves its own config (docker-compose.yml)."""
+    None when it left the address be. A server has no phone.json and so no host."""
     host = (read_access() or {}).get("host")
     cli = find_tailscale() if host else None
     config = serve_config(cli) if cli else None
@@ -408,14 +426,35 @@ def enable() -> int:
         say("Tailscale is installed but not signed in and on. Open it from the menu bar, sign in, then run this again.")
         return 1
     say(f"Starting the page under launchd, on port {PORT}, so it's there whenever the phone asks...")
-    if not install_agent():
+    # phone.json goes first: the page builds its allowed names from it when it starts.
+    before = PHONE.read_text() if PHONE.exists() else None
+    PHONE.parent.mkdir(parents=True, exist_ok=True)
+    PHONE.write_text(json.dumps({"host": ts["host"], "login": ts["login"], "port": PORT}, indent=2) + "\n")
+
+    def put_back() -> None:
+        if before is None:
+            PHONE.unlink(missing_ok=True)
+        else:
+            PHONE.write_text(before)
+
+    try:
+        started = install_agent()
+    except BaseException:
+        put_back()
+        raise
+    if not started:
+        put_back()
         return 1
-    if not serve(cli):
+    try:
+        served = serve(cli)
+    except BaseException:
+        put_back()
+        raise
+    if not served:
+        put_back()
         say("\ntailscale serve didn't finish. If it printed a link to turn on HTTPS, open it, click Enable,")
         say("and run this again.")
         return 1
-    PHONE.parent.mkdir(parents=True, exist_ok=True)
-    PHONE.write_text(json.dumps({"host": ts["host"], "login": ts["login"], "port": PORT}, indent=2) + "\n")
     say(f"\nPhone access is on. Your Mac's address, for your devices only:\n\n    https://{ts['host']}\n")
     say("On the phone: sign in to the Tailscale app with the same account, open that address in Safari")
     say("(Chrome on Android), then Share, Add to Home Screen. The icon opens the page like an app.")
@@ -450,7 +489,7 @@ def status() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    commands = {"enable": enable, "disable": disable, "status": status}
+    commands = {"enable": enable, "disable": disable, "status": status, "hosts": hosts}
     if len(argv) != 1 or argv[0] not in commands:
         say(__doc__.split("\n\n")[1])
         return 2

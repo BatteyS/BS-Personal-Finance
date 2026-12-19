@@ -116,6 +116,13 @@ tab_icon() {
   "$UV" run --quiet icon.py --favicon || :
 }
 
+# The names the page answers (server.allowedHosts): config.toml's, plus the Mac's own address when
+# phone access is set up (phone.py reads phone.json). Streamlit takes the whole list or none, so
+# this is passed as STREAMLIT_SERVER_ALLOWED_HOSTS; empty, config.toml's list stands.
+page_hosts() {
+  "$UV" run --quiet phone.py hosts 2>/dev/null || :
+}
+
 # A page starts on the newest version: before starting one, bring this copy up to date, as
 # install.sh does when run again (updates.py: a fast-forward of main, never over a change of yours,
 # and nothing when offline or off main). What it says goes to the log. PF_NO_UPDATE=1 skips it.
@@ -154,6 +161,8 @@ if [ "${1:-}" = --serve-always ]; then
   draw_icon
   tab_icon
   echo "$$ $port" >"$PIDFILE"
+  STREAMLIT_SERVER_ALLOWED_HOSTS=$(page_hosts)
+  export STREAMLIT_SERVER_ALLOWED_HOSTS
   exec "$UV" run streamlit run dashboard.py --server.port "$port" --server.address localhost \
     --server.headless true
 fi
@@ -167,7 +176,8 @@ if [ "${1:-}" = --serve ]; then
   link_app
   draw_icon
   tab_icon
-  "$UV" run streamlit run dashboard.py --server.port "$port" --server.address localhost \
+  STREAMLIT_SERVER_ALLOWED_HOSTS=$(page_hosts) \
+    "$UV" run streamlit run dashboard.py --server.port "$port" --server.address localhost \
     --server.headless true &
   pid=$!
   echo "$pid $port" >"$PIDFILE"

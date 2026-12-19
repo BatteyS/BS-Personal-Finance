@@ -298,12 +298,27 @@ def test_money_formats():
     assert queries.month_label("2026-10") == "October 2026"
 
 
+def test_text_from_a_file_is_shown_as_typed_not_as_markdown():
+    shown = queries.plain_markdown("PAY ![x](https://example.com/p.png) $5 :tada: [a](b) *c*")
+    assert shown == r"PAY \!\[x\]\(https\://example.com/p.png\) \$5 \:tada\: \[a\]\(b\) \*c\*"
+    assert queries.plain_markdown("CTA VENTRA 0042") == "CTA VENTRA 0042"
+    assert queries.plain_markdown(r"a\b") == r"a\\b"
+
+
 def test_uploads_keep_a_timestamped_name(tmp_path):
     when = datetime(2027, 2, 1, 9, 30, 0)
     first = actions.save_upload("../../stmt.csv", b"a", when, tmp_path)
     second = actions.save_upload("stmt.csv", b"b", when, tmp_path)
     assert (first.name, second.name) == ("20270201-093000_stmt.csv", "20270201-093000_2_stmt.csv")
     assert first.parent == tmp_path and first.read_bytes() == b"a"
+
+
+def test_two_uploads_racing_for_one_name_never_overwrite_each_other(tmp_path, monkeypatch):
+    when = datetime(2027, 2, 1, 9, 30, 0)
+    first = actions.save_upload("stmt.csv", b"a", when, tmp_path)
+    monkeypatch.setattr(Path, "exists", lambda self: False)  # the other session's file isn't there yet when this one looks
+    second = actions.save_upload("stmt.csv", b"b", when, tmp_path)
+    assert first != second and first.read_bytes() == b"a" and second.read_bytes() == b"b"
 
 
 def test_add_rule_refuses_a_rule_that_matches_none_of_its_rows(tmp_path):

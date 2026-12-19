@@ -104,7 +104,8 @@ def test_the_launcher_s_page_stops_itself_and_its_watcher_and_starts_a_fresh_lau
     found["restarted"]("Updated.")
     assert did["killed"] == [700, 800]                       # its watcher, then its own uv run
     [fresh] = did["started"]
-    assert fresh[:2] == ["/bin/sh", "-c"] and "launch.sh" in fresh[2]
+    assert fresh[:2] == ["/bin/sh", "-c"] and fresh[-1] == str(tmp_path / "launch.sh")
+    assert str(tmp_path) not in fresh[2]  # the path is an argument, not shell text
     assert not (tmp_path / ".page.pid").exists() and did["timers"] == [1.0]
     assert KICKSTART not in did["ran"]
 

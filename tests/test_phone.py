@@ -41,14 +41,12 @@ def test_access_is_read_from_phone_json(tmp_path):
     assert phone.read_access(path) is None
 
 
-def test_a_server_names_the_login_in_the_environment(tmp_path, monkeypatch):
-    missing = tmp_path / "phone.json"
-    monkeypatch.setenv(phone.LOGIN_VARIABLE, "pat@example.com")
-    assert phone.read_access(missing) == {"login": "pat@example.com"}
-    assert phone.refusal({"Tailscale-User-Login": "Pat@example.com"}, phone.read_access(missing)) is None
-    assert phone.refusal({"Tailscale-User-Login": "sam@example.com"}, phone.read_access(missing))
-    monkeypatch.setenv(phone.LOGIN_VARIABLE, "   ")
-    assert phone.read_access(missing) is None
+def test_a_request_without_a_login_is_answered_whatever_the_environment(monkeypatch):
+    """A server has no phone.json: its reverse proxy's access rule is the guard, so the page asks
+    nothing of a request that carries no Tailscale-User-Login."""
+    monkeypatch.setenv("FINANCE_TAILSCALE_LOGIN", "pat@example.com")  # no longer read
+    assert phone.refusal({}, None) is None
+    assert phone.refusal(None, None) is None
 
 
 def test_tailscale_status_names_this_mac_and_its_account():
@@ -141,7 +139,7 @@ def test_a_page_takes_over_an_address_that_forwards_to_nothing(tailnet):
     "change",
     [
         lambda state: state.update(access=None),  # phone access isn't set up
-        lambda state: state.update(access={"login": "pat@example.com"}),  # a server: no host
+        lambda state: state.update(access={"login": "pat@example.com"}),  # no host recorded
         lambda state: state.update(config=None),  # Tailscale can't say what it serves
         lambda state: state["live"].add(8501),  # another page, or anything, answers there
         lambda state: state.update(config=served("http://127.0.0.1:5103")),  # this page has it
@@ -268,3 +266,97 @@ def test_the_iconset_has_every_size_macos_wants(tmp_path):
     names = sorted(path.name for path in (tmp_path / "icon.iconset").iterdir())
     assert "icon_16x16.png" in names and "icon_512x512@2x.png" in names and len(names) == 12
     assert png_size((tmp_path / "icon.iconset" / "icon_512x512@2x.png").read_bytes()) == (1024, 1024)
+
+
+def test_the_page_answers_only_the_hosts_it_is_reached_by(monkeypatch):
+    import tomllib
+    from pathlib import Path
+
+    from streamlit.web.server.starlette import starlette_websocket
+
+    config = tomllib.loads((Path(__file__).resolve().parent.parent / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
+    monkeypatch.setattr(starlette_websocket.config, "get_option", lambda name: config["server"]["allowedHosts"])
+    for host in ("localhost:8501", "127.0.0.1:8502", "[::1]:8501"):
+        assert starlette_websocket.is_host_allowed(host), host
+    for host in ("rebind.example.com:8501", "localhost.example.com", "finance.example-tailnet.ts.net", None):
+        assert not starlette_websocket.is_host_allowed(host), host
+
+
+def test_the_page_also_answers_the_name_a_server_sets_and_the_macs_own_address():
+    base = ["localhost", "127.0.0.1", "::1"]
+    assert phone.allowed_hosts({}, {}) == base  # nothing set up: config.toml's list alone
+    assert phone.allowed_hosts({"FINANCE_ALLOWED_HOSTS": "finance.example.com, other.example.com"}, {}) == [
+        *base, "finance.example.com", "other.example.com"]
+    assert phone.allowed_hosts({}, ACCESS) == [*base, "mymac.example-tailnet.ts.net"]  # phone.json's host
+    both = phone.allowed_hosts({"FINANCE_ALLOWED_HOSTS": "mymac.example-tailnet.ts.net"}, ACCESS)
+    assert both == [*base, "mymac.example-tailnet.ts.net"]  # no name twice
+
+
+def test_hosts_prints_one_line_for_the_launchers(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(phone, "PHONE", tmp_path / "phone.json")  # none: phone access isn't set up
+    monkeypatch.setenv("FINANCE_ALLOWED_HOSTS", "finance.example.com")
+    assert phone.main(["hosts"]) == 0
+    assert capsys.readouterr().out == "localhost 127.0.0.1 ::1 finance.example.com\n"
+
+
+def test_streamlit_takes_the_hosts_the_launchers_pass_whole(monkeypatch, tmp_path):
+    """The launchers and the Dockerfile pass STREAMLIT_SERVER_ALLOWED_HOSTS, which Streamlit splits on
+    spaces and which replaces config.toml's list, so config.toml's names must be in it."""
+    from click.testing import CliRunner
+    from streamlit import config as streamlit_config
+    from streamlit.web import cli
+
+    (tmp_path / "page.py").write_text("")
+    seen = []
+    monkeypatch.setattr(streamlit_config, "_config_options", None)  # put back when the test ends
+
+    def stop():  # the first thing after the options load: record them, and don't start a server
+        seen.append(streamlit_config.get_option("server.allowedHosts"))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli, "check_credentials", stop)
+    monkeypatch.setenv("STREAMLIT_SERVER_ALLOWED_HOSTS", "localhost 127.0.0.1 ::1 finance.example.com")
+    monkeypatch.chdir(phone.ROOT)  # where config.toml is found
+    CliRunner().invoke(cli.main, ["run", str(tmp_path / "page.py")])
+    assert list(seen[0]) == ["localhost", "127.0.0.1", "::1", "finance.example.com"]
+
+
+def _enable_on_a_mac(monkeypatch, tmp_path, agent_ok=True, serve_ok=True):
+    """enable() with launchd and Tailscale stood in; returns what phone.json held as the agent started."""
+    seen = {}
+    target = tmp_path / "phone.json"
+    monkeypatch.setattr(phone.sys, "platform", "darwin")
+    monkeypatch.setattr(phone, "PHONE", target)
+    monkeypatch.setattr(phone, "protected_folder", lambda *a, **k: None)
+    monkeypatch.setattr(phone, "find_tailscale", lambda: "/usr/local/bin/tailscale")
+    monkeypatch.setattr(phone, "tailscale_status", lambda cli: {
+        "found": True, "running": True, "host": "mymac.example-tailnet.ts.net", "login": "pat@example.com"})
+
+    def install_agent(*a, **k):
+        seen["at_start"] = target.read_text() if target.exists() else None
+        return agent_ok
+
+    monkeypatch.setattr(phone, "install_agent", install_agent)
+    monkeypatch.setattr(phone, "serve", lambda cli, *a, **k: serve_ok)
+    return seen, target
+
+
+def test_enable_records_the_host_before_the_page_starts(monkeypatch, tmp_path):
+    seen, target = _enable_on_a_mac(monkeypatch, tmp_path)
+    assert phone.enable() == 0
+    assert "mymac.example-tailnet.ts.net" in seen["at_start"]
+    assert target.exists()
+
+
+def test_a_failed_enable_leaves_no_new_phone_json(monkeypatch, tmp_path):
+    for agent_ok, serve_ok in ((False, True), (True, False)):
+        seen, target = _enable_on_a_mac(monkeypatch, tmp_path, agent_ok, serve_ok)
+        assert phone.enable() == 1
+        assert not target.exists()
+
+
+def test_a_failed_enable_puts_back_the_phone_json_that_was_there(monkeypatch, tmp_path):
+    seen, target = _enable_on_a_mac(monkeypatch, tmp_path, serve_ok=False)
+    target.write_text("old")
+    assert phone.enable() == 1
+    assert target.read_text() == "old"
