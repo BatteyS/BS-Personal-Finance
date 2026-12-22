@@ -23,7 +23,6 @@ It is install.sh's counterpart, step for step. In order:
   4. Personal Finance in the Start menu and on your Desktop, which starts the page and opens it
      (launch.pyw, with no console window). The link bs-personal-finance://launch, which the
      Launch button on seanbattey.com uses, does the same.
-  5. Personal Finance on your phone is set up from a Mac for now, so here it is skipped.
 
 Run it again whenever you like: what is done is skipped, your copy is brought up to the newest
 version, and the shortcuts and the link are made again, which is how to bring them back or point
@@ -447,13 +446,6 @@ function Install-Shortcuts {
     }
 }
 
-# ------------------------------------------------------------------- the phone
-
-function Skip-Phone {
-    Write-Step '5. Personal Finance on your phone'
-    Write-Note 'Phone access is set up from a Mac for now (phone.py), so it is skipped here.'
-}
-
 # --------------------------------------------------------------------- run
 
 # Run from inside a copy (-File install.ps1), that copy is used.
@@ -471,7 +463,6 @@ try {
     Install-Copy
     Restart-Page
     Install-Shortcuts
-    Skip-Phone
 
     Write-Step 'Done'
     Write-Note 'Click Personal Finance in the Start menu or on your Desktop whenever you want the page.'

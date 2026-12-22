@@ -17,8 +17,6 @@
 #      brought up to date, unless it has changes of yours.
 #   4. Personal Finance on your Desktop, which starts the page and opens it. It also answers the
 #      link bs-personal-finance://launch, which the Launch button on seanbattey.com uses.
-#   5. If you want it, Personal Finance on your phone too: an icon on its home screen that opens
-#      the page from anywhere over Tailscale (phone.py).
 #
 # Run it again whenever you like: what is done is skipped, your copy is brought up to the newest
 # version, and Personal Finance on the Desktop is made again, which is how to bring it back or point
@@ -29,7 +27,6 @@
 #   --dir FOLDER   where the copy goes (default ~/personal-finance). Run from inside a copy,
 #                  that copy is used.
 #   --no-open      don't open the page at the end
-#   --phone        set up Personal Finance on your phone, without asking first
 #   --link APP     only give APP, a Personal Finance made before v1.25, the link above;
 #                  Personal Finance does it itself when opened (launch.sh)
 #
@@ -67,17 +64,15 @@ wait_for_return() {
 
 DIR=
 OPEN=1
-PHONE=
 LINK=
 UPDATED=
 while [ $# -gt 0 ]; do
   case $1 in
     --dir) [ $# -ge 2 ] || die "--dir needs a folder after it."; DIR=$2; shift ;;
     --no-open) OPEN= ;;
-    --phone) PHONE=yes ;;
     --link) [ $# -ge 2 ] || die "--link needs the app after it."; LINK=$2; shift ;;
-    -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) die "$1 isn't an option. The options are --dir FOLDER, --no-open, --phone and --link APP." ;;
+    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "$1 isn't an option. The options are --dir FOLDER, --no-open and --link APP." ;;
   esac
   shift
 done
@@ -188,15 +183,13 @@ update_copy() {
   fi
 }
 
-# A page started before the update still runs the old code: start it again.
+# A page started before the update still runs the old code: stop it, so it starts again on the new.
+# First, take down phone access, which was removed, if this Mac had it on: its LaunchAgent and
+# Tailscale address (phone_cleanup.py; nothing happens where it was never on).
 restart_page() {
   [ -n "$UPDATED" ] || return 0
-  agent="gui/$(id -u)/io.github.batteys.bs-personal-finance.page"
-  if launchctl print "$agent" >/dev/null 2>&1; then
-    quiet launchctl kickstart -k "$agent"
-  else
-    quiet /bin/sh "$DIR/launch.sh" --stop
-  fi
+  (cd "$DIR" && quiet "$UV" run phone_cleanup.py)
+  quiet /bin/sh "$DIR/launch.sh" --stop
 }
 
 ensure_copy() {
@@ -346,19 +339,6 @@ ensure_inbox_link() {
   ln -sfn "$DIR/data/inbox" "$link" && ok "$link"
 }
 
-# ------------------------------------------------------------------- the phone
-
-ensure_phone() {
-  if [ -z "$PHONE" ]; then
-    [ -r /dev/tty ] || return 0
-    printf '\n%s' "Set up Personal Finance on your phone too? It needs the free Tailscale app. [y/N] "
-    read -r answer </dev/tty || answer=
-    case $answer in [yY]*) ;; *) note "Skipped. To set it up later: cd $DIR && sh install.sh --phone"; return 0 ;; esac
-  fi
-  step "5. Personal Finance on your phone"
-  (cd "$DIR" && "$UV" run phone.py enable) || die "Phone access isn't set up: see above. The Desktop app works without it."
-}
-
 # --------------------------------------------------------------------- run
 
 # --link APP: what launch.sh runs, once the app has quit, when an app made before the link existed
@@ -380,7 +360,6 @@ ensure_uv
 ensure_copy
 restart_page
 ensure_app
-ensure_phone
 
 step "Done"
 note "Double-click Personal Finance on your Desktop whenever you want the page. It opens in your"

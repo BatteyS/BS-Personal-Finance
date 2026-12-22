@@ -4,14 +4,12 @@ A page whose copy moved under it (a pull in Terminal, Flightdeck bringing the ch
 Update pressed on another page) shows a Restart button rather than crashing, and a restart acts on
 this page's own process, never another page's. The restart functions are compiled from
 dashboard.py's source against stand-ins, as tests/test_windows.py does, so no test can signal a
-real process or touch phone access's real LaunchAgent; the page itself runs under AppTest on an
+real process; the page itself runs under AppTest on an
 empty data folder.
 """
 
 import ast
-import contextlib
 import os
-import re
 import subprocess
 import sys
 import types
@@ -20,7 +18,6 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-AGENT = "io.github.batteys.bs-personal-finance.page"
 
 
 def dashboard_functions(*names: str, **namespace) -> dict:
@@ -35,21 +32,15 @@ def dashboard_functions(*names: str, **namespace) -> dict:
 
 # ---------------------------------------------------------------- which page this is
 
-def mac(tmp_path: Path, agent: int | None = None, recorded: int | None = None, pid: int = 900, ppid: int = 800):
-    """dashboard.py's restart functions on a made-up Mac: phone access's LaunchAgent running as
-    `agent` (None: not loaded), .page.pid naming `recorded`, and this page's Python `pid`, started
-    by `ppid` (uv run). What they would have done is recorded, not done."""
+def mac(tmp_path: Path, recorded: int | None = None, pid: int = 900, ppid: int = 800):
+    """dashboard.py's restart functions on a made-up Mac: .page.pid naming `recorded`, and this
+    page's Python `pid`, started by `ppid` (uv run). What they would have done is recorded, not done."""
     did = {"killed": [], "ran": [], "started": [], "timers": [], "said": []}
     if recorded is not None:
         (tmp_path / ".page.pid").write_text(f"{recorded} 8501\n", encoding="utf-8")
 
     def run(args, **kwargs):
         did["ran"].append(args)
-        if args[:2] == ["launchctl", "print"]:
-            if agent is None:
-                return subprocess.CompletedProcess(args, 113, "", "Could not find service")
-            shown = f"gui/501/{AGENT} = {{\n\tactive count = 1\n\tstate = running\n\tpid = {agent}\n\trun = 4\n}}\n"
-            return subprocess.CompletedProcess(args, 0, shown, "")
         if args[:3] == ["ps", "-o", "ppid="]:
             return subprocess.CompletedProcess(args, 0, "700\n", "")             # the launcher's watcher
         if args[:3] == ["ps", "-o", "command="]:
@@ -62,44 +53,27 @@ def mac(tmp_path: Path, agent: int | None = None, recorded: int | None = None, p
                                             DEVNULL=-3, SubprocessError=subprocess.SubprocessError)
     fake_threading = types.SimpleNamespace(Timer=lambda delay, action: types.SimpleNamespace(
         start=lambda: did["timers"].append(delay)))
-    found = dashboard_functions("agent_pid", "how_started", "restart_page", "restarted",
-                                os=fake_os, re=re, subprocess=fake_subprocess, threading=fake_threading,
+    found = dashboard_functions("how_started", "restart_page", "restarted",
+                                os=fake_os, subprocess=fake_subprocess, threading=fake_threading,
                                 signal=types.SimpleNamespace(SIGTERM=15), ROOT=tmp_path, Path=Path, sys=sys,
-                                AGENT=AGENT, contextlib=contextlib,
                                 st=types.SimpleNamespace(success=lambda text: did["said"].append(text)))
     return found, did
 
 
-KICKSTART = ["launchctl", "kickstart", "-k", f"gui/501/{AGENT}"]
-
-
-def test_phone_access_s_own_page_restarts_itself_under_launchd(tmp_path):
-    """The agent runs uv run as its pid; this page's Python is its child. It stops only itself,
-    after the answer is sent, and launchd starts it again."""
-    found, did = mac(tmp_path, agent=800, recorded=800, ppid=800)
-    assert found["how_started"]() == "phone"
-    found["restarted"]("Updated.")
-    assert did["timers"] == [1.0] and did["killed"] == [] and did["started"] == []
-    assert KICKSTART not in did["ran"]
-    assert did["said"] == ["Updated. The page is restarting; it comes back by itself in a few seconds."]
-
-
-def test_a_flightdeck_page_beside_phone_access_stops_nothing_and_restarts_the_phone_s_page(tmp_path):
-    """Flightdeck runs a page from the same copy while the agent runs its own: .page.pid is the
-    agent's. This page is neither, so it signals no process, says how to restart it, and has
-    launchd restart the phone's page so that one runs the new code."""
-    found, did = mac(tmp_path, agent=500, recorded=500, pid=900, ppid=800)
+def test_a_flightdeck_page_stops_nothing_and_says_how_to_restart_it(tmp_path):
+    """Flightdeck runs a page from the same copy while the launcher runs its own: .page.pid is the
+    launcher's. This page is neither, so it signals no process and says how to restart it."""
+    found, did = mac(tmp_path, recorded=500, pid=900, ppid=800)
     assert found["how_started"]() == "other"
     found["restarted"]("Updated.")
     assert did["killed"] == [] and did["timers"] == [] and did["started"] == []
-    assert KICKSTART in did["ran"]
-    assert (tmp_path / ".page.pid").read_text(encoding="utf-8") == "500 8501\n"     # the agent's record stays
+    assert (tmp_path / ".page.pid").read_text(encoding="utf-8") == "500 8501\n"     # the launcher's record stays
     [said] = did["said"]
     assert said.startswith("Updated. This page can't restart itself") and "in Flightdeck, its Restart button" in said
 
 
 def test_the_launcher_s_page_stops_itself_and_its_watcher_and_starts_a_fresh_launcher(tmp_path):
-    found, did = mac(tmp_path, agent=None, recorded=800, ppid=800)
+    found, did = mac(tmp_path, recorded=800, ppid=800)
     assert found["how_started"]() == "launcher"
     found["restarted"]("Updated.")
     assert did["killed"] == [700, 800]                       # its watcher, then its own uv run
@@ -107,11 +81,11 @@ def test_the_launcher_s_page_stops_itself_and_its_watcher_and_starts_a_fresh_lau
     assert fresh[:2] == ["/bin/sh", "-c"] and fresh[-1] == str(tmp_path / "launch.sh")
     assert str(tmp_path) not in fresh[2]  # the path is an argument, not shell text
     assert not (tmp_path / ".page.pid").exists() and did["timers"] == [1.0]
-    assert KICKSTART not in did["ran"]
+    assert not [args for args in did["ran"] if args[0] == "launchctl"]  # launchd has no part in a restart
 
 
 def test_a_page_pid_naming_another_process_is_not_this_page_s(tmp_path):
-    found, did = mac(tmp_path, agent=None, recorded=555, ppid=800)
+    found, did = mac(tmp_path, recorded=555, ppid=800)
     assert found["how_started"]() == "other"
     assert found["restart_page"]() == "other"
     assert did["killed"] == [] and did["started"] == [] and (tmp_path / ".page.pid").exists()
@@ -121,7 +95,7 @@ def test_a_page_started_by_hand_with_nothing_else_running(tmp_path):
     found, did = mac(tmp_path)
     assert found["how_started"]() == "other"
     found["restarted"]("Updated.")
-    assert did["killed"] == [] and KICKSTART not in did["ran"]
+    assert did["killed"] == [] and did["started"] == []
 
 
 # ---------------------------------------------------------------- noticing a stale page
@@ -184,33 +158,15 @@ def test_only_errors_about_the_app_s_own_modules_count_as_stale():
     assert not stale_code(KeyError("categorize"))
 
 
-def test_phone_access_s_guard_comes_first_even_when_phone_py_is_stale(monkeypatch, tmp_path):
-    """A request through Tailscale is never shown the Restart button when phone.py can't check it."""
-    import phone
-    monkeypatch.setattr(phone, "PHONE", tmp_path / "phone.json")                  # no phone access set up
-    headers = {}
-    namespace = dashboard_functions("refused", "stale_code", ModuleType=types.ModuleType, OWN_MODULES={"phone"},
-                                    st=types.SimpleNamespace(context=types.SimpleNamespace(headers=headers)))
-    assert namespace["refused"]() is None                                         # on the Mac
-    headers["Tailscale-User-Login"] = "someone@example.com"
-    assert namespace["refused"]() == "Phone access isn't set up on this Mac, so the page answers the Mac alone."
-    monkeypatch.delattr(phone, "refusal")                                         # a phone.py from before an update
-    assert "needs a restart" in namespace["refused"]()
-    del headers["Tailscale-User-Login"]
-    assert namespace["refused"]() is None
-
-
 # ---------------------------------------------------------------- the page itself
 
 def open_page(tmp_path, monkeypatch):
-    """The page on an empty data folder, with no phone access and no word from GitHub."""
+    """The page on an empty data folder, with no word from GitHub."""
     import streamlit as st
     from streamlit.testing.v1 import AppTest
 
-    import phone
     import updates
 
-    monkeypatch.setattr(phone, "PHONE", tmp_path / "phone.json")
     monkeypatch.setattr(updates, "check", lambda root=ROOT: None)
     st.cache_data.clear()
     return AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60)

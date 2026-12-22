@@ -11,8 +11,7 @@ enableStaticServing = true
 # Answer only the names this page is reached by, so a web page can't reach it by pointing its own
 # name at this computer (DNS rebinding). Ports are ignored. The first three are the desktop page and
 # the launchers' own checks. A page reached by any other name needs it added: FINANCE_ALLOWED_HOSTS
-# on a server, and phone access adds the Mac's own address (phone.py hosts, which the launchers
-# and the Dockerfile pass to Streamlit as the whole list).
+# on a server (hosts.py reads it, and the launchers and the Dockerfile pass Streamlit the whole list).
 allowedHosts = ["localhost", "127.0.0.1", "::1"]
 
 [client]

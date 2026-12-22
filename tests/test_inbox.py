@@ -227,6 +227,105 @@ def test_releasing_a_lock_another_session_took_over_leaves_that_lock_alone():
     assert not lock.exists()  # its own lock is still released
 
 
+def stale_lock():
+    config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    lock = config.INBOX_DIR / actions.LOCK_NAME
+    lock.write_text("long ago", encoding="utf-8")
+    os.utime(lock, (time.time() - actions.INBOX_LOCK_SECONDS - 60,) * 2)
+    return lock
+
+
+def test_two_sessions_that_saw_the_same_stale_lock_cannot_both_take_it_over():
+    lock = stale_lock()
+    now = time.time()
+    first = actions.take_over_stale(lock, now)
+    assert first and lock.read_text(encoding="utf-8") == first
+    # The second one acts on what it saw before: it must not remove the first one's fresh lock.
+    assert actions.take_over_stale(lock, now) is None
+    assert lock.read_text(encoding="utf-8") == first
+    with actions.inbox_lock(config.INBOX_DIR) as second:
+        assert not second
+    assert lock.read_text(encoding="utf-8") == first
+    assert not (config.INBOX_DIR / (actions.LOCK_NAME + ".takeover")).exists()
+
+
+def test_a_session_that_cant_get_the_takeover_guard_leaves_the_lock_alone():
+    lock = stale_lock()
+    guard = config.INBOX_DIR / (actions.LOCK_NAME + ".takeover")
+    guard.write_text("", encoding="utf-8")  # another session is mid-takeover
+    assert actions.take_over_stale(lock, time.time()) is None
+    assert lock.read_text(encoding="utf-8") == "long ago"
+    with actions.inbox_lock(config.INBOX_DIR) as mine:
+        assert not mine
+
+
+def test_a_takeover_guard_left_by_a_dead_session_is_cleared():
+    lock = stale_lock()
+    guard = config.INBOX_DIR / (actions.LOCK_NAME + ".takeover")
+    guard.write_text("", encoding="utf-8")
+    os.utime(guard, (time.time() - actions.TAKEOVER_GUARD_SECONDS - 5,) * 2)
+    with actions.inbox_lock(config.INBOX_DIR) as mine:
+        assert mine
+    assert not guard.exists() and not lock.exists()
+
+
+def test_three_sessions_on_one_stale_lock_interleaved_leave_one_holder():
+    lock = stale_lock()
+    now = time.time()
+    # Session A and B both saw the stale lock. B takes it over first, then C (who saw it fresh
+    # by then) and A (who saw it stale) both go on: neither may touch B's lock.
+    token = actions.take_over_stale(lock, now)
+    assert token
+    assert actions.take_over_stale(lock, now) is None  # A, acting on its old sight
+    with actions.inbox_lock(config.INBOX_DIR, now) as c:
+        assert not c
+    assert lock.read_text(encoding="utf-8") == token
+
+
+def test_a_session_that_finds_the_lock_gone_after_the_guard_takes_it_by_create():
+    lock = stale_lock()
+    lock.unlink()  # released between the age check and the takeover
+    token = actions.take_over_stale(lock, time.time())
+    assert token and lock.read_text(encoding="utf-8") == token
+
+
+# A spawned session starts a fresh Python and imports the app before it reaches the barrier.
+# On Windows under a full suite run, six of them took more than a minute to get there, so
+# start-up gets its own generous limit. The race itself starts only once all six are in.
+STARTUP_SECONDS = 300
+
+
+def _race(inbox, barrier, results, release):
+    import actions as acts
+    from pathlib import Path
+    barrier.wait(STARTUP_SECONDS)  # every session has loaded, so they start together whatever the machine's speed
+    with acts.inbox_lock(Path(inbox)) as mine:
+        results.put(bool(mine))
+        release.wait(STARTUP_SECONDS)  # a holder lets go only once all six have answered, so a second True means two at once
+
+
+def test_sessions_racing_on_a_stale_lock_in_separate_processes_never_both_hold_it():
+    import multiprocessing
+    context = multiprocessing.get_context("spawn")
+    lock = stale_lock()
+    for _ in range(5):
+        barrier, results, release = context.Barrier(6), context.Queue(), context.Event()
+        sessions = [context.Process(target=_race, args=(str(config.INBOX_DIR), barrier, results, release))
+                    for _ in range(6)]
+        for session in sessions:
+            session.start()
+        try:
+            held = [results.get(timeout=STARTUP_SECONDS) for _ in sessions]
+        finally:
+            release.set()
+            for session in sessions:
+                session.join(STARTUP_SECONDS)
+        assert held.count(True) == 1, held
+        assert not lock.exists()
+        stale_lock()
+    lock.unlink(missing_ok=True)
+
+
 def test_the_inbox_folder_can_live_elsewhere(tmp_path):
     """In a fresh process, so config is never reloaded against a real data folder."""
     import subprocess
@@ -417,6 +516,20 @@ def test_the_page_imports_the_inbox_when_it_opens():
     assert any("Inbox: empty" in caption.value for caption in page.sidebar.caption)
 
 
+def test_the_sidebar_shows_the_inbox_path_as_typed(monkeypatch, tmp_path):
+    """A Windows path has backslashes before underscores; markdown would drop them."""
+    from streamlit.testing.v1 import AppTest
+
+    typed = tmp_path / "Bank-Files\\_inbox"
+    typed.mkdir(parents=True)
+    monkeypatch.setattr(config, "INBOX_DIR", typed)
+    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    assert not page.exception
+    [caption] = [c.value for c in page.sidebar.caption if c.value.startswith("Inbox:")]
+    assert queries.plain_markdown(typed) in caption
+    assert "Bank-Files\\\\\\_inbox" in caption
+
+
 # Three merchants: one with two rows, one a rule can suggest a category for, one with neither.
 AMEX_TABLE = """Date,Description,Amount
 10/03/2026,CORNER CAFE CHICAGO IL,18.40
@@ -492,6 +605,25 @@ def test_an_inbox_the_page_cant_lock_shows_an_error_instead_of_stopping_the_page
     assert not page.exception
 
 
+def test_the_inbox_error_shows_the_path_and_the_os_text_as_typed(monkeypatch, tmp_path):
+    """A Windows path has backslashes before underscores, and an OS message may hold markup; markdown would eat them."""
+    from streamlit.testing.v1 import AppTest
+
+    def refused(*args, **kwargs):
+        raise PermissionError(13, "Permission_denied [x]")
+
+    typed = tmp_path / "Bank-Files\\_inbox"
+    typed.mkdir(parents=True)
+    monkeypatch.setattr(config, "INBOX_DIR", typed)
+    monkeypatch.setattr(os, "open", refused)
+    drop("activity.csv", AMEX_PLAIN)
+    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    assert not page.exception
+    [error] = [e.value for e in page.sidebar.error if "can't be used" in e.value]
+    assert queries.plain_markdown(typed) in error and "Bank-Files\\\\\\_inbox" in error
+    assert queries.plain_markdown("Permission_denied [x]") in error
+
+
 def test_a_file_the_inbox_cant_remove_says_so_and_the_rest_carry_on(monkeypatch):
     drop("a.csv", AMEX_PLAIN)
     drop("b.csv", AMEX_PLAIN.replace("CORNER CAFE", "OTHER CAFE"))
@@ -506,6 +638,21 @@ def test_a_file_the_inbox_cant_remove_says_so_and_the_rest_carry_on(monkeypatch)
     results = actions.import_inbox()["results"]
     assert "couldn't be removed" in results[0]["inbox_error"] and "inbox_error" not in results[1]
     assert "OTHER CAFE CHICAGO IL" in stored()
+
+
+def test_the_inbox_warning_shows_the_file_name_and_os_text_as_typed():
+    """The message holds a file name and the OS's words; markdown would read ![x](...) and _ in them as markup."""
+    from streamlit.testing.v1 import AppTest
+
+    name = "my_file ![x](https://example.com/p.png).csv"
+    message = f"{name} couldn't be removed in the inbox (Permission_denied [x]); check the folder's permissions"
+    page = AppTest.from_file(DASHBOARD, default_timeout=60)
+    page.session_state["import_results"] = [{"file": name, "inbox_error": message}]
+    page.run()
+    assert not page.exception
+    [warning] = [w.value for w in page.sidebar.warning if "couldn't be removed" in w.value]
+    assert warning == queries.plain_markdown(message)
+    assert "![x](" not in warning and "my\\_file" in warning
 
 
 def test_a_reused_download_name_never_takes_another_files_place():

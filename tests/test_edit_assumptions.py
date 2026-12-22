@@ -172,7 +172,7 @@ def test_a_first_save_starts_your_budget_from_the_example():
 def test_nothing_changed_writes_nothing():
     assert not actions.save_budget_inputs({})
     plan = budget.load(budget.BUDGET_EXAMPLE)
-    assert not actions.save_budget_lines(budget.edited_lines(plan["line"], rows_of(plan)), plan["line"])
+    assert not actions.save_budget(budget.build_edit(plan, budget.edited_lines(plan["line"], rows_of(plan))), plan)
     assert not config.BUDGET_PATH.exists()
 
 
@@ -190,8 +190,8 @@ def test_lines_changed_by_hand_since_the_page_showed_them_are_not_overwritten(tm
     path.write_text(path.read_text(encoding="utf-8").replace("monthly = 200", "monthly = 250"), encoding="utf-8")  # edited by hand meanwhile
     rows = rows_of(plan)
     rows[8]["monthly"] = 1_650.0
-    with pytest.raises(budget.BudgetError, match="changed after the page showed them"):
-        actions.save_budget_lines(budget.edited_lines(plan["line"], rows), plan["line"])
+    with pytest.raises(budget.BudgetError, match="changed after the page showed it"):
+        actions.save_budget(budget.build_edit(plan, budget.edited_lines(plan["line"], rows)), plan)
     assert "monthly = 250" in path.read_text(encoding="utf-8") and "1_650" not in path.read_text(encoding="utf-8")
 
 

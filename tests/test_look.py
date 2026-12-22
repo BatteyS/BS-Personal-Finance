@@ -89,6 +89,27 @@ def test_the_style_rules_use_the_tokens_and_follow_the_theme():
     assert "color-scheme" not in css
 
 
+def test_the_tokens_copy_follows_the_rules_the_design_system_checks():
+    """build.py checks these on the kit's copy: no braces inside a :root block, only colors differ in
+    light, and nothing is in light that dark lacks. The newer tokens come through css() too."""
+    import tokens
+
+    text = (ROOT / "assets" / "tokens.css").read_text(encoding="utf-8")
+    blocks = tokens.BLOCK.findall(text)
+    assert len(blocks) == 2  # the dark :root and the light one; the auto copy sits in a media query
+    assert all("{" not in body and "}" not in body for _, body in blocks)
+    assert text.count("{") == text.count("}")
+    values = tokens.read()
+    assert set(values["light"]) <= set(values["dark"])
+    for name, light in values["light"].items():
+        if light != values["dark"][name]:
+            assert re.fullmatch(r"#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", light), name
+            assert re.fullmatch(r"#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?", values["dark"][name]), name
+    css = tokens.css()
+    for name in values["dark"]:
+        assert f"{name}:" in css, name
+
+
 def this_month_page(tmp_path, monkeypatch):
     """The page on made-up rows: four kinds of spending in October, and money into brokerage in
     September and back out in October."""
@@ -224,9 +245,7 @@ def test_the_home_screen_icon_has_an_address_of_its_own_too(tmp_path, monkeypatc
     from streamlit.testing.v1 import AppTest
 
     import icon
-    import phone
 
-    monkeypatch.setattr(phone, "PHONE", tmp_path / "phone.json")  # no phone access set up
     added = []
 
     def html(source, **options):
@@ -252,7 +271,7 @@ def test_the_installed_streamlit_is_where_the_icon_goes():
 
 def test_every_launcher_puts_the_icon_in_the_tab_before_the_page_starts():
     launch = (ROOT / "launch.sh").read_text(encoding="utf-8")
-    for mode in ("--serve-always", "--serve"):
+    for mode in ("--serve",):
         block = launch[launch.index(f'if [ "${{1:-}}" = {mode} ]; then'):]
         assert block.index("tab_icon") < block.index("streamlit run")
     assert "icon.py --favicon" in launch
@@ -265,9 +284,6 @@ def test_a_click_on_the_monogram_opens_seanbattey_com(tmp_path, monkeypatch):
     import streamlit
     from streamlit.testing.v1 import AppTest
 
-    import phone
-
-    monkeypatch.setattr(phone, "PHONE", tmp_path / "phone.json")  # no phone access set up
     logos = []
     streamlit_logo = streamlit.logo
 
@@ -282,18 +298,13 @@ def test_a_click_on_the_monogram_opens_seanbattey_com(tmp_path, monkeypatch):
     assert [options.get("link") for options in logos] == ["https://seanbattey.com"]
 
 
-def test_on_a_phone_the_monogram_tells_the_sites_launch_button_where_this_page_is(tmp_path, monkeypatch):
-    """seanbattey.com's Launch opens an app's phone address once the phone has it, and the site
-    never names anyone's address. So the monogram, on a page reached over Tailscale, carries this
-    page's address after "#phone=personal-finance@", which a browser never sends to a server, and
-    keeps Streamlit's rel="noreferrer". On the Mac it links home as before."""
+def test_the_monogram_opens_the_site_in_the_same_tab_and_carries_no_phone_address(tmp_path, monkeypatch):
+    """seanbattey.com no longer reads "#phone=" links, so the monogram only opens the site in this
+    tab, and keeps Streamlit's rel="noreferrer"."""
     import streamlit
     import streamlit.components.v1 as components
     from streamlit.testing.v1 import AppTest
 
-    import phone
-
-    monkeypatch.setattr(phone, "PHONE", tmp_path / "phone.json")  # no phone access set up
     added = []
 
     def html(source, **options):
@@ -306,6 +317,5 @@ def test_on_a_phone_the_monogram_tells_the_sites_launch_button_where_this_page_i
     [script] = added
     handler = script[script.index("page.logoInThisTab = "):script.index("page.addEventListener")]
     assert 'link.target = "_self"' in handler
-    assert 'here.protocol === "https:" && here.hostname.endsWith(".ts.net")' in handler
-    assert '"https://seanbattey.com" + "/#phone=personal-finance@" + encodeURIComponent(here.origin + "/")' in handler
+    assert "#phone=" not in handler and "ts.net" not in handler and "here." not in handler
     assert "rel" not in handler  # Streamlit's rel="noreferrer" stays

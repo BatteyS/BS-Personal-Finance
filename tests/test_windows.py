@@ -498,10 +498,9 @@ def test_the_page_restarts_under_the_windows_launcher(tmp_path):
         Popen=lambda args, **kwargs: started.append((args, kwargs)))
     fake_threading = types.SimpleNamespace(Timer=lambda delay, action: types.SimpleNamespace(
         start=lambda: timers.append(delay)))
-    found = dashboard_functions("agent_pid", "how_started", "restart_page", os=fake_os, re=re, subprocess=fake_subprocess,
+    found = dashboard_functions("how_started", "restart_page", os=fake_os, subprocess=fake_subprocess,
                                 threading=fake_threading, signal=types.SimpleNamespace(SIGTERM=15), ROOT=tmp_path,
-                                Path=Path, sys=types.SimpleNamespace(executable=str(scripts / "python.exe")),
-                                AGENT="io.github.batteys.bs-personal-finance.page")
+                                Path=Path, sys=types.SimpleNamespace(executable=str(scripts / "python.exe")))
     assert found["restart_page"]() == "launcher"
     [(args, kwargs)] = started
     assert args == [str(scripts / "pythonw.exe"), str(tmp_path / "launch.pyw"), "--after", "2"]

@@ -63,6 +63,9 @@ def test_merged_pull_requests_are_read_from_commit_subjects():
     subjects = ["Fix a thing", "Merge pull request #42 from someone/second", "Merge pull request #41 from someone/first"]
     assert updates.merged_of(subjects) == "#42"
     assert updates.merged_of(["BS-Personal-Finance-v1.2", "Merge branch 'main' into mine"]) is None
+    assert updates.merged_of(["Merge pull request 'Add a file' (#7) from someone/side into main"]) == "#7"
+    tricky = "Merge pull request 'Revert 'x' (#12) from y' (#80) from fix/z into main"
+    assert updates.merged_of([tricky]) == "#80"
 
 
 def test_the_version_is_the_latest_release_plus_commits_since(published):
@@ -168,12 +171,10 @@ def open_page(tmp_path, monkeypatch, found=None):
     from streamlit.testing.v1 import AppTest
 
     import config
-    import phone
 
     for name, value in {"DB_PATH": tmp_path / "finance.db", "RULES_PATH": tmp_path / "rules.csv",
                         "EXPORTS_DIR": tmp_path / "exports", "BUDGET_PATH": tmp_path / "budget.toml"}.items():
         monkeypatch.setattr(config, name, value)
-    monkeypatch.setattr(phone, "PHONE", tmp_path / "phone.json")  # no phone access set up
     monkeypatch.setattr(updates, "describe", lambda root=ROOT: MADE_UP_VERSION)
     monkeypatch.setattr(updates, "check", lambda root=ROOT: found)
     st.cache_data.clear()  # the page keeps the version and GitHub's answer a while

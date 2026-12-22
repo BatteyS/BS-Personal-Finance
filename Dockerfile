@@ -38,5 +38,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
 
 # Listens on every interface inside the container; docker-compose.yml decides what reaches it.
 # The names the page answers are config.toml's plus FINANCE_ALLOWED_HOSTS, the name your reverse
-# proxy serves it under (phone.py hosts).
-CMD ["/bin/sh", "-c", "STREAMLIT_SERVER_ALLOWED_HOSTS=\"$(/app/.venv/bin/python phone.py hosts)\" exec /app/.venv/bin/streamlit run dashboard.py --server.port 8501 --server.address 0.0.0.0"]
+# proxy serves it under (hosts.py).
+CMD ["/bin/sh", "-c", "STREAMLIT_SERVER_ALLOWED_HOSTS=\"$(/app/.venv/bin/python hosts.py)\" exec /app/.venv/bin/streamlit run dashboard.py --server.port 8501 --server.address 0.0.0.0"]

@@ -1,5 +1,6 @@
-# The tests, on every push to main and every pull request, then the check that no file meant to be
-# shared carries personal data: the same check export_public.py runs before an export. There is no
+# The tests, on every push to any branch, so a branch is tested before it is merged (tags are left
+# out), and on every pull request opened on GitHub, then the check that no file meant to be shared
+# carries personal data: the same check export_public.py runs before an export. There is no
 # data folder here, so the check reads its terms from git and, in the private repo, from
 # tests/accounts.samples.toml. A second job builds the container image (Dockerfile), starts it on
 # an empty data folder and checks that it answers, so the server's deploy is never the first build.
@@ -8,7 +9,7 @@ name: tests
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
 
 # Read-only: no job here writes to the repository or its pull requests.

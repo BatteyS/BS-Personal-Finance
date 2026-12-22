@@ -34,7 +34,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/Bat
 
 It installs what's missing, all of it for you alone and with no administrator rights: git (Git for Windows from winget, or MinGit where winget can't), [uv](https://docs.astral.sh/uv/), your copy in `%USERPROFILE%\personal-finance` with its packages, and **Personal Finance** in the Start menu and on your Desktop. When it finishes, the page is open in your browser. It needs Windows 10 or 11, and running it again is safe: what's done is skipped. What it ran is in `%LOCALAPPDATA%\Personal Finance\Personal Finance install.log`.
 
-From then on, click **Personal Finance** in the Start menu or on your Desktop whenever you want the page. It opens in your browser with no window of its own, and stops by itself twenty minutes after you close its last tab. It also answers the link `bs-personal-finance://launch`, which the **Launch** button on [seanbattey.com](https://seanbattey.com/apps/) uses. From a terminal in your copy, `.venv\Scripts\python.exe launch.pyw` does the same, and `.venv\Scripts\python.exe launch.pyw --stop` stops it. Phone access (below) is set up from a Mac for now.
+From then on, click **Personal Finance** in the Start menu or on your Desktop whenever you want the page. It opens in your browser with no window of its own, and stops by itself twenty minutes after you close its last tab. It also answers the link `bs-personal-finance://launch`, which the **Launch** button on [seanbattey.com](https://seanbattey.com/apps/) uses. From a terminal in your copy, `.venv\Scripts\python.exe launch.pyw` does the same, and `.venv\Scripts\python.exe launch.pyw --stop` stops it.
 
 ### On Linux, or by hand
 
@@ -55,39 +55,19 @@ Whichever way you install it, until you set it up, the page runs on example acco
 The quickest start is to import an export from your bank: the first time, the page asks which account it's for and learns the file's layout (see **Other banks** below), and sets up your accounts as you go. For the rest, or to describe everything at once:
 
 1. **Your accounts.** Copy `accounts.example.toml` to `data/accounts.toml` and make it describe your own accounts: which Fidelity accounts you have (as the Account column of Fidelity's export names them), which count toward the 401(k), Roth IRA and HSA limits, how often you're paid, and which accounts you move money between. The file explains each field.
-2. **Your budget.** Run `uv run budget.py --interview`. It asks for your salary, contributions, tax settings and each monthly budget line, and writes `data/budget.toml`. Run it again any time; your answers are the defaults. Or change them on the page: the Budget and Assumptions & taxes tabs each have an Edit switch, and a save shows on every tab at once.
+2. **Your budget.** Run `uv run budget.py --interview`. It asks for your salary, contributions, tax settings and each monthly budget line, and writes `data/budget.toml`. Run it again any time; your answers are the defaults. Or change them on the page: the Budget and Assumptions & taxes tabs each have an Edit switch, and a save shows on every tab at once. Budget's Edit has four sections, each with its own Save: **Lines** (one group at a time: amounts, order with the No. column, a line's group, class, source and compared-with category, new rows, and a Remove tick), **Groups** (rename, reorder or remove whole groups, add a group with its first line, or add back anything from the starter set, `budget.example.toml`), **Adjustments** and **Classes** (rename, reorder or add classes; Surplus stays). Everything starts as the example has it, and nothing in it is locked, calculated lines included.
+
+   To raise or lower a line in some months, add an adjustment: pick the line, the months (and a year, or leave it blank for every year), set the amount, add a dollar amount or change it by a percent, and choose where the money comes from: **From surplus**, or **Keep the year's total**, which takes it from the line's other months (Gifts at $300 in November and December, the other ten months lowered to pay for it). With adjustments the Budget tab gains a Year picker and a Month by month table, and flags any month that would spend more than your gross pay. Switching section, or turning Edit off, drops edits you haven't saved.
 3. **Your rules.** Rules sort transactions into categories (`COSTCO` → groceries). They live in `data/rules.csv`, created from `rules.example.csv` the first time, and you add more from the page as new merchants show up. When no category fits, add your own under **Categories** in the sidebar: a name, and whether it counts as spending or income. The rule form, the budget and the totals use it at once.
 4. **Finer detail.** Under **Categories**, a category can have subcategories (`utilities/electric`): rules and budget lines can name them, they show under their category in Where the month went, Budget vs actual and the income statement, and they never change a total. A rule can also say which account it is for and the amount it covers, without the sign (turn on **More: account and amount** above the Uncategorized table, or fill `account`, `min` and `max` in `rules.csv`), so `COSTCO` under $80 can be gas and the rest groceries. The first rule that matches decides, so save the narrower rule first (to narrow a rule you've already saved, edit `rules.csv`). When one charge covers several things, select its row under Where the month went, or pick it in **Itemize a row** under the Uncategorized table, and itemize it: lines with a category and an amount each, which must add up to the charge. They are kept in `data/splits.csv`.
 5. **Receipts.** A receipt says what a card charge was for, and never adds money. Every few months, request your data from Amazon (Account, Request your data, Your Orders), and when its email arrives, drop the zip into the inbox (or the sidebar uploader) without unpacking it. The import panel says how many charges matched, how many were paid another way (a gift card, say) and lists any order that found no charge. The items then show under their own categories in Where the month went, and the month's total doesn't change. Items no rule covers appear under **Items without a rule**, below Uncategorized: tick each one, check its pattern and category, and save them, as you do for Uncategorized (they go to `data/item_rules.csv`, created from `item_rules.example.csv`). For a paper or PDF receipt, select the charge's row, itemize it, tick **From a receipt**, type the items with the tax, shipping and discount, and attach the file if you like. Another store's order-history CSV can be taught like any file: choose that it is a receipt. A row you itemize by hand overrides its receipt.
-
-## On your phone
-
-On a Mac, Personal Finance can be an icon on your phone's home screen too, opening the same page from anywhere, while the page and everything in it stay on your Mac. It takes the free [Tailscale](https://tailscale.com/download) app on the Mac and on the phone, signed in to the same account. Say yes when the installer asks about your phone, or run this in Terminal:
-
-```bash
-cd ~/personal-finance && sh install.sh --phone
-```
-
-It may print a `login.tailscale.com` link to turn on HTTPS for your tailnet: open it and click **Enable**. Then it prints your Mac's address, `https://<your-mac>.<your-tailnet>.ts.net`. On the phone, sign in to the Tailscale app, open that address in Safari (Chrome on Android), and choose **Share**, then **Add to Home Screen**. The icon opens the page full screen, like an app.
-
-Three things to know:
-
-- **The Mac has to be awake.** Keep it plugged in, and turn on **Prevent automatic sleeping on power adapter when the display is off** in System Settings, Battery, Options. After a restart, someone has to log in on the Mac first.
-- **The page stays running** while phone access is on, so the phone always finds it: a LaunchAgent starts it at login and again if it stops. Without phone access, it stops twenty minutes after its last tab closes. If something else runs the page on another port, the address follows it: a running page points the address at itself whenever nothing answers where it points, within a minute of its first visitor.
-- **Only you can open it.** Tailscale's address only reaches devices on your own tailnet, and the page answers a request from the phone only for the Tailscale account phone access was set up for (`data/phone.json`, which never leaves the Mac).
-
-`uv run phone.py status` says whether it works and what to do if not. To turn it off, which stops the page from running all the time:
-
-```bash
-cd ~/personal-finance && uv run phone.py disable
-```
 
 ## On a server
 
 The page can run as one container on a home server too, so the server can be headless and the Mac can sleep. It sits behind a reverse proxy such as Caddy that answers only your home network (for example over a VPN like WireGuard): that access rule is the only guard, there is no login page, and the page's port is published to the proxy and to nothing else. With Docker on the server, a reverse proxy and a clone of this repository:
 
 1. Copy `deploy/env.example` to `.env` beside `docker-compose.yml` and fill it in: the address the page's port is published on (`127.0.0.1:8501` for a proxy on the same host, the host's home-network address for a proxy in a container), the name the page is reached by (for example `finance.example.com`) and where the data folder lives. The data folder must belong to user id 1000, which the page runs as.
-2. **Moving from a laptop?** Bring its whole data folder, before the first start. Balances you typed with **Record a balance** live only in `finance.db`, so importing the exports again would lose them. First stop every page on the laptop (`uv run phone.py disable` if phone access is on, and close the page). Then copy the folder from your copy on the laptop, leaving out `inbox` and `phone.json`; the leading `/` keeps each exclusion to the top of the folder:
+2. **Moving from a laptop?** Bring its whole data folder, before the first start. Balances you typed with **Record a balance** live only in `finance.db`, so importing the exports again would lose them. First stop every page on the laptop (`uv run phone_cleanup.py` if phone access was ever on, and close the page). Then copy the folder from your copy on the laptop, leaving out `inbox` and `phone.json`; the leading `/` keeps each exclusion to the top of the folder:
 
    ```bash
    rsync -a --exclude /inbox --exclude /phone.json data/ your-server:finance-data/
@@ -109,7 +89,7 @@ The sidebar's **Update** button doesn't appear in a container; to update, pull a
 
 **Personal Finance** on the Desktop brings your copy up to date each time it starts the page, so you normally run the newest version without doing anything. An update is a fast-forward of your copy to the newest release: it never writes over a change of yours, and skips quietly when you're offline. Versions are numbered after the change they were published for, v1.20 and so on, and each is a release at [github.com/BatteyS/BS-Personal-Finance/releases](https://github.com/BatteyS/BS-Personal-Finance/releases).
 
-The sidebar names your version to the right of the SB monogram: "v1.40", with "+3" when your copy has three commits of its own since, and "edited" when you've changed its files. When a newer one is out, the sidebar shows an **Update** button. The page then restarts itself on the new version and comes back in a few seconds (if something else started it, such as Flightdeck or `streamlit run` by hand, it says to restart it there), and with phone access on, the page your phone opens restarts too. A page that was running while its copy was updated some other way, such as a pull in Terminal or Flightdeck, notices on its next click and offers a **Restart** button in place of the page. Running the installer again does the same, from Terminal:
+The sidebar names your version to the right of the SB monogram: "v1.40", with "+3" when your copy has three commits of its own since, and "edited" when you've changed its files. When a newer one is out, the sidebar shows an **Update** button. The page then restarts itself on the new version and comes back in a few seconds (if something else started it, such as Flightdeck or `streamlit run` by hand, it says to restart it there). A page that was running while its copy was updated some other way, such as a pull in Terminal or Flightdeck, notices on its next click and offers a **Restart** button in place of the page. Running the installer again does the same, from Terminal:
 
 ```bash
 cd ~/personal-finance && sh install.sh
@@ -120,6 +100,8 @@ or on Windows, from PowerShell:
 ```powershell
 cd ~\personal-finance; powershell -ExecutionPolicy Bypass -File install.ps1
 ```
+
+**Phone access was removed (18 Dec 2026).** Phone access ran the page on your Mac all the time and reached it from your phone through Tailscale. When a copy that had it on updates, the next launch or installer run takes it down once: it turns off the Mac's Tailscale address for the page (only if it still points at this page's own port), stops the LaunchAgent that kept the page running, and does nothing at all on a Mac that never had it. You can run it by hand with `cd ~/personal-finance && uv run phone_cleanup.py`; it is safe to run again. The page now stops by itself twenty minutes after its last tab closes, as it does without phone access. The icon on your phone's home screen pointed at the Mac's old address and no longer opens anything: delete it. To have the page on your phone again, run it [on a server](#on-a-server) and add the server's address to the home screen. `sh install.sh --phone` is no longer an option.
 
 An update never writes over a change of yours: a copy whose files you've edited is left as it is, and says so. A file the update brings that your folder already has is taken over only when it's the very same file; otherwise the update stops and names it. From a terminal, `uv run updates.py` says whether there's a newer version, and `uv run updates.py update` brings it in.
 
@@ -163,7 +145,7 @@ Moves between your own accounts (a card payment, cash to brokerage) are matched 
 | `receipts/` | Receipts (PDFs, photos) you attached to a row, kept and opened from the page, never read |
 | `inbox/` | Exports waiting to import, and `held/` for any the page couldn't import by itself |
 | `formats.toml` | The layouts of other banks' files, and which account an OFX file belongs to |
-| `phone.json` | Your Mac's tailnet address and Tailscale login, once phone access is on |
+| `phone.json` | Left over from phone access, which was removed on 18 Dec 2026. Nothing reads it now but the export's personal-data check; delete it when you like |
 | `server.url` | The page's address on your server, once you've moved it there: Personal Finance on the Desktop opens that instead |
 
 None of it is tracked by git. Back the folder up some other way, such as Time Machine.

@@ -22,7 +22,8 @@ Before anything is written, every file that would be shared is checked for:
     private tests/accounts.samples.toml, apart from ones the example files use too and Fidelity's
     own names for its kinds of account (FIDELITY_STOCK_NAMES);
   * your salary and the typed amounts in data/budget.toml, from $1,000 up;
-  * this Mac's tailnet address and names, from data/phone.json, once phone access is set up.
+  * this Mac's tailnet address and names, from data/phone.json, if the data folder still has one
+    from phone access (removed 18 Dec 2026), so an old one can never ship.
 
 A hit stops it and names the file, the line and what was found. On real data, run it in your own
 terminal: it reads the data folder.
@@ -51,7 +52,7 @@ ENGINE = [
     "rules.example.csv", "item_rules.example.csv",
     "actions.py", "budget.py", "categorize.py", "config.py", "dashboard.py", "db.py", "export_public.py",
     "formats.py", "load.py", "ofx.py", "queries.py", "receipts.py", "scrub.py", "statements.py", "updates.py",
-    "install.sh", "launch.sh", "install.ps1", "launch.pyw", "phone.py", "icon.py", "tokens.py", "assets/*",
+    "install.sh", "launch.sh", "install.ps1", "launch.pyw", "hosts.py", "phone_cleanup.py", "icon.py", "tokens.py", "assets/*",
     "Dockerfile", ".dockerignore", "docker-compose.yml", "deploy/*",
     "tests/*",
 ]
@@ -90,7 +91,9 @@ def is_engine(path: str) -> bool:
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    # UTF-8, not the platform's: Windows would decode git's output as cp1252 and fail on a file's text.
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                          check=True).stdout
 
 
 def tree_files(ref: str) -> dict[str, str]:
@@ -140,7 +143,8 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
     their own files."""
     found: list[tuple[str, str]] = []
     for key in ("name", "email"):
-        value = subprocess.run(["git", "config", f"user.{key}"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+        value = subprocess.run(["git", "config", f"user.{key}"], cwd=ROOT, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace").stdout.strip()
         if value:
             found.append((f"your git user.{key}", value))
     generic = {upper(term) for name in GENERIC for term in account_terms(ROOT / name)} | FIDELITY_STOCK_NAMES
@@ -153,8 +157,10 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
             plan = tomllib.load(file)
         amounts = [plan.get("income", {}).get("salary", 0)]
         amounts += [line.get("monthly", 0) for line in plan.get("line", [])]
+        amounts += [adjustment.get(key, 0) for adjustment in plan.get("adjustment", []) for key in ("set", "add")]
         for amount in amounts:
-            if isinstance(amount, (int, float)) and amount >= 1_000:
+            if isinstance(amount, (int, float)) and not isinstance(amount, bool) and abs(amount) >= 1_000:
+                amount = abs(amount)
                 found += [("an amount in your budget", form) for form in amount_patterns(amount)]
     if PHONE.exists():
         access = json.loads(PHONE.read_text())

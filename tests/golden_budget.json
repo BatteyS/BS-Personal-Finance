@@ -1,0 +1,6262 @@
+{
+ "example": {
+  "line_items": {
+   "columns": [
+    "group",
+    "item",
+    "class",
+    "monthly",
+    "calculated",
+    "category",
+    "note",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Taxes",
+     "Federal income tax",
+     "Necessary",
+     565.8333333333334,
+     true,
+     null,
+     "Progressive brackets, after the standard deduction",
+     6790.0,
+     0.0679
+    ],
+    [
+     "Taxes",
+     "Social Security",
+     "Necessary",
+     493.4166666666667,
+     true,
+     null,
+     "Payroll HSA and the premium reduce it; the 401(k) doesn't",
+     5921.0,
+     0.05921
+    ],
+    [
+     "Taxes",
+     "Medicare",
+     "Necessary",
+     115.39583333333333,
+     true,
+     null,
+     "",
+     1384.75,
+     0.013847499999999999
+    ],
+    [
+     "Taxes",
+     "Illinois income tax",
+     "Necessary",
+     280.809375,
+     true,
+     null,
+     "Flat rate; no Chicago city income tax",
+     3369.7124999999996,
+     0.033697124999999994
+    ],
+    [
+     "Pre-tax savings",
+     "401(k)",
+     "Necessary",
+     2041.6666666666667,
+     true,
+     null,
+     "The employer match is extra and shown in the summary, not here",
+     24500.0,
+     0.245
+    ],
+    [
+     "Pre-tax savings",
+     "HSA",
+     "Necessary",
+     325.0,
+     true,
+     null,
+     "The limit minus the employer's contribution",
+     3900.0,
+     0.039
+    ],
+    [
+     "After-tax savings",
+     "Roth IRA",
+     "Necessary",
+     625.0,
+     true,
+     null,
+     "Funded from take-home pay",
+     7500.0,
+     0.075
+    ],
+    [
+     "Health",
+     "HDHP premium",
+     "Necessary",
+     50.0,
+     true,
+     null,
+     "Pre-tax",
+     600.0,
+     0.005999999999999999
+    ],
+    [
+     "Health",
+     "Out-of-pocket medical / pharmacy",
+     "Necessary",
+     40.0,
+     false,
+     "health",
+     "Placeholder in the spreadsheet",
+     480.0,
+     0.0048
+    ],
+    [
+     "Housing",
+     "Rent",
+     "Necessary",
+     1800.0,
+     false,
+     "housing",
+     "",
+     21600.0,
+     0.216
+    ],
+    [
+     "Housing",
+     "Renter's insurance",
+     "Necessary",
+     15.0,
+     false,
+     "housing",
+     "Placeholder in the spreadsheet",
+     180.0,
+     0.0018
+    ],
+    [
+     "Utilities & phone",
+     "Electric",
+     "Necessary",
+     60.0,
+     false,
+     "utilities",
+     "",
+     720.0,
+     0.0072
+    ],
+    [
+     "Utilities & phone",
+     "Gas / heat",
+     "Necessary",
+     60.0,
+     false,
+     "utilities",
+     "",
+     720.0,
+     0.0072
+    ],
+    [
+     "Utilities & phone",
+     "Internet",
+     "Necessary",
+     50.0,
+     false,
+     "utilities",
+     "Placeholder in the spreadsheet",
+     600.0,
+     0.005999999999999999
+    ],
+    [
+     "Utilities & phone",
+     "Phone",
+     "Necessary",
+     40.0,
+     false,
+     "utilities",
+     "Placeholder in the spreadsheet",
+     480.0,
+     0.0048
+    ],
+    [
+     "Food",
+     "Groceries",
+     "Necessary",
+     350.0,
+     false,
+     "groceries",
+     "Placeholder in the spreadsheet",
+     4200.0,
+     0.041999999999999996
+    ],
+    [
+     "Food",
+     "Dining out, takeout & coffee",
+     "Discretionary",
+     250.0,
+     false,
+     "dining",
+     "Placeholder in the spreadsheet",
+     3000.0,
+     0.03
+    ],
+    [
+     "Transportation",
+     "CTA 30-day pass",
+     "Necessary",
+     75.0,
+     false,
+     "transit",
+     "",
+     900.0,
+     0.009
+    ],
+    [
+     "Transportation",
+     "Rideshare / Divvy (non-commute)",
+     "Discretionary",
+     40.0,
+     false,
+     "transit",
+     "Placeholder in the spreadsheet",
+     480.0,
+     0.0048
+    ],
+    [
+     "Transportation",
+     "Employer commuter benefit",
+     "Necessary",
+     -75.0,
+     true,
+     "transit",
+     "The employer pays the pass up to the monthly cap",
+     -900.0,
+     -0.009
+    ],
+    [
+     "Personal & household",
+     "Household & personal care",
+     "Necessary",
+     50.0,
+     false,
+     "shopping",
+     "",
+     600.0,
+     0.005999999999999999
+    ],
+    [
+     "Personal & household",
+     "Clothing",
+     "Discretionary",
+     60.0,
+     false,
+     "shopping",
+     "Placeholder in the spreadsheet",
+     720.0,
+     0.0072
+    ],
+    [
+     "Personal & household",
+     "Gym / fitness",
+     "Discretionary",
+     40.0,
+     false,
+     "health",
+     "Placeholder in the spreadsheet",
+     480.0,
+     0.0048
+    ],
+    [
+     "Lifestyle",
+     "Entertainment & social",
+     "Discretionary",
+     150.0,
+     false,
+     "going out",
+     "Placeholder in the spreadsheet",
+     1800.0,
+     0.018
+    ],
+    [
+     "Lifestyle",
+     "Subscriptions & streaming",
+     "Discretionary",
+     30.0,
+     false,
+     "subscriptions",
+     "Placeholder in the spreadsheet",
+     360.0,
+     0.0036
+    ],
+    [
+     "Lifestyle",
+     "Hobbies",
+     "Discretionary",
+     50.0,
+     false,
+     "hobbies",
+     "Placeholder in the spreadsheet",
+     600.0,
+     0.005999999999999999
+    ],
+    [
+     "Lifestyle",
+     "Gifts & donations",
+     "Discretionary",
+     50.0,
+     false,
+     "shopping",
+     "Placeholder in the spreadsheet",
+     600.0,
+     0.005999999999999999
+    ],
+    [
+     "Lifestyle",
+     "Travel",
+     "Discretionary",
+     150.0,
+     false,
+     "travel",
+     "Placeholder in the spreadsheet",
+     1800.0,
+     0.018
+    ],
+    [
+     "Lifestyle",
+     "Miscellaneous buffer",
+     "Discretionary",
+     75.0,
+     false,
+     "uncategorized",
+     "Catch-all for things you'll forget",
+     900.0,
+     0.009
+    ],
+    [
+     "Surplus",
+     "Unallocated → taxable brokerage",
+     "Surplus",
+     476.2114583333332,
+     true,
+     null,
+     "Whatever is left after every line above; negative means over budget",
+     5714.5374999999985,
+     0.057145374999999984
+    ]
+   ]
+  },
+  "summary_by_class": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Gross income",
+     8333.333333333334,
+     100000.0,
+     1.0
+    ],
+    [
+     "Necessary (taxes, savings, essentials)",
+     6962.121875,
+     83545.4625,
+     0.8354546249999999
+    ],
+    [
+     "Discretionary",
+     895.0,
+     10740.0,
+     0.1074
+    ],
+    [
+     "Surplus → taxable brokerage",
+     476.2114583333332,
+     5714.5374999999985,
+     0.057145374999999984
+    ],
+    [
+     "Total allocated (equals gross)",
+     8333.333333333334,
+     100000.0,
+     1.0
+    ]
+   ]
+  },
+  "pay_and_saving": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Paycheck take-home (after taxes and pre-tax deductions)",
+     4461.211458333333,
+     53534.5375,
+     0.5353453749999999
+    ],
+    [
+     "Your saving (401(k), HSA, Roth IRA and surplus)",
+     3467.878125,
+     41614.537500000006,
+     0.416145375
+    ],
+    [
+     "Employer contributions (401(k) match and HSA)",
+     291.6666666666667,
+     3500.0,
+     0.034999999999999996
+    ],
+    [
+     "Total saving, with employer contributions",
+     3759.5447916666667,
+     45114.5375,
+     0.45114537499999996
+    ],
+    [
+     "Employer commuter benefit (tax-free, on top of gross)",
+     75.0,
+     900.0,
+     0.009
+    ]
+   ]
+  },
+  "summary_by_group": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Taxes",
+     1455.4552083333333,
+     17465.4625,
+     0.17465462499999998
+    ],
+    [
+     "Pre-tax savings",
+     2366.666666666667,
+     28400.000000000004,
+     0.28400000000000003
+    ],
+    [
+     "After-tax savings",
+     625.0,
+     7500.0,
+     0.075
+    ],
+    [
+     "Health",
+     90.0,
+     1080.0,
+     0.010799999999999999
+    ],
+    [
+     "Housing",
+     1815.0,
+     21780.0,
+     0.2178
+    ],
+    [
+     "Utilities & phone",
+     210.0,
+     2520.0,
+     0.025199999999999997
+    ],
+    [
+     "Food",
+     600.0,
+     7200.0,
+     0.072
+    ],
+    [
+     "Transportation",
+     40.0,
+     480.0,
+     0.0048
+    ],
+    [
+     "Personal & household",
+     150.0,
+     1800.0,
+     0.018
+    ],
+    [
+     "Lifestyle",
+     505.0,
+     6060.0,
+     0.060599999999999994
+    ],
+    [
+     "Surplus",
+     476.2114583333332,
+     5714.5374999999985,
+     0.057145374999999984
+    ],
+    [
+     "Total",
+     8333.333333333334,
+     100000.0,
+     1.0
+    ]
+   ]
+  },
+  "tax_calculation": {
+   "gross_salary": 100000,
+   "retirement_401k": 24500,
+   "hsa_payroll": 3900,
+   "hdhp_premium": 600,
+   "taxable_wages": 71000,
+   "federal_taxable_income": 54900,
+   "federal_income_tax": 6790.0,
+   "fica_wages": 95500,
+   "social_security": 5921.0,
+   "medicare": 1384.75,
+   "illinois_taxable_income": 68075,
+   "illinois_income_tax": 3369.7125,
+   "total_taxes": 17465.4625,
+   "effective_tax_rate": 0.174654625,
+   "take_home": 53534.5375,
+   "employer_match": 3000.0,
+   "employer_hsa": 500
+  },
+  "budget_by_category": {
+   "columns": [
+    "category",
+    "monthly",
+    "lines"
+   ],
+   "rows": [
+    [
+     "housing",
+     1815.0,
+     "Rent, Renter's insurance"
+    ],
+    [
+     "groceries",
+     350.0,
+     "Groceries"
+    ],
+    [
+     "dining",
+     250.0,
+     "Dining out, takeout & coffee"
+    ],
+    [
+     "utilities",
+     210.0,
+     "Electric, Gas / heat, Internet, Phone"
+    ],
+    [
+     "shopping",
+     160.0,
+     "Household & personal care, Clothing, Gifts & donations"
+    ],
+    [
+     "going out",
+     150.0,
+     "Entertainment & social"
+    ],
+    [
+     "travel",
+     150.0,
+     "Travel"
+    ],
+    [
+     "health",
+     80.0,
+     "Out-of-pocket medical / pharmacy, Gym / fitness"
+    ],
+    [
+     "uncategorized",
+     75.0,
+     "Miscellaneous buffer"
+    ],
+    [
+     "hobbies",
+     50.0,
+     "Hobbies"
+    ],
+    [
+     "transit",
+     40.0,
+     "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit"
+    ],
+    [
+     "subscriptions",
+     30.0,
+     "Subscriptions & streaming"
+    ]
+   ]
+  },
+  "budget_vs_actual": {
+   "2025-11": {
+    "first": "2025-11",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1500.0,
+      1815.0,
+      1500.0,
+      315.0,
+      315.0
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      310.0,
+      350.0,
+      310.0,
+      40.0,
+      40.0
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      90.25,
+      250.0,
+      90.25,
+      159.75,
+      159.75
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      81.1,
+      210.0,
+      81.1,
+      128.9,
+      128.9
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      61.1,
+      0.0,
+      61.1,
+      -61.1,
+      -61.1
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      45.5,
+      160.0,
+      45.5,
+      114.5,
+      114.5
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      150.0,
+      0.0,
+      150.0,
+      150.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      150.0,
+      0.0,
+      150.0,
+      150.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      80.0,
+      0.0,
+      80.0,
+      80.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      75.0,
+      0.0,
+      75.0,
+      75.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      50.0,
+      0.0,
+      50.0,
+      50.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      38.0,
+      40.0,
+      38.0,
+      2.0,
+      2.0
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      30.0,
+      0.0,
+      30.0,
+      30.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      12.0,
+      0.0,
+      12.0,
+      -12.0,
+      -12.0
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2076.85,
+      3360.0,
+      2076.85,
+      1283.15,
+      1283.15
+     ]
+    ]
+   },
+   "2025-12": {
+    "first": "2025-11",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1503.7,
+      3630.0,
+      3003.7,
+      311.3,
+      626.3
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      313.7,
+      700.0,
+      623.7,
+      36.3,
+      76.3
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      93.95,
+      500.0,
+      184.2,
+      156.05,
+      315.8
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      88.5,
+      420.0,
+      169.6,
+      121.5,
+      250.4
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      64.8,
+      0.0,
+      125.9,
+      -64.8,
+      -125.9
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      49.2,
+      320.0,
+      94.7,
+      110.8,
+      225.3
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      300.0,
+      0.0,
+      150.0,
+      300.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      300.0,
+      0.0,
+      150.0,
+      300.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      160.0,
+      0.0,
+      80.0,
+      160.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      150.0,
+      0.0,
+      75.0,
+      150.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      100.0,
+      0.0,
+      50.0,
+      100.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      41.7,
+      80.0,
+      79.7,
+      -1.7,
+      0.3
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      60.0,
+      0.0,
+      30.0,
+      60.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      15.7,
+      0.0,
+      27.7,
+      -15.7,
+      -27.7
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2106.45,
+      6720.0,
+      4183.3,
+      1253.55,
+      2536.7
+     ]
+    ]
+   },
+   "2026-01": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1507.4,
+      1815.0,
+      1507.4,
+      307.6,
+      307.6
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      317.4,
+      350.0,
+      317.4,
+      32.6,
+      32.6
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      97.65,
+      250.0,
+      97.65,
+      152.35,
+      152.35
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      95.9,
+      210.0,
+      95.9,
+      114.1,
+      114.1
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      68.5,
+      0.0,
+      68.5,
+      -68.5,
+      -68.5
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      52.9,
+      160.0,
+      52.9,
+      107.1,
+      107.1
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      150.0,
+      0.0,
+      150.0,
+      150.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      150.0,
+      0.0,
+      150.0,
+      150.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      80.0,
+      0.0,
+      80.0,
+      80.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      75.0,
+      0.0,
+      75.0,
+      75.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      50.0,
+      0.0,
+      50.0,
+      50.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      45.4,
+      40.0,
+      45.4,
+      -5.4,
+      -5.4
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      30.0,
+      0.0,
+      30.0,
+      30.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      19.4,
+      0.0,
+      19.4,
+      -19.4,
+      -19.4
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2136.05,
+      3360.0,
+      2136.05,
+      1223.95,
+      1223.95
+     ]
+    ]
+   },
+   "2026-02": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1511.1,
+      3630.0,
+      3018.5,
+      303.9,
+      611.5
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      321.1,
+      700.0,
+      638.5,
+      28.9,
+      61.5
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      101.35,
+      500.0,
+      199.0,
+      148.65,
+      301.0
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      103.3,
+      420.0,
+      199.2,
+      106.7,
+      220.8
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      72.2,
+      0.0,
+      140.7,
+      -72.2,
+      -140.7
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      56.6,
+      320.0,
+      109.5,
+      103.4,
+      210.5
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      300.0,
+      0.0,
+      150.0,
+      300.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      300.0,
+      0.0,
+      150.0,
+      300.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      160.0,
+      0.0,
+      80.0,
+      160.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      150.0,
+      0.0,
+      75.0,
+      150.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      100.0,
+      0.0,
+      50.0,
+      100.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      49.1,
+      80.0,
+      94.5,
+      -9.1,
+      -14.5
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      60.0,
+      0.0,
+      30.0,
+      60.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      23.1,
+      0.0,
+      42.5,
+      -23.1,
+      -42.5
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2165.65,
+      6720.0,
+      4301.7,
+      1194.35,
+      2418.3
+     ]
+    ]
+   },
+   "2026-03": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1514.8,
+      5445.0,
+      4533.3,
+      300.2,
+      911.7
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      324.8,
+      1050.0,
+      963.3,
+      25.2,
+      86.7
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      105.05,
+      750.0,
+      304.05,
+      144.95,
+      445.95
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      110.7,
+      630.0,
+      309.9,
+      99.3,
+      320.1
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      75.9,
+      0.0,
+      216.6,
+      -75.9,
+      -216.6
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      60.3,
+      480.0,
+      169.8,
+      99.7,
+      310.2
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      450.0,
+      0.0,
+      150.0,
+      450.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      450.0,
+      0.0,
+      150.0,
+      450.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      240.0,
+      0.0,
+      80.0,
+      240.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      225.0,
+      0.0,
+      75.0,
+      225.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      150.0,
+      0.0,
+      50.0,
+      150.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      52.8,
+      120.0,
+      147.3,
+      -12.8,
+      -27.3
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      90.0,
+      0.0,
+      30.0,
+      90.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      26.8,
+      0.0,
+      69.3,
+      -26.8,
+      -69.3
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2195.25,
+      10080.0,
+      6496.95,
+      1164.75,
+      3583.05
+     ]
+    ]
+   },
+   "2026-04": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1518.5,
+      7260.0,
+      6051.8,
+      296.5,
+      1208.2
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      328.5,
+      1400.0,
+      1291.8,
+      21.5,
+      108.2
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      108.75,
+      1000.0,
+      412.8,
+      141.25,
+      587.2
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      118.1,
+      840.0,
+      428.0,
+      91.9,
+      412.0
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      79.6,
+      0.0,
+      296.2,
+      -79.6,
+      -296.2
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      64.0,
+      640.0,
+      233.8,
+      96.0,
+      406.2
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      600.0,
+      0.0,
+      150.0,
+      600.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      600.0,
+      0.0,
+      150.0,
+      600.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      320.0,
+      0.0,
+      80.0,
+      320.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      300.0,
+      0.0,
+      75.0,
+      300.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      200.0,
+      0.0,
+      50.0,
+      200.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      56.5,
+      160.0,
+      203.8,
+      -16.5,
+      -43.8
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      120.0,
+      0.0,
+      30.0,
+      120.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      30.5,
+      0.0,
+      99.8,
+      -30.5,
+      -99.8
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2224.85,
+      13440.0,
+      8721.8,
+      1135.15,
+      4718.2
+     ]
+    ]
+   },
+   "2026-05": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1522.2,
+      9075.0,
+      7574.0,
+      292.8,
+      1501.0
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      332.2,
+      1750.0,
+      1624.0,
+      17.8,
+      126.0
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      112.45,
+      1250.0,
+      525.25,
+      137.55,
+      724.75
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      125.5,
+      1050.0,
+      553.5,
+      84.5,
+      496.5
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      83.3,
+      0.0,
+      379.5,
+      -83.3,
+      -379.5
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      67.7,
+      800.0,
+      301.5,
+      92.3,
+      498.5
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      750.0,
+      0.0,
+      150.0,
+      750.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      750.0,
+      0.0,
+      150.0,
+      750.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      400.0,
+      0.0,
+      80.0,
+      400.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      375.0,
+      0.0,
+      75.0,
+      375.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      250.0,
+      0.0,
+      50.0,
+      250.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      60.2,
+      200.0,
+      264.0,
+      -20.2,
+      -64.0
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      150.0,
+      0.0,
+      30.0,
+      150.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      34.2,
+      0.0,
+      134.0,
+      -34.2,
+      -134.0
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2254.45,
+      16800.0,
+      10976.25,
+      1105.55,
+      5823.75
+     ]
+    ]
+   },
+   "2026-06": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1525.9,
+      10890.0,
+      9099.9,
+      289.1,
+      1790.1
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      335.9,
+      2100.0,
+      1959.9,
+      14.1,
+      140.1
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      116.15,
+      1500.0,
+      641.4,
+      133.85,
+      858.6
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      132.9,
+      1260.0,
+      686.4,
+      77.1,
+      573.6
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      87.0,
+      0.0,
+      466.5,
+      -87.0,
+      -466.5
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      71.4,
+      960.0,
+      372.9,
+      88.6,
+      587.1
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      900.0,
+      0.0,
+      150.0,
+      900.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      900.0,
+      0.0,
+      150.0,
+      900.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      480.0,
+      0.0,
+      80.0,
+      480.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      450.0,
+      0.0,
+      75.0,
+      450.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      300.0,
+      0.0,
+      50.0,
+      300.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      63.9,
+      240.0,
+      327.9,
+      -23.9,
+      -87.9
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      180.0,
+      0.0,
+      30.0,
+      180.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      37.9,
+      0.0,
+      171.9,
+      -37.9,
+      -171.9
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2284.05,
+      20160.0,
+      13260.3,
+      1075.95,
+      6899.7
+     ]
+    ]
+   },
+   "2026-07": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1529.6,
+      12705.0,
+      10629.5,
+      285.4,
+      2075.5
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      339.6,
+      2450.0,
+      2299.5,
+      10.4,
+      150.5
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      119.85,
+      1750.0,
+      761.25,
+      130.15,
+      988.75
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      140.3,
+      1470.0,
+      826.7,
+      69.7,
+      643.3
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      90.7,
+      0.0,
+      557.2,
+      -90.7,
+      -557.2
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      75.1,
+      1120.0,
+      448.0,
+      84.9,
+      672.0
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      1050.0,
+      0.0,
+      150.0,
+      1050.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      1050.0,
+      0.0,
+      150.0,
+      1050.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      560.0,
+      0.0,
+      80.0,
+      560.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      525.0,
+      0.0,
+      75.0,
+      525.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      350.0,
+      0.0,
+      50.0,
+      350.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      67.6,
+      280.0,
+      395.5,
+      -27.6,
+      -115.5
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      210.0,
+      0.0,
+      30.0,
+      210.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      41.6,
+      0.0,
+      213.5,
+      -41.6,
+      -213.5
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2313.65,
+      23520.0,
+      15573.95,
+      1046.35,
+      7946.05
+     ]
+    ]
+   },
+   "2026-09": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1533.3,
+      16335.0,
+      12162.8,
+      281.7,
+      4172.2
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      343.3,
+      3150.0,
+      2642.8,
+      6.7,
+      507.2
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      123.55,
+      2250.0,
+      884.8,
+      126.45,
+      1365.2
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      147.7,
+      1890.0,
+      974.4,
+      62.3,
+      915.6
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      94.4,
+      0.0,
+      651.6,
+      -94.4,
+      -651.6
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      78.8,
+      1440.0,
+      526.8,
+      81.2,
+      913.2
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      1350.0,
+      0.0,
+      150.0,
+      1350.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      1350.0,
+      0.0,
+      150.0,
+      1350.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      720.0,
+      0.0,
+      80.0,
+      720.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      675.0,
+      0.0,
+      75.0,
+      675.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      450.0,
+      0.0,
+      50.0,
+      450.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      71.3,
+      360.0,
+      466.8,
+      -31.3,
+      -106.8
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      270.0,
+      0.0,
+      30.0,
+      270.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      45.3,
+      0.0,
+      258.8,
+      -45.3,
+      -258.8
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2343.25,
+      30240.0,
+      17917.2,
+      1016.75,
+      12322.8
+     ]
+    ]
+   },
+   "2026-10": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1537.0,
+      18150.0,
+      13699.8,
+      278.0,
+      4450.2
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      347.0,
+      3500.0,
+      2989.8,
+      3.0,
+      510.2
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      127.25,
+      2500.0,
+      1012.05,
+      122.75,
+      1487.95
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      155.1,
+      2100.0,
+      1129.5,
+      54.9,
+      970.5
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      98.1,
+      0.0,
+      749.7,
+      -98.1,
+      -749.7
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      82.5,
+      1600.0,
+      609.3,
+      77.5,
+      990.7
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      1500.0,
+      0.0,
+      150.0,
+      1500.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      1500.0,
+      0.0,
+      150.0,
+      1500.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      800.0,
+      0.0,
+      80.0,
+      800.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      750.0,
+      0.0,
+      75.0,
+      750.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      500.0,
+      0.0,
+      50.0,
+      500.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      75.0,
+      400.0,
+      541.8,
+      -35.0,
+      -141.8
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      300.0,
+      0.0,
+      30.0,
+      300.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      49.0,
+      0.0,
+      307.8,
+      -49.0,
+      -307.8
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2372.85,
+      33600.0,
+      20290.05,
+      987.15,
+      13309.95
+     ]
+    ]
+   },
+   "2026-11": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1540.7,
+      19965.0,
+      15240.5,
+      274.3,
+      4724.5
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      350.7,
+      3850.0,
+      3340.5,
+      -0.7,
+      509.5
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      130.95,
+      2750.0,
+      1143.0,
+      119.05,
+      1607.0
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      162.5,
+      2310.0,
+      1292.0,
+      47.5,
+      1018.0
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      101.8,
+      0.0,
+      851.5,
+      -101.8,
+      -851.5
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      86.2,
+      1760.0,
+      695.5,
+      73.8,
+      1064.5
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      1650.0,
+      0.0,
+      150.0,
+      1650.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      1650.0,
+      0.0,
+      150.0,
+      1650.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      880.0,
+      0.0,
+      80.0,
+      880.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      825.0,
+      0.0,
+      75.0,
+      825.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      550.0,
+      0.0,
+      50.0,
+      550.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      78.7,
+      440.0,
+      620.5,
+      -38.7,
+      -180.5
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      330.0,
+      0.0,
+      30.0,
+      330.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      52.7,
+      0.0,
+      360.5,
+      -52.7,
+      -360.5
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2402.45,
+      36960.0,
+      22692.5,
+      957.55,
+      14267.5
+     ]
+    ]
+   },
+   "2026-12": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Renter's insurance",
+      1815.0,
+      1544.4,
+      21780.0,
+      16784.9,
+      270.6,
+      4995.1
+     ],
+     [
+      "groceries",
+      "Groceries",
+      350.0,
+      354.4,
+      4200.0,
+      3694.9,
+      -4.4,
+      505.1
+     ],
+     [
+      "dining",
+      "Dining out, takeout & coffee",
+      250.0,
+      134.65,
+      3000.0,
+      1277.65,
+      115.35,
+      1722.35
+     ],
+     [
+      "utilities",
+      "Electric, Gas / heat, Internet, Phone",
+      210.0,
+      169.9,
+      2520.0,
+      1461.9,
+      40.1,
+      1058.1
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      105.5,
+      0.0,
+      957.0,
+      -105.5,
+      -957.0
+     ],
+     [
+      "shopping",
+      "Household & personal care, Clothing, Gifts & donations",
+      160.0,
+      89.9,
+      1920.0,
+      785.4,
+      70.1,
+      1134.6
+     ],
+     [
+      "going out",
+      "Entertainment & social",
+      150.0,
+      0.0,
+      1800.0,
+      0.0,
+      150.0,
+      1800.0
+     ],
+     [
+      "travel",
+      "Travel",
+      150.0,
+      0.0,
+      1800.0,
+      0.0,
+      150.0,
+      1800.0
+     ],
+     [
+      "health",
+      "Out-of-pocket medical / pharmacy, Gym / fitness",
+      80.0,
+      0.0,
+      960.0,
+      0.0,
+      80.0,
+      960.0
+     ],
+     [
+      "uncategorized",
+      "Miscellaneous buffer",
+      75.0,
+      0.0,
+      900.0,
+      0.0,
+      75.0,
+      900.0
+     ],
+     [
+      "hobbies",
+      "Hobbies",
+      50.0,
+      0.0,
+      600.0,
+      0.0,
+      50.0,
+      600.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Rideshare / Divvy (non-commute), Employer commuter benefit",
+      40.0,
+      82.4,
+      480.0,
+      702.9,
+      -42.4,
+      -222.9
+     ],
+     [
+      "subscriptions",
+      "Subscriptions & streaming",
+      30.0,
+      0.0,
+      360.0,
+      0.0,
+      30.0,
+      360.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      56.4,
+      0.0,
+      416.9,
+      -56.4,
+      -416.9
+     ],
+     [
+      "Total",
+      "",
+      3360.0,
+      2432.05,
+      40320.0,
+      25124.55,
+      927.95,
+      15195.45
+     ]
+    ]
+   }
+  }
+ },
+ "tests": {
+  "line_items": {
+   "columns": [
+    "group",
+    "item",
+    "class",
+    "monthly",
+    "calculated",
+    "category",
+    "note",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Taxes",
+     "Federal income tax",
+     "Necessary",
+     416.6666666666667,
+     true,
+     null,
+     "",
+     5000.0,
+     0.08333333333333334
+    ],
+    [
+     "Taxes",
+     "Social Security",
+     "Necessary",
+     288.3,
+     true,
+     null,
+     "",
+     3459.6000000000004,
+     0.05766
+    ],
+    [
+     "Taxes",
+     "Medicare",
+     "Necessary",
+     67.425,
+     true,
+     null,
+     "",
+     809.0999999999999,
+     0.013484999999999999
+    ],
+    [
+     "Taxes",
+     "Illinois income tax",
+     "Necessary",
+     177.375,
+     true,
+     null,
+     "",
+     2128.5,
+     0.035475
+    ],
+    [
+     "Pre-tax savings",
+     "401(k)",
+     "Necessary",
+     833.3333333333334,
+     true,
+     null,
+     "",
+     10000.0,
+     0.16666666666666669
+    ],
+    [
+     "Pre-tax savings",
+     "HSA",
+     "Necessary",
+     250.0,
+     true,
+     null,
+     "",
+     3000.0,
+     0.05
+    ],
+    [
+     "After-tax savings",
+     "Roth IRA",
+     "Necessary",
+     500.0,
+     true,
+     null,
+     "",
+     6000.0,
+     0.1
+    ],
+    [
+     "Health",
+     "HDHP premium",
+     "Necessary",
+     100.0,
+     true,
+     null,
+     "",
+     1200.0,
+     0.02
+    ],
+    [
+     "Housing",
+     "Rent",
+     "Necessary",
+     1500.0,
+     false,
+     "housing",
+     "",
+     18000.0,
+     0.3
+    ],
+    [
+     "Transportation",
+     "CTA 30-day pass",
+     "Necessary",
+     75.0,
+     false,
+     "transit",
+     "",
+     900.0,
+     0.015
+    ],
+    [
+     "Transportation",
+     "Employer commuter benefit",
+     "Necessary",
+     -50.0,
+     true,
+     "transit",
+     "",
+     -600.0,
+     -0.01
+    ],
+    [
+     "Food",
+     "Dining out",
+     "Discretionary",
+     200.0,
+     false,
+     null,
+     "",
+     2400.0,
+     0.04
+    ],
+    [
+     "Surplus",
+     "Unallocated",
+     "Surplus",
+     641.8999999999996,
+     true,
+     null,
+     "",
+     7702.799999999996,
+     0.12837999999999994
+    ]
+   ]
+  },
+  "summary_by_class": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Gross income",
+     5000.0,
+     60000.0,
+     1.0
+    ],
+    [
+     "Necessary (taxes, savings, essentials)",
+     4158.1,
+     49897.200000000004,
+     0.83162
+    ],
+    [
+     "Discretionary",
+     200.0,
+     2400.0,
+     0.04
+    ],
+    [
+     "Surplus → taxable brokerage",
+     641.8999999999996,
+     7702.799999999996,
+     0.12837999999999994
+    ],
+    [
+     "Total allocated (equals gross)",
+     5000.0,
+     60000.0,
+     1.0
+    ]
+   ]
+  },
+  "pay_and_saving": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Paycheck take-home (after taxes and pre-tax deductions)",
+     2866.9,
+     34402.8,
+     0.57338
+    ],
+    [
+     "Your saving (401(k), HSA, Roth IRA and surplus)",
+     2225.233333333333,
+     26702.799999999996,
+     0.44504666666666665
+    ],
+    [
+     "Employer contributions (401(k) match and HSA)",
+     233.33333333333334,
+     2800.0,
+     0.04666666666666667
+    ],
+    [
+     "Total saving, with employer contributions",
+     2458.5666666666666,
+     29502.8,
+     0.49171333333333334
+    ],
+    [
+     "Employer commuter benefit (tax-free, on top of gross)",
+     50.0,
+     600.0,
+     0.01
+    ]
+   ]
+  },
+  "summary_by_group": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Taxes",
+     949.7666666666667,
+     11397.2,
+     0.18995333333333334
+    ],
+    [
+     "Pre-tax savings",
+     1083.3333333333335,
+     13000.000000000002,
+     0.2166666666666667
+    ],
+    [
+     "After-tax savings",
+     500.0,
+     6000.0,
+     0.1
+    ],
+    [
+     "Health",
+     100.0,
+     1200.0,
+     0.02
+    ],
+    [
+     "Housing",
+     1500.0,
+     18000.0,
+     0.3
+    ],
+    [
+     "Transportation",
+     25.0,
+     300.0,
+     0.005
+    ],
+    [
+     "Food",
+     200.0,
+     2400.0,
+     0.04
+    ],
+    [
+     "Surplus",
+     641.8999999999996,
+     7702.799999999996,
+     0.12837999999999994
+    ],
+    [
+     "Total",
+     5000.0,
+     60000.0,
+     1.0
+    ]
+   ]
+  },
+  "tax_calculation": {
+   "gross_salary": 60000,
+   "retirement_401k": 10000,
+   "hsa_payroll": 3000,
+   "hdhp_premium": 1200,
+   "taxable_wages": 45800,
+   "federal_taxable_income": 30000,
+   "federal_income_tax": 5000.0,
+   "fica_wages": 55800,
+   "social_security": 3459.6,
+   "medicare": 809.1,
+   "illinois_taxable_income": 43000,
+   "illinois_income_tax": 2128.5,
+   "total_taxes": 11397.2,
+   "effective_tax_rate": 0.18995333333333334,
+   "take_home": 34402.8,
+   "employer_match": 1800.0,
+   "employer_hsa": 1000
+  },
+  "budget_by_category": {
+   "columns": [
+    "category",
+    "monthly",
+    "lines"
+   ],
+   "rows": [
+    [
+     "housing",
+     1500.0,
+     "Rent"
+    ],
+    [
+     "transit",
+     25.0,
+     "CTA 30-day pass, Employer commuter benefit"
+    ]
+   ]
+  },
+  "budget_vs_actual": {
+   "2025-11": {
+    "first": "2025-11",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1500.0,
+      1500.0,
+      1500.0,
+      0.0,
+      0.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      38.0,
+      25.0,
+      38.0,
+      -13.0,
+      -13.0
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      310.0,
+      0.0,
+      310.0,
+      -310.0,
+      -310.0
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      90.25,
+      0.0,
+      90.25,
+      -90.25,
+      -90.25
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      12.0,
+      0.0,
+      12.0,
+      -12.0,
+      -12.0
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      81.1,
+      0.0,
+      81.1,
+      -81.1,
+      -81.1
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      61.1,
+      0.0,
+      61.1,
+      -61.1,
+      -61.1
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      45.5,
+      0.0,
+      45.5,
+      -45.5,
+      -45.5
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2076.85,
+      1525.0,
+      2076.85,
+      -551.85,
+      -551.85
+     ]
+    ]
+   },
+   "2025-12": {
+    "first": "2025-11",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1503.7,
+      3000.0,
+      3003.7,
+      -3.7,
+      -3.7
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      41.7,
+      50.0,
+      79.7,
+      -16.7,
+      -29.7
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      313.7,
+      0.0,
+      623.7,
+      -313.7,
+      -623.7
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      93.95,
+      0.0,
+      184.2,
+      -93.95,
+      -184.2
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      15.7,
+      0.0,
+      27.7,
+      -15.7,
+      -27.7
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      88.5,
+      0.0,
+      169.6,
+      -88.5,
+      -169.6
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      64.8,
+      0.0,
+      125.9,
+      -64.8,
+      -125.9
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      49.2,
+      0.0,
+      94.7,
+      -49.2,
+      -94.7
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2106.45,
+      3050.0,
+      4183.3,
+      -581.45,
+      -1133.3
+     ]
+    ]
+   },
+   "2026-01": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1507.4,
+      1500.0,
+      1507.4,
+      -7.4,
+      -7.4
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      45.4,
+      25.0,
+      45.4,
+      -20.4,
+      -20.4
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      317.4,
+      0.0,
+      317.4,
+      -317.4,
+      -317.4
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      97.65,
+      0.0,
+      97.65,
+      -97.65,
+      -97.65
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      19.4,
+      0.0,
+      19.4,
+      -19.4,
+      -19.4
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      95.9,
+      0.0,
+      95.9,
+      -95.9,
+      -95.9
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      68.5,
+      0.0,
+      68.5,
+      -68.5,
+      -68.5
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      52.9,
+      0.0,
+      52.9,
+      -52.9,
+      -52.9
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2136.05,
+      1525.0,
+      2136.05,
+      -611.05,
+      -611.05
+     ]
+    ]
+   },
+   "2026-02": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1511.1,
+      3000.0,
+      3018.5,
+      -11.1,
+      -18.5
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      49.1,
+      50.0,
+      94.5,
+      -24.1,
+      -44.5
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      321.1,
+      0.0,
+      638.5,
+      -321.1,
+      -638.5
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      101.35,
+      0.0,
+      199.0,
+      -101.35,
+      -199.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      23.1,
+      0.0,
+      42.5,
+      -23.1,
+      -42.5
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      103.3,
+      0.0,
+      199.2,
+      -103.3,
+      -199.2
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      72.2,
+      0.0,
+      140.7,
+      -72.2,
+      -140.7
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      56.6,
+      0.0,
+      109.5,
+      -56.6,
+      -109.5
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2165.65,
+      3050.0,
+      4301.7,
+      -640.65,
+      -1251.7
+     ]
+    ]
+   },
+   "2026-03": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1514.8,
+      4500.0,
+      4533.3,
+      -14.8,
+      -33.3
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      52.8,
+      75.0,
+      147.3,
+      -27.8,
+      -72.3
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      324.8,
+      0.0,
+      963.3,
+      -324.8,
+      -963.3
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      105.05,
+      0.0,
+      304.05,
+      -105.05,
+      -304.05
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      26.8,
+      0.0,
+      69.3,
+      -26.8,
+      -69.3
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      110.7,
+      0.0,
+      309.9,
+      -110.7,
+      -309.9
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      75.9,
+      0.0,
+      216.6,
+      -75.9,
+      -216.6
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      60.3,
+      0.0,
+      169.8,
+      -60.3,
+      -169.8
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2195.25,
+      4575.0,
+      6496.95,
+      -670.25,
+      -1921.95
+     ]
+    ]
+   },
+   "2026-04": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1518.5,
+      6000.0,
+      6051.8,
+      -18.5,
+      -51.8
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      56.5,
+      100.0,
+      203.8,
+      -31.5,
+      -103.8
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      328.5,
+      0.0,
+      1291.8,
+      -328.5,
+      -1291.8
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      108.75,
+      0.0,
+      412.8,
+      -108.75,
+      -412.8
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      30.5,
+      0.0,
+      99.8,
+      -30.5,
+      -99.8
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      118.1,
+      0.0,
+      428.0,
+      -118.1,
+      -428.0
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      79.6,
+      0.0,
+      296.2,
+      -79.6,
+      -296.2
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      64.0,
+      0.0,
+      233.8,
+      -64.0,
+      -233.8
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2224.85,
+      6100.0,
+      8721.8,
+      -699.85,
+      -2621.8
+     ]
+    ]
+   },
+   "2026-05": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1522.2,
+      7500.0,
+      7574.0,
+      -22.2,
+      -74.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      60.2,
+      125.0,
+      264.0,
+      -35.2,
+      -139.0
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      332.2,
+      0.0,
+      1624.0,
+      -332.2,
+      -1624.0
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      112.45,
+      0.0,
+      525.25,
+      -112.45,
+      -525.25
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      34.2,
+      0.0,
+      134.0,
+      -34.2,
+      -134.0
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      125.5,
+      0.0,
+      553.5,
+      -125.5,
+      -553.5
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      83.3,
+      0.0,
+      379.5,
+      -83.3,
+      -379.5
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      67.7,
+      0.0,
+      301.5,
+      -67.7,
+      -301.5
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2254.45,
+      7625.0,
+      10976.25,
+      -729.45,
+      -3351.25
+     ]
+    ]
+   },
+   "2026-06": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1525.9,
+      9000.0,
+      9099.9,
+      -25.9,
+      -99.9
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      63.9,
+      150.0,
+      327.9,
+      -38.9,
+      -177.9
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      335.9,
+      0.0,
+      1959.9,
+      -335.9,
+      -1959.9
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      116.15,
+      0.0,
+      641.4,
+      -116.15,
+      -641.4
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      37.9,
+      0.0,
+      171.9,
+      -37.9,
+      -171.9
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      132.9,
+      0.0,
+      686.4,
+      -132.9,
+      -686.4
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      87.0,
+      0.0,
+      466.5,
+      -87.0,
+      -466.5
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      71.4,
+      0.0,
+      372.9,
+      -71.4,
+      -372.9
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2284.05,
+      9150.0,
+      13260.3,
+      -759.05,
+      -4110.3
+     ]
+    ]
+   },
+   "2026-07": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1529.6,
+      10500.0,
+      10629.5,
+      -29.6,
+      -129.5
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      67.6,
+      175.0,
+      395.5,
+      -42.6,
+      -220.5
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      339.6,
+      0.0,
+      2299.5,
+      -339.6,
+      -2299.5
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      119.85,
+      0.0,
+      761.25,
+      -119.85,
+      -761.25
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      41.6,
+      0.0,
+      213.5,
+      -41.6,
+      -213.5
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      140.3,
+      0.0,
+      826.7,
+      -140.3,
+      -826.7
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      90.7,
+      0.0,
+      557.2,
+      -90.7,
+      -557.2
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      75.1,
+      0.0,
+      448.0,
+      -75.1,
+      -448.0
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2313.65,
+      10675.0,
+      15573.95,
+      -788.65,
+      -4898.95
+     ]
+    ]
+   },
+   "2026-09": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1533.3,
+      13500.0,
+      12162.8,
+      -33.3,
+      1337.2
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      71.3,
+      225.0,
+      466.8,
+      -46.3,
+      -241.8
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      343.3,
+      0.0,
+      2642.8,
+      -343.3,
+      -2642.8
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      123.55,
+      0.0,
+      884.8,
+      -123.55,
+      -884.8
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      45.3,
+      0.0,
+      258.8,
+      -45.3,
+      -258.8
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      147.7,
+      0.0,
+      974.4,
+      -147.7,
+      -974.4
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      94.4,
+      0.0,
+      651.6,
+      -94.4,
+      -651.6
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      78.8,
+      0.0,
+      526.8,
+      -78.8,
+      -526.8
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2343.25,
+      13725.0,
+      17917.2,
+      -818.25,
+      -4192.2
+     ]
+    ]
+   },
+   "2026-10": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1537.0,
+      15000.0,
+      13699.8,
+      -37.0,
+      1300.2
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      75.0,
+      250.0,
+      541.8,
+      -50.0,
+      -291.8
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      347.0,
+      0.0,
+      2989.8,
+      -347.0,
+      -2989.8
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      127.25,
+      0.0,
+      1012.05,
+      -127.25,
+      -1012.05
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      49.0,
+      0.0,
+      307.8,
+      -49.0,
+      -307.8
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      155.1,
+      0.0,
+      1129.5,
+      -155.1,
+      -1129.5
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      98.1,
+      0.0,
+      749.7,
+      -98.1,
+      -749.7
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      82.5,
+      0.0,
+      609.3,
+      -82.5,
+      -609.3
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2372.85,
+      15250.0,
+      20290.05,
+      -847.85,
+      -5040.05
+     ]
+    ]
+   },
+   "2026-11": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1540.7,
+      16500.0,
+      15240.5,
+      -40.7,
+      1259.5
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      78.7,
+      275.0,
+      620.5,
+      -53.7,
+      -345.5
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      350.7,
+      0.0,
+      3340.5,
+      -350.7,
+      -3340.5
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      130.95,
+      0.0,
+      1143.0,
+      -130.95,
+      -1143.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      52.7,
+      0.0,
+      360.5,
+      -52.7,
+      -360.5
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      162.5,
+      0.0,
+      1292.0,
+      -162.5,
+      -1292.0
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      101.8,
+      0.0,
+      851.5,
+      -101.8,
+      -851.5
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      86.2,
+      0.0,
+      695.5,
+      -86.2,
+      -695.5
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2402.45,
+      16775.0,
+      22692.5,
+      -877.45,
+      -5917.5
+     ]
+    ]
+   },
+   "2026-12": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent",
+      1500.0,
+      1544.4,
+      18000.0,
+      16784.9,
+      -44.4,
+      1215.1
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      82.4,
+      300.0,
+      702.9,
+      -57.4,
+      -402.9
+     ],
+     [
+      "groceries",
+      "(no budget line)",
+      0.0,
+      354.4,
+      0.0,
+      3694.9,
+      -354.4,
+      -3694.9
+     ],
+     [
+      "dining",
+      "(no budget line)",
+      0.0,
+      134.65,
+      0.0,
+      1277.65,
+      -134.65,
+      -1277.65
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      56.4,
+      0.0,
+      416.9,
+      -56.4,
+      -416.9
+     ],
+     [
+      "utilities",
+      "(no budget line)",
+      0.0,
+      169.9,
+      0.0,
+      1461.9,
+      -169.9,
+      -1461.9
+     ],
+     [
+      "utilities/electric",
+      "",
+      0.0,
+      105.5,
+      0.0,
+      957.0,
+      -105.5,
+      -957.0
+     ],
+     [
+      "shopping",
+      "(no budget line)",
+      0.0,
+      89.9,
+      0.0,
+      785.4,
+      -89.9,
+      -785.4
+     ],
+     [
+      "Total",
+      "",
+      1525.0,
+      2432.05,
+      18300.0,
+      25124.55,
+      -907.05,
+      -6824.55
+     ]
+    ]
+   }
+  }
+ },
+ "tests_fuller": {
+  "line_items": {
+   "columns": [
+    "group",
+    "item",
+    "class",
+    "monthly",
+    "calculated",
+    "category",
+    "note",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Taxes",
+     "Federal income tax",
+     "Necessary",
+     416.6666666666667,
+     true,
+     null,
+     "",
+     5000.0,
+     0.08333333333333334
+    ],
+    [
+     "Taxes",
+     "Social Security",
+     "Necessary",
+     288.3,
+     true,
+     null,
+     "",
+     3459.6000000000004,
+     0.05766
+    ],
+    [
+     "Taxes",
+     "Medicare",
+     "Necessary",
+     67.425,
+     true,
+     null,
+     "",
+     809.0999999999999,
+     0.013484999999999999
+    ],
+    [
+     "Taxes",
+     "Illinois income tax",
+     "Necessary",
+     177.375,
+     true,
+     null,
+     "",
+     2128.5,
+     0.035475
+    ],
+    [
+     "Pre-tax savings",
+     "401(k)",
+     "Necessary",
+     833.3333333333334,
+     true,
+     null,
+     "",
+     10000.0,
+     0.16666666666666669
+    ],
+    [
+     "Pre-tax savings",
+     "HSA",
+     "Necessary",
+     250.0,
+     true,
+     null,
+     "",
+     3000.0,
+     0.05
+    ],
+    [
+     "After-tax savings",
+     "Roth IRA",
+     "Necessary",
+     500.0,
+     true,
+     null,
+     "",
+     6000.0,
+     0.1
+    ],
+    [
+     "Health",
+     "HDHP premium",
+     "Necessary",
+     100.0,
+     true,
+     null,
+     "",
+     1200.0,
+     0.02
+    ],
+    [
+     "Housing",
+     "Rent",
+     "Necessary",
+     1500.0,
+     false,
+     "housing",
+     "",
+     18000.0,
+     0.3
+    ],
+    [
+     "Transportation",
+     "CTA 30-day pass",
+     "Necessary",
+     75.0,
+     false,
+     "transit",
+     "",
+     900.0,
+     0.015
+    ],
+    [
+     "Transportation",
+     "Employer commuter benefit",
+     "Necessary",
+     -50.0,
+     true,
+     "transit",
+     "",
+     -600.0,
+     -0.01
+    ],
+    [
+     "Food",
+     "Dining out",
+     "Discretionary",
+     200.0,
+     false,
+     null,
+     "",
+     2400.0,
+     0.04
+    ],
+    [
+     "Food",
+     "Groceries",
+     "Necessary",
+     300.0,
+     false,
+     "groceries",
+     "",
+     3600.0,
+     0.06
+    ],
+    [
+     "Food",
+     "Bagel runs",
+     "Discretionary",
+     40.0,
+     false,
+     "dining",
+     "",
+     480.0,
+     0.008
+    ],
+    [
+     "Housing",
+     "Storage unit",
+     "Necessary",
+     60.0,
+     false,
+     "housing",
+     "",
+     720.0,
+     0.012
+    ],
+    [
+     "Housing",
+     "Rent buffer",
+     "Necessary",
+     20.0,
+     false,
+     null,
+     "",
+     240.0,
+     0.004
+    ],
+    [
+     "Home",
+     "Power",
+     "Necessary",
+     100.5,
+     false,
+     "utilities/electric",
+     "",
+     1206.0,
+     0.0201
+    ],
+    [
+     "Lifestyle",
+     "Gifts",
+     "Discretionary",
+     33.33,
+     false,
+     "shopping",
+     "",
+     399.96,
+     0.006666
+    ],
+    [
+     "Surplus",
+     "Unallocated",
+     "Surplus",
+     88.06999999999971,
+     true,
+     null,
+     "",
+     1056.8399999999965,
+     0.017613999999999942
+    ]
+   ]
+  },
+  "summary_by_class": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Gross income",
+     5000.0,
+     60000.0,
+     1.0
+    ],
+    [
+     "Necessary (taxes, savings, essentials)",
+     4638.6,
+     55663.200000000004,
+     0.9277200000000001
+    ],
+    [
+     "Discretionary",
+     273.33,
+     3279.96,
+     0.054666
+    ],
+    [
+     "Surplus → taxable brokerage",
+     88.06999999999971,
+     1056.8399999999965,
+     0.017613999999999942
+    ],
+    [
+     "Total allocated (equals gross)",
+     5000.0,
+     60000.0,
+     1.0
+    ]
+   ]
+  },
+  "pay_and_saving": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Paycheck take-home (after taxes and pre-tax deductions)",
+     2866.9,
+     34402.8,
+     0.57338
+    ],
+    [
+     "Your saving (401(k), HSA, Roth IRA and surplus)",
+     1671.4033333333332,
+     20056.839999999997,
+     0.3342806666666666
+    ],
+    [
+     "Employer contributions (401(k) match and HSA)",
+     233.33333333333334,
+     2800.0,
+     0.04666666666666667
+    ],
+    [
+     "Total saving, with employer contributions",
+     1904.7366666666665,
+     22856.839999999997,
+     0.3809473333333333
+    ],
+    [
+     "Employer commuter benefit (tax-free, on top of gross)",
+     50.0,
+     600.0,
+     0.01
+    ]
+   ]
+  },
+  "summary_by_group": {
+   "columns": [
+    "label",
+    "monthly",
+    "annual",
+    "share"
+   ],
+   "rows": [
+    [
+     "Taxes",
+     949.7666666666667,
+     11397.2,
+     0.18995333333333334
+    ],
+    [
+     "Pre-tax savings",
+     1083.3333333333335,
+     13000.000000000002,
+     0.2166666666666667
+    ],
+    [
+     "After-tax savings",
+     500.0,
+     6000.0,
+     0.1
+    ],
+    [
+     "Health",
+     100.0,
+     1200.0,
+     0.02
+    ],
+    [
+     "Housing",
+     1580.0,
+     18960.0,
+     0.316
+    ],
+    [
+     "Transportation",
+     25.0,
+     300.0,
+     0.005
+    ],
+    [
+     "Food",
+     540.0,
+     6480.0,
+     0.108
+    ],
+    [
+     "Home",
+     100.5,
+     1206.0,
+     0.0201
+    ],
+    [
+     "Lifestyle",
+     33.33,
+     399.96,
+     0.006666
+    ],
+    [
+     "Surplus",
+     88.06999999999971,
+     1056.8399999999965,
+     0.017613999999999942
+    ],
+    [
+     "Total",
+     5000.0,
+     60000.0,
+     1.0
+    ]
+   ]
+  },
+  "tax_calculation": {
+   "gross_salary": 60000,
+   "retirement_401k": 10000,
+   "hsa_payroll": 3000,
+   "hdhp_premium": 1200,
+   "taxable_wages": 45800,
+   "federal_taxable_income": 30000,
+   "federal_income_tax": 5000.0,
+   "fica_wages": 55800,
+   "social_security": 3459.6,
+   "medicare": 809.1,
+   "illinois_taxable_income": 43000,
+   "illinois_income_tax": 2128.5,
+   "total_taxes": 11397.2,
+   "effective_tax_rate": 0.18995333333333334,
+   "take_home": 34402.8,
+   "employer_match": 1800.0,
+   "employer_hsa": 1000
+  },
+  "budget_by_category": {
+   "columns": [
+    "category",
+    "monthly",
+    "lines"
+   ],
+   "rows": [
+    [
+     "housing",
+     1560.0,
+     "Rent, Storage unit"
+    ],
+    [
+     "groceries",
+     300.0,
+     "Groceries"
+    ],
+    [
+     "utilities/electric",
+     100.5,
+     "Power"
+    ],
+    [
+     "dining",
+     40.0,
+     "Bagel runs"
+    ],
+    [
+     "shopping",
+     33.33,
+     "Gifts"
+    ],
+    [
+     "transit",
+     25.0,
+     "CTA 30-day pass, Employer commuter benefit"
+    ]
+   ]
+  },
+  "budget_vs_actual": {
+   "2025-11": {
+    "first": "2025-11",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1500.0,
+      1560.0,
+      1500.0,
+      60.0,
+      60.0
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      310.0,
+      300.0,
+      310.0,
+      -10.0,
+      -10.0
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      81.1,
+      100.5,
+      81.1,
+      19.4,
+      19.4
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      61.1,
+      100.5,
+      61.1,
+      39.4,
+      39.4
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      90.25,
+      40.0,
+      90.25,
+      -50.25,
+      -50.25
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      45.5,
+      33.33,
+      45.5,
+      -12.17,
+      -12.17
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      38.0,
+      25.0,
+      38.0,
+      -13.0,
+      -13.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      12.0,
+      0.0,
+      12.0,
+      -12.0,
+      -12.0
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2076.85,
+      2058.83,
+      2076.85,
+      -18.02,
+      -18.02
+     ]
+    ]
+   },
+   "2025-12": {
+    "first": "2025-11",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1503.7,
+      3120.0,
+      3003.7,
+      56.3,
+      116.3
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      313.7,
+      600.0,
+      623.7,
+      -13.7,
+      -23.7
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      88.5,
+      201.0,
+      169.6,
+      12.0,
+      31.4
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      64.8,
+      201.0,
+      125.9,
+      35.7,
+      75.1
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      93.95,
+      80.0,
+      184.2,
+      -53.95,
+      -104.2
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      49.2,
+      66.66,
+      94.7,
+      -15.87,
+      -28.04
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      41.7,
+      50.0,
+      79.7,
+      -16.7,
+      -29.7
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      15.7,
+      0.0,
+      27.7,
+      -15.7,
+      -27.7
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2106.45,
+      4117.66,
+      4183.3,
+      -47.62,
+      -65.64
+     ]
+    ]
+   },
+   "2026-01": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1507.4,
+      1560.0,
+      1507.4,
+      52.6,
+      52.6
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      317.4,
+      300.0,
+      317.4,
+      -17.4,
+      -17.4
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      95.9,
+      100.5,
+      95.9,
+      4.6,
+      4.6
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      68.5,
+      100.5,
+      68.5,
+      32.0,
+      32.0
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      97.65,
+      40.0,
+      97.65,
+      -57.65,
+      -57.65
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      52.9,
+      33.33,
+      52.9,
+      -19.57,
+      -19.57
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      45.4,
+      25.0,
+      45.4,
+      -20.4,
+      -20.4
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      19.4,
+      0.0,
+      19.4,
+      -19.4,
+      -19.4
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2136.05,
+      2058.83,
+      2136.05,
+      -77.22,
+      -77.22
+     ]
+    ]
+   },
+   "2026-02": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1511.1,
+      3120.0,
+      3018.5,
+      48.9,
+      101.5
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      321.1,
+      600.0,
+      638.5,
+      -21.1,
+      -38.5
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      103.3,
+      201.0,
+      199.2,
+      -2.8,
+      1.8
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      72.2,
+      201.0,
+      140.7,
+      28.3,
+      60.3
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      101.35,
+      80.0,
+      199.0,
+      -61.35,
+      -119.0
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      56.6,
+      66.66,
+      109.5,
+      -23.27,
+      -42.84
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      49.1,
+      50.0,
+      94.5,
+      -24.1,
+      -44.5
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      23.1,
+      0.0,
+      42.5,
+      -23.1,
+      -42.5
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2165.65,
+      4117.66,
+      4301.7,
+      -106.82,
+      -184.04
+     ]
+    ]
+   },
+   "2026-03": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1514.8,
+      4680.0,
+      4533.3,
+      45.2,
+      146.7
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      324.8,
+      900.0,
+      963.3,
+      -24.8,
+      -63.3
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      110.7,
+      301.5,
+      309.9,
+      -10.2,
+      -8.4
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      75.9,
+      301.5,
+      216.6,
+      24.6,
+      84.9
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      105.05,
+      120.0,
+      304.05,
+      -65.05,
+      -184.05
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      60.3,
+      99.99,
+      169.8,
+      -26.97,
+      -69.81
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      52.8,
+      75.0,
+      147.3,
+      -27.8,
+      -72.3
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      26.8,
+      0.0,
+      69.3,
+      -26.8,
+      -69.3
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2195.25,
+      6176.49,
+      6496.95,
+      -136.42,
+      -320.46
+     ]
+    ]
+   },
+   "2026-04": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1518.5,
+      6240.0,
+      6051.8,
+      41.5,
+      188.2
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      328.5,
+      1200.0,
+      1291.8,
+      -28.5,
+      -91.8
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      118.1,
+      402.0,
+      428.0,
+      -17.6,
+      -26.0
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      79.6,
+      402.0,
+      296.2,
+      20.9,
+      105.8
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      108.75,
+      160.0,
+      412.8,
+      -68.75,
+      -252.8
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      64.0,
+      133.32,
+      233.8,
+      -30.67,
+      -100.48
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      56.5,
+      100.0,
+      203.8,
+      -31.5,
+      -103.8
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      30.5,
+      0.0,
+      99.8,
+      -30.5,
+      -99.8
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2224.85,
+      8235.32,
+      8721.8,
+      -166.02,
+      -486.48
+     ]
+    ]
+   },
+   "2026-05": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1522.2,
+      7800.0,
+      7574.0,
+      37.8,
+      226.0
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      332.2,
+      1500.0,
+      1624.0,
+      -32.2,
+      -124.0
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      125.5,
+      502.5,
+      553.5,
+      -25.0,
+      -51.0
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      83.3,
+      502.5,
+      379.5,
+      17.2,
+      123.0
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      112.45,
+      200.0,
+      525.25,
+      -72.45,
+      -325.25
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      67.7,
+      166.65,
+      301.5,
+      -34.37,
+      -134.85
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      60.2,
+      125.0,
+      264.0,
+      -35.2,
+      -139.0
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      34.2,
+      0.0,
+      134.0,
+      -34.2,
+      -134.0
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2254.45,
+      10294.15,
+      10976.25,
+      -195.62,
+      -682.1
+     ]
+    ]
+   },
+   "2026-06": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1525.9,
+      9360.0,
+      9099.9,
+      34.1,
+      260.1
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      335.9,
+      1800.0,
+      1959.9,
+      -35.9,
+      -159.9
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      132.9,
+      603.0,
+      686.4,
+      -32.4,
+      -83.4
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      87.0,
+      603.0,
+      466.5,
+      13.5,
+      136.5
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      116.15,
+      240.0,
+      641.4,
+      -76.15,
+      -401.4
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      71.4,
+      199.98,
+      372.9,
+      -38.07,
+      -172.92
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      63.9,
+      150.0,
+      327.9,
+      -38.9,
+      -177.9
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      37.9,
+      0.0,
+      171.9,
+      -37.9,
+      -171.9
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2284.05,
+      12352.98,
+      13260.3,
+      -225.22,
+      -907.32
+     ]
+    ]
+   },
+   "2026-07": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1529.6,
+      10920.0,
+      10629.5,
+      30.4,
+      290.5
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      339.6,
+      2100.0,
+      2299.5,
+      -39.6,
+      -199.5
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      140.3,
+      703.5,
+      826.7,
+      -39.8,
+      -123.2
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      90.7,
+      703.5,
+      557.2,
+      9.8,
+      146.3
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      119.85,
+      280.0,
+      761.25,
+      -79.85,
+      -481.25
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      75.1,
+      233.31,
+      448.0,
+      -41.77,
+      -214.69
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      67.6,
+      175.0,
+      395.5,
+      -42.6,
+      -220.5
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      41.6,
+      0.0,
+      213.5,
+      -41.6,
+      -213.5
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2313.65,
+      14411.81,
+      15573.95,
+      -254.82,
+      -1162.14
+     ]
+    ]
+   },
+   "2026-09": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1533.3,
+      14040.0,
+      12162.8,
+      26.7,
+      1877.2
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      343.3,
+      2700.0,
+      2642.8,
+      -43.3,
+      57.2
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      147.7,
+      904.5,
+      974.4,
+      -47.2,
+      -69.9
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      94.4,
+      904.5,
+      651.6,
+      6.1,
+      252.9
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      123.55,
+      360.0,
+      884.8,
+      -83.55,
+      -524.8
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      78.8,
+      299.97,
+      526.8,
+      -45.47,
+      -226.83
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      71.3,
+      225.0,
+      466.8,
+      -46.3,
+      -241.8
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      45.3,
+      0.0,
+      258.8,
+      -45.3,
+      -258.8
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2343.25,
+      18529.47,
+      17917.2,
+      -284.42,
+      612.27
+     ]
+    ]
+   },
+   "2026-10": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1537.0,
+      15600.0,
+      13699.8,
+      23.0,
+      1900.2
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      347.0,
+      3000.0,
+      2989.8,
+      -47.0,
+      10.2
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      155.1,
+      1005.0,
+      1129.5,
+      -54.6,
+      -124.5
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      98.1,
+      1005.0,
+      749.7,
+      2.4,
+      255.3
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      127.25,
+      400.0,
+      1012.05,
+      -87.25,
+      -612.05
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      82.5,
+      333.3,
+      609.3,
+      -49.17,
+      -276.0
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      75.0,
+      250.0,
+      541.8,
+      -50.0,
+      -291.8
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      49.0,
+      0.0,
+      307.8,
+      -49.0,
+      -307.8
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2372.85,
+      20588.3,
+      20290.05,
+      -314.02,
+      298.25
+     ]
+    ]
+   },
+   "2026-11": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1540.7,
+      17160.0,
+      15240.5,
+      19.3,
+      1919.5
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      350.7,
+      3300.0,
+      3340.5,
+      -50.7,
+      -40.5
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      162.5,
+      1105.5,
+      1292.0,
+      -62.0,
+      -186.5
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      101.8,
+      1105.5,
+      851.5,
+      -1.3,
+      254.0
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      130.95,
+      440.0,
+      1143.0,
+      -90.95,
+      -703.0
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      86.2,
+      366.63,
+      695.5,
+      -52.87,
+      -328.87
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      78.7,
+      275.0,
+      620.5,
+      -53.7,
+      -345.5
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      52.7,
+      0.0,
+      360.5,
+      -52.7,
+      -360.5
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2402.45,
+      22647.13,
+      22692.5,
+      -343.62,
+      -45.37
+     ]
+    ]
+   },
+   "2026-12": {
+    "first": "2026-01",
+    "columns": [
+     "category",
+     "lines",
+     "budget",
+     "spent",
+     "ytd_budget",
+     "ytd_spent",
+     "difference",
+     "ytd_difference"
+    ],
+    "rows": [
+     [
+      "housing",
+      "Rent, Storage unit",
+      1560.0,
+      1544.4,
+      18720.0,
+      16784.9,
+      15.6,
+      1935.1
+     ],
+     [
+      "groceries",
+      "Groceries",
+      300.0,
+      354.4,
+      3600.0,
+      3694.9,
+      -54.4,
+      -94.9
+     ],
+     [
+      "utilities",
+      "Power",
+      100.5,
+      169.9,
+      1206.0,
+      1461.9,
+      -69.4,
+      -255.9
+     ],
+     [
+      "utilities/electric",
+      "Power",
+      100.5,
+      105.5,
+      1206.0,
+      957.0,
+      -5.0,
+      249.0
+     ],
+     [
+      "dining",
+      "Bagel runs",
+      40.0,
+      134.65,
+      480.0,
+      1277.65,
+      -94.65,
+      -797.65
+     ],
+     [
+      "shopping",
+      "Gifts",
+      33.33,
+      89.9,
+      399.96,
+      785.4,
+      -56.57,
+      -385.44
+     ],
+     [
+      "transit",
+      "CTA 30-day pass, Employer commuter benefit",
+      25.0,
+      82.4,
+      300.0,
+      702.9,
+      -57.4,
+      -402.9
+     ],
+     [
+      "gas",
+      "(no budget line)",
+      0.0,
+      56.4,
+      0.0,
+      416.9,
+      -56.4,
+      -416.9
+     ],
+     [
+      "Total",
+      "",
+      2058.83,
+      2432.05,
+      24705.96,
+      25124.55,
+      -373.22,
+      -418.59
+     ]
+    ]
+   }
+  }
+ }
+}

@@ -134,6 +134,8 @@ INBOX_SETTLE_SECONDS = 5
 # A lock older than this was left by an import that died; it is taken over.
 INBOX_LOCK_SECONDS = 600
 LOCK_NAME = ".importing"
+# A takeover guard older than this was left by a session that died mid-takeover; it is cleared.
+TAKEOVER_GUARD_SECONDS = 30
 HELD = "held"  # files the page couldn't import by itself, each with <name>.why.txt beside it
 
 
@@ -192,40 +194,84 @@ def free_name(folder: Path, name: str) -> Path:
     return target
 
 
+def create_lock(lock: Path) -> str | None:
+    """Create the lock with O_EXCL, so only one session can, and return the token it holds (a time
+    and a random id), or None when a lock is already there."""
+    try:
+        handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return None
+    written = f"{datetime.now().astimezone().isoformat(timespec='seconds')} {uuid.uuid4().hex}"
+    try:
+        os.write(handle, written.encode())
+    finally:
+        os.close(handle)
+    return written
+
+
+def take_over_stale(lock: Path, moment: float) -> str | None:
+    """Take over a lock seen to be stale: return the new lock's token, or None when another session
+    is doing it or the lock turns out to be fresh. Takeovers are one at a time: a guard file beside
+    the lock (its name plus .takeover) is created with O_EXCL, and only its holder judges the lock's
+    age again, removes it if still stale, creates its own and lets the guard go. A session that can't
+    get the guard gives up, so no session ever removes a lock a faster one has just made. A guard
+    older than TAKEOVER_GUARD_SECONDS was left by a session that died inside the takeover and is
+    cleared; a rare pair of sessions clearing the same dead guard at once could still both go on."""
+    guard = lock.with_name(lock.name + ".takeover")
+    for _ in range(2):
+        try:
+            os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            try:
+                if time.time() - guard.stat().st_mtime <= TAKEOVER_GUARD_SECONDS:
+                    return None
+                guard.unlink()
+            except FileNotFoundError:
+                pass  # let go just now: try once more
+    else:
+        return None
+    try:
+        try:
+            if moment - lock.stat().st_mtime <= INBOX_LOCK_SECONDS:
+                return None  # a fresh lock, made since it was seen as stale: never touched
+            lock.unlink()
+        except FileNotFoundError:
+            pass  # released or taken over already: the create below decides
+        return create_lock(lock)
+    finally:
+        guard.unlink(missing_ok=True)
+
+
 @contextmanager
 def inbox_lock(inbox: Path, now: float | None = None):
     """Yield True while this import holds the inbox, or False when another does. Created with
     O_EXCL, so two sessions can't both take it. A lock older than INBOX_LOCK_SECONDS, by its
-    file's time (a process id means nothing after a container restart), is taken over. The lock holds
-    a token of its own, and is released only if it still does: one taken over from this session is
-    another's by then, and is left alone."""
+    file's time (a process id means nothing after a container restart), is taken over, one session
+    at a time (see take_over_stale). The lock holds a token of its own, and is released only if it
+    still does: one taken over from this session is another's by then, and is left alone."""
     lock = inbox / LOCK_NAME
     moment = time.time() if now is None else now
-    for _ in range(2):
+    written = create_lock(lock)
+    if written is None:
         try:
-            handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            try:
-                if moment - lock.stat().st_mtime > INBOX_LOCK_SECONDS:
-                    lock.unlink()
-                    continue
-            except FileNotFoundError:
-                continue  # released just now: try again
-            yield False
-            return
-        written = f"{datetime.now().astimezone().isoformat(timespec='seconds')} {uuid.uuid4().hex}"
-        os.write(handle, written.encode())
-        os.close(handle)
-        try:
-            yield True
-        finally:
-            try:
-                if lock.read_text(encoding="utf-8") == written:
-                    lock.unlink(missing_ok=True)
-            except (OSError, ValueError):
-                pass  # left behind, it is taken over once it is INBOX_LOCK_SECONDS old
+            if moment - lock.stat().st_mtime > INBOX_LOCK_SECONDS:
+                written = take_over_stale(lock, moment)
+            else:
+                written = None
+        except FileNotFoundError:
+            written = create_lock(lock)  # released just now: one more try
+    if written is None:
+        yield False
         return
-    yield False
+    try:
+        yield True
+    finally:
+        try:
+            if lock.read_text(encoding="utf-8") == written:
+                lock.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass  # left behind, it is taken over once it is INBOX_LOCK_SECONDS old
 
 
 def why_held(result: dict) -> str:
@@ -1190,24 +1236,43 @@ def budget_text() -> str:
 def save_budget_inputs(changes: dict[str, dict]) -> bool:
     """Write changed inputs ({section: {key: value}}, from budget.changed_inputs) into budget.toml,
     keeping its comments and layout; a first save starts the file from the example. A budget that
-    wouldn't load isn't written. Returns whether anything was."""
+    wouldn't load isn't written, and neither is one whose [[line]], [[adjustment]] and [[class]]
+    tables are mixed. Returns whether anything was."""
     if not changes:
         return False
-    replace_checked(config.BUDGET_PATH, budget.with_inputs(budget_text(), changes), budget.load)
+    text = budget_text()
+    budget.check_tables_together(text)
+    replace_checked(config.BUDGET_PATH, budget.with_inputs(text, changes), budget.load)
     return True
 
 
-def save_budget_lines(lines: list[tuple[int | None, dict]], read: list[dict]) -> bool:
-    """Write the line editor's lines (from budget.edited_lines) into budget.toml, keeping its comments
-    and layout. `read` is the lines the editor showed: if the file's lines have changed since, by
-    hand or from another tab, nothing is written. Returns whether anything was."""
-    if [origin for origin, _ in lines] == list(range(len(read))) and [line for _, line in lines] == read:
+def save_budget(edit: dict, read: dict) -> bool:
+    """Write an edit of the budget (from one of budget's edited_* functions: its lines, adjustments and
+    classes) into budget.toml in one checked write, keeping comments and layout. `read` is the plan
+    the page showed: if the file's lines, adjustments or classes have changed since, by hand or from
+    another tab, nothing is written. Returns whether anything was."""
+    if budget.edit_changes_nothing(edit, read):
         return False
     current = budget.load(config.BUDGET_PATH if config.BUDGET_PATH.exists() else budget.BUDGET_EXAMPLE)
-    if current["line"] != read:
-        raise budget.BudgetError("budget.toml's lines changed after the page showed them, so nothing was saved. "
-                                 "Look them over and make the change again.")
-    replace_checked(config.BUDGET_PATH, budget.with_lines(budget_text(), lines), budget.load)
+    if [current.get(key) for key in ("line", "adjustment", "class")] != [read.get(key) for key in ("line", "adjustment", "class")]:
+        raise budget.BudgetError("budget.toml changed after the page showed it, so nothing was saved. "
+                                 "Look it over and make the change again.")
+    text = budget_text()
+    budget.check_tables_together(text)
+    text = budget.with_lines(text, edit["line"], gather=True)
+    text = budget.with_adjustments(text, edit["adjustment"])
+    text = budget.with_classes(text, edit["class"])
+
+    def reads_back(trial: Path) -> None:
+        """The trial file must load, and hold the lines, adjustments and classes the edit meant to write."""
+        loaded = budget.load(trial)
+        meant = {"line": [line for _, line in budget.gathered(edit["line"])], "adjustment": [adjustment for _, adjustment in edit["adjustment"]]}
+        if any(loaded.get(key, []) != values for key, values in meant.items()) or budget.class_names(loaded) != [
+                values["name"] for _, values in edit["class"]]:
+            raise budget.BudgetError("budget.toml didn't read back the way the page meant to write it, so nothing was "
+                                     "saved. Look it over and make the change again.")
+
+    replace_checked(config.BUDGET_PATH, text, reads_back)
     return True
 
 

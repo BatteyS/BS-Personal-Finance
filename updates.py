@@ -31,7 +31,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 RELEASE = re.compile(r"^BS-Personal-Finance-(v\d+(?:\.\d+)*)$")
-MERGED = re.compile(r"^Merge pull request #(\d+)\b")  # GitHub's subject for a merged pull request
+# A merged pull request's subject, GitHub's ("Merge pull request #42 from ...", in the older history)
+# or Forgejo's ("Merge pull request 'title' (#42) from branch into main"). A title can hold quotes and
+# "(#N)" itself and a branch name holds no space, so Forgejo's number is the one before the last "from".
+MERGED = re.compile(r"^Merge pull request (?:#(\d+)\b|'.*' \(#(\d+)\) from \S+ into \S+$)")
 ENV = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # never stop to ask for a sign-in
 REWRITTEN = ("The repository rewrote its history (the same releases, with the same files and dates, "
              "under new commit ids), so this copy can't fast-forward to it. ")
@@ -65,7 +68,7 @@ def merged_of(subjects: list[str]) -> str | None:
     for subject in subjects:
         found = MERGED.match(subject.strip())
         if found:
-            return f"#{found.group(1)}"
+            return f"#{found.group(1) or found.group(2)}"
     return None
 
 

@@ -276,7 +276,10 @@ def year_start(month: str, db_path: Path | None = None) -> str:
 def budget_vs_actual(plan: dict, month: str, db_path: Path | None = None) -> tuple[pd.DataFrame, str]:
     """Budget against spending per category: for the month, and year to date from the year's first
     month with data. Differences are budget minus spent, so positive is under budget. Returns the
-    table, with a total row last, and the year-to-date start month."""
+    table, with a total row last, and the year-to-date start month. A category's budget for a month is
+    its lines' amounts in that month, adjustments included (budget.budget_for_months); one no
+    adjustment touches is its monthly budget x the months counted, and rows keep the order of the
+    usual month's budget."""
     first = year_start(month, db_path)
     counted = int(month[5:7]) - int(first[5:7]) + 1
     by_name = budget.budget_by_category(plan)  # a line may name a subcategory
@@ -285,27 +288,42 @@ def budget_vs_actual(plan: dict, month: str, db_path: Path | None = None) -> tup
                .agg(monthly=("monthly", "sum"), lines=("lines", lambda lines: ", ".join(lines)))
                .sort_values("monthly", ascending=False, kind="stable"))
     sub_planned = by_name[by_name["category"].str.contains(config.SUB, regex=False)].set_index("category")
+    year, month_number, first_number = int(month[:4]), int(month[5:7]), int(first[5:7])
+    in_month = budget.budget_for_months(plan, year, month_number, month_number).set_index("category")
+    to_date = budget.budget_for_months(plan, year, first_number, month_number).set_index("category")
+
+    def parent_budget(span: pd.DataFrame, name: str, months: int) -> float:
+        """A top-level category's budget over a span: its monthly budget x months when no line of it
+        (or of its subcategories) is touched, otherwise the sum of its lines' months."""
+        members = span[span.index.map(config.parent) == name]
+        if members["touched"].any():
+            return members["budget"].sum()
+        return planned["monthly"].get(name, 0.0) * months
+
+    def own_budget(span: pd.DataFrame, name: str) -> float:
+        """A subcategory's budget over a span, 0 where no line is compared with it."""
+        return span["budget"].get(name, 0.0)
+
     spent, spent_ytd = spending_between(month, month, db_path), spending_between(first, month, db_path)
     sub_spent, sub_ytd = subcategory_spending(month, month, db_path), subcategory_spending(first, month, db_path)
     extra = [name for name in config.SPENDING_CATEGORIES
              if name not in planned.index and (spent.get(name, 0) or spent_ytd.get(name, 0))]
     rows = []
     for name in [*planned.index, *extra]:
-        monthly = planned["monthly"].get(name, 0.0)
         rows.append({
             "category": name, "lines": planned["lines"].get(name, "(no budget line)"),
-            "budget": monthly, "spent": spent.get(name, 0.0),
-            "ytd_budget": monthly * counted, "ytd_spent": spent_ytd.get(name, 0.0),
+            "budget": parent_budget(in_month, name, 1), "spent": spent.get(name, 0.0),
+            "ytd_budget": parent_budget(to_date, name, counted), "ytd_spent": spent_ytd.get(name, 0.0),
         })
         # Its subcategories under it, where one is budgeted or spent: a detail of the parent's
         # figures, never added to the total a second time.
         for sub in config.named([name], config.SUBCATEGORIES)[1:]:
             sub_monthly = sub_planned["monthly"].get(sub, 0.0)
-            if sub_monthly or sub_spent.get(sub, 0) or sub_ytd.get(sub, 0):
+            if sub_monthly or own_budget(to_date, sub) or sub_spent.get(sub, 0) or sub_ytd.get(sub, 0):
                 rows.append({
                     "category": sub, "lines": sub_planned["lines"].get(sub, ""),
-                    "budget": sub_monthly, "spent": sub_spent.get(sub, 0.0),
-                    "ytd_budget": sub_monthly * counted, "ytd_spent": sub_ytd.get(sub, 0.0),
+                    "budget": own_budget(in_month, sub), "spent": sub_spent.get(sub, 0.0),
+                    "ytd_budget": own_budget(to_date, sub), "ytd_spent": sub_ytd.get(sub, 0.0),
                 })
     frame = pd.DataFrame(rows, columns=["category", "lines", "budget", "spent", "ytd_budget", "ytd_spent"])
     top = ~frame["category"].str.contains(config.SUB, regex=False)

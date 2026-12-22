@@ -1,4 +1,5 @@
-# The Windows install, for real, on GitHub's Windows runner, whenever what it's made of changes.
+# The Windows install, for real, on GitHub's Windows runner, whenever what it's made of changes, on
+# any branch.
 # install.ps1 runs three ways: from the checkout with -File in Windows PowerShell 5.1, then as the
 # one line runs it (its text into iex) in PowerShell 7, which clones this checkout into
 # %USERPROFILE%\personal-finance and opens the page, then the same in 5.1, which finds it all done.
@@ -11,7 +12,7 @@ name: windows
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
     paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tests/test_windows.py, .github/workflows/windows.yml]
   pull_request:
     paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tests/test_windows.py, .github/workflows/windows.yml]

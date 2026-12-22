@@ -9,8 +9,8 @@ out what queries.py returns; every change goes through actions.py. See docs/spec
 import contextlib
 import html
 import json
+import math
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -21,6 +21,7 @@ from datetime import date
 from pathlib import Path
 from types import ModuleType
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -36,7 +37,6 @@ import streamlit.components.v1 as components
 # is stale.
 
 ROOT = Path(__file__).resolve().parent
-AGENT = "io.github.batteys.bs-personal-finance.page"  # phone access's LaunchAgent (phone.py)
 # The app's own modules: every one beside this file, found rather than listed, so a new one counts.
 OWN_MODULES = {path.stem for path in ROOT.glob("*.py")} - {"dashboard"}
 # What this page's process has seen of them, kept across reruns (which start this file's globals
@@ -82,28 +82,13 @@ def stale_code(error: Exception) -> bool:
     return isinstance(error, ImportError) and error.name in OWN_MODULES
 
 
-def agent_pid() -> int | None:
-    """The process launchd runs phone access's LaunchAgent as (uv run, whose child is the page's
-    Python), or None when the agent isn't loaded or running, or this isn't a Mac."""
-    try:
-        shown = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{AGENT}"], capture_output=True,
-                               text=True, timeout=10)
-    except (OSError, AttributeError, subprocess.SubprocessError):  # no launchctl, or Windows: no os.getuid
-        return None
-    found = re.search(r"^\s*pid = (\d+)\s*$", shown.stdout or "", re.MULTILINE) if shown.returncode == 0 else None
-    return int(found.group(1)) if found else None
-
-
 def how_started() -> str:
-    """How this page was started, told by its process, since phone access's LaunchAgent, the Desktop
-    app and Flightdeck can each run a page from this copy at once: "phone" (the LaunchAgent's own
-    page, which launchd keeps up), "launcher" (the page .page.pid names, which the Desktop app or
+    """How this page was started, told by its process, since the Desktop app and Flightdeck can each
+    run a page from this copy at once: "launcher" (the page .page.pid names, which the Desktop app or
     launch.sh started, or on Windows launch.pyw), or "other" (Flightdeck's, or one started by hand),
     which nothing here can start again. Either way the process named is uv run, and this page's
     Python is its child, so this process or its parent must be the one named."""
     mine = {os.getpid(), os.getppid()}
-    if agent_pid() in mine:
-        return "phone"
     try:
         recorded = int((ROOT / ".page.pid").read_text().split()[0])
     except (OSError, ValueError, IndexError):
@@ -113,9 +98,8 @@ def how_started() -> str:
 
 def restart_page() -> str:
     """Stop this page so it starts again on the new code, and say how it comes back. Under the
-    launcher, a fresh launcher starts it after the old one's watcher is stopped; under phone access,
-    launchd starts it again; started any other way it can't come back by itself, so it isn't
-    stopped, and no other page is touched."""
+    launcher, a fresh launcher starts it after the old one's watcher is stopped; started any other
+    way it can't come back by itself, so it isn't stopped, and no other page is touched."""
     how = how_started()
     if how == "other":
         return how
@@ -147,13 +131,8 @@ def restart_page() -> str:
 
 
 def restarted(done: str) -> None:
-    """Restart the page after an update, saying what happens next. When this isn't phone access's
-    own page, that one is restarted too (launchctl kickstart, as install.sh's restart_page does), so
-    the page the phone opens runs the new code rather than greeting it with a Restart button."""
+    """Restart the page after an update, saying what happens next."""
     how = restart_page()
-    if how != "phone" and agent_pid() is not None:
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{AGENT}"], capture_output=True, timeout=10)
     if how == "other":
         st.success(f"{done} This page can't restart itself: restart it where it was started (in Flightdeck, its "
                    "Restart button; in a Terminal window, Ctrl+C, then start it again).")
@@ -169,27 +148,6 @@ def show_stale(reason: str) -> None:
     st.caption(f"(What it ran into: {reason})")
 
 
-def refused() -> str | None:
-    """Why the page won't answer this request, or None: phone.py's guard, before anything shows. A
-    request Tailscale forwarded from a phone must come from the account phone access was set up
-    for; one on the Mac itself carries no Tailscale login and always passes. When phone.py is from
-    before an update and can't say, a request through Tailscale is turned away rather than shown
-    anything, the Restart button included."""
-    try:
-        import phone
-        return phone.refusal(st.context.headers, phone.read_access())
-    except (AttributeError, ImportError) as error:
-        if not stale_code(error):
-            raise
-        if (st.context.headers or {}).get("Tailscale-User-Login"):
-            return "This page needs a restart before it can answer from here: open it on its Mac and press Restart."
-        return None
-
-
-reason = refused()
-if reason:
-    st.error(reason)
-    st.stop()
 if stale := stale_modules():
     show_stale(", ".join(f"{name}.py" for name in stale) + " changed since the page started")
     st.stop()
@@ -201,7 +159,6 @@ try:
     import formats
     import icon
     import load
-    import phone
     import queries
     import receipts
     import statements
@@ -272,16 +229,6 @@ def tab_icon() -> bytes:
 
 
 @st.cache_resource(show_spinner=False)
-def phone_address() -> None:
-    """Once while the page runs, as its first visitor arrives: keep the phone's address on this
-    page's own port, however it was started (phone.keep_following), and serve the worker that takes
-    the job search tool's old one off a phone (phone.install_service_worker)."""
-    with contextlib.suppress(OSError):  # a Streamlit that can't be written to: a container's, which no phone had it from
-        phone.install_service_worker()
-    phone.keep_following(st.get_option("server.port"))
-
-
-@st.cache_resource(show_spinner=False)
 def icon_version() -> str:
     """The icon's hash (icon.version), for the home-screen icon's address below."""
     return icon.version()
@@ -300,11 +247,8 @@ def frame() -> None:
     # hash, as the tab's does: Safari can show this icon in a tab, and keeps each address's picture for
     # good, so an unversioned one kept the tab on the old green ring. It also makes the monogram
     # open the site in this tab, in place of the page: Streamlit's logo link opens a new one. The link
-    # keeps Streamlit's rel="noreferrer", so the site's server never learns the page's address. On a
-    # phone (the page reached over Tailscale, at a .ts.net address) the link also carries that address
-    # after "#phone=personal-finance@", which a browser never sends to a server: seanbattey.com keeps it
-    # in the phone's own storage, and its Launch button opens this page from then on. Each run swaps in
-    # its own click handler, so one stays however often this frame is drawn again.
+    # keeps Streamlit's rel="noreferrer", so the site's server never learns the page's address.
+    # Each run swaps in its own click handler, so one stays however often this frame is drawn again.
     components.html("""<script>
 const page = window.parent.document;
 page.removeEventListener("click", page.logoInThisTab, true);
@@ -312,10 +256,6 @@ page.logoInThisTab = (event) => {
   const link = event.target.closest && event.target.closest('a[href^=%(site)s]');
   if (!link) return;
   link.target = "_self";
-  const here = window.parent.location;
-  if (here.protocol === "https:" && here.hostname.endsWith(".ts.net")) {
-    link.href = %(site)s + "/#phone=personal-finance@" + encodeURIComponent(here.origin + "/");
-  }
 };
 page.addEventListener("click", page.logoInThisTab, true);
 for (const [tag, attrs] of [
@@ -383,7 +323,7 @@ def import_panel() -> None:
             st.rerun()
         for result in st.session_state.get("import_results", []):
             if result.get("inbox_error"):
-                st.warning(result["inbox_error"])
+                st.warning(queries.plain_markdown(result["inbox_error"]))
             if result.get("unknown") == "fidelity":
                 one = len(result["labels"]) == 1
                 st.warning(f"{result['file']}: {'a Fidelity account' if one else 'Fidelity accounts'} not among "
@@ -474,8 +414,8 @@ def check_inbox(settled: list[str] | None = None) -> None:
         outcome = actions.import_inbox(settled=settled or ())
     except OSError as error:  # the inbox can't be made or locked: say so once, never stop the page
         st.session_state["inbox_checked"] = True
-        st.session_state["inbox_error"] = (f"The inbox at {config.INBOX_DIR} can't be used "
-                                           f"({error.strerror or error}). Check the folder's permissions.")
+        st.session_state["inbox_error"] = (f"The inbox at {queries.plain_markdown(config.INBOX_DIR)} can't be used "
+                                           f"({queries.plain_markdown(error.strerror or error)}). Check the folder's permissions.")
         return
     st.session_state.pop("inbox_error", None)
     if outcome["busy"]:
@@ -499,7 +439,7 @@ def inbox_panel() -> None:
     waiting, held = len(actions.inbox_files()), len(actions.held_files())
     words = [f"{waiting} file{'s' * (waiting != 1)} waiting"] if waiting else []
     words += [f"{held} held back"] if held else []
-    st.caption(f"Inbox: {', '.join(words) or 'empty'}. Save exports to {config.INBOX_DIR} and they import here.")
+    st.caption(f"Inbox: {', '.join(words) or 'empty'}. Save exports to {queries.plain_markdown(config.INBOX_DIR)} and they import here.")
     check, retry = st.columns(2)
     if check.button("Check inbox", help="Import what is waiting in the inbox now."):
         check_inbox()
@@ -1825,7 +1765,8 @@ def comparison_page(plan: dict, example: bool) -> None:
     })
     st.caption(f"Year to date is {span} {month[:4]}: it starts in {queries.month_label(first)}, the first month with data this year. Spending "
                "is net, so refunds count against it. Each category's budget is the sum of the budget lines beside "
-               "it; change which line counts where with Edit on the Budget tab (Compared with).")
+               "it; change which line counts where with Edit on the Budget tab (Compared with)."
+               + (" Each month's budget includes its adjustments." if budget.adjustments_of(plan) else ""))
     left_out = budget.uncompared_lines(plan)
     if left_out:
         st.caption(f"Not compared with any category: {', '.join(left_out)}.")
@@ -1855,60 +1796,270 @@ def finish_edit(key: str, done: str) -> None:
     st.rerun()
 
 
-def lines_editor(plan: dict) -> None:
-    """The Budget tab's lines in an editable table: a typed line's amount, any line's name, class,
-    category or note; a new line, which goes before the surplus; a line removed. Calculated lines
-    take their amounts from the Assumptions & taxes tab."""
-    st.caption("A new line goes just before the surplus. Calculated lines have no amount to type here: theirs "
-               "come from Assumptions & taxes.")
-    shown = pd.DataFrame(budget.line_rows(plan))
-    with st.form("lines_form", border=False):
-        # Every line in view, and room for a few new ones, so the table never scrolls under a click.
-        # No column is marked required: Streamlit would quietly drop a new row missing one, where
-        # budget.edited_lines names it.
-        edited = st.data_editor(
-            shown, key="edit_lines_table", num_rows="dynamic", hide_index=True, width="stretch",
-            height=35 * (len(shown) + 4) + 3, placeholder="", disabled=["calculated"], column_config={
-                "group": st.column_config.TextColumn("Group"),
-                "item": st.column_config.TextColumn("Line item"),
-                "class": st.column_config.SelectboxColumn("Class", options=budget.CLASSES, default="Discretionary"),
-                "monthly": st.column_config.NumberColumn("Monthly", min_value=0, format="dollar"),
-                "calculated": st.column_config.TextColumn("Source"),
-                "category": st.column_config.SelectboxColumn("Compared with", options=config.spending_names()),
-                "note": st.column_config.TextColumn("Notes"),
-            })
-        saved = st.form_submit_button("Save", type="primary", key="save_lines")
-    if not saved:
-        return
-    count = len(plan["line"])
-    # The table's index is each line's position in the file; Streamlit numbers added rows after them.
-    rows = [{**row, "at": int(at) if at < count else None} for at, row in zip(edited.index, edited.to_dict("records"))]
+BUDGET_SECTIONS = ["Lines", "Groups", "Adjustments", "Classes"]
+NO_LINE_USES_IT = " (no line uses it)"
+NOT_COUNTED = "not counted: no line takes it"
+
+
+def whole_dollars(amount: float) -> str:
+    """Whole dollars for the Month by month table: "$1,234", "-$500"."""
+    rounded = round(amount)
+    return f"-${-rounded:,}" if rounded < 0 else f"${rounded:,}"
+
+
+def saved_message(edit: dict, written: bool) -> str:
+    """What a save says: "Saved to budget.toml." and anything that went with it, or "Nothing changed."."""
+    return " ".join(["Saved to budget.toml.", *edit["notes"]]) if written else "Nothing changed."
+
+
+def save_budget_edit(make_edit, plan: dict) -> None:
+    """Build an edit from the section's tables and write it in one checked save. A refusal names the
+    item and leaves the section open; a save turns Edit off and says what it did."""
     try:
-        written = actions.save_budget_lines(budget.edited_lines(plan["line"], rows), plan["line"])
+        edit = make_edit()
+        written = actions.save_budget(edit, plan)
     except budget.BudgetError as error:
         st.error(str(error))
         return
-    finish_edit("edit_lines", "Saved to budget.toml." if written else "Nothing changed.")
+    st.session_state["edit_budget_section_saved"] = st.session_state.get("edit_budget_section")  # the radio is gone once Edit is off
+    finish_edit("edit_lines", saved_message(edit, written))
+
+
+def table_height(rows: int, spare: int = 4) -> int:
+    """A data editor tall enough for every row and room for a few new ones, so it never scrolls under a click."""
+    return 35 * (rows + spare) + 3
+
+
+def lines_editor(plan: dict) -> None:
+    """The Lines section: one group's lines in a table (reorder with No., move with Group, remove with
+    a tick), with new rows joining the group. Calculated lines take their amounts from Assumptions & taxes."""
+    group = st.selectbox("Group", budget.group_names(plan), key="edit_lines_group")
+    st.caption("A new row joins this group at its end. Calculated lines have no amount to type here: theirs come "
+               "from Assumptions & taxes. To copy a calculated amount into a typed line, change its Source to "
+               "Typed and type what Now shows.")
+    shown = pd.DataFrame(budget.line_editor_rows(plan, group))
+    names = budget.class_names(plan)
+    with st.form("lines_form", border=False):
+        # No column is marked required: Streamlit would quietly drop a new row missing one, where
+        # budget.edited_group_lines names it. Monthly has no minimum either: the cell would strip a
+        # typed minus sign and save the positive amount, where edited_group_lines refuses it.
+        edited = st.data_editor(
+            shown, key=f"edit_lines_table_{group}", num_rows="add", hide_index=True, width="stretch",
+            height=table_height(len(shown)), placeholder="", disabled=["now"], column_config={
+                "no": st.column_config.NumberColumn("No.", format="%d", min_value=1, step=1),
+                "item": st.column_config.TextColumn("Line item"),
+                "group": st.column_config.SelectboxColumn("Group", options=budget.group_names(plan), default=group),
+                "class": st.column_config.SelectboxColumn(
+                    "Class", options=names, default="Discretionary" if "Discretionary" in names else names[0]),
+                "source": st.column_config.SelectboxColumn("Source", options=[budget.TYPED, *budget.CALCULATED],
+                                                           default=budget.TYPED),
+                "now": st.column_config.NumberColumn("Now", format="dollar"),
+                "monthly": st.column_config.NumberColumn("Monthly", format="dollar"),
+                "covers": st.column_config.SelectboxColumn("Covers", options=[line["item"] for line in plan["line"] if "monthly" in line]),
+                "category": st.column_config.SelectboxColumn("Compared with", options=config.spending_names()),
+                "saving": st.column_config.CheckboxColumn("Saving", default=False),
+                "note": st.column_config.TextColumn("Notes"),
+                "remove": st.column_config.CheckboxColumn("Remove", default=False),
+                "at": None,
+            })
+        saved = st.form_submit_button("Save", type="primary", key="save_lines")
+    if saved:
+        save_budget_edit(lambda: budget.edited_group_lines(plan, group, edited.to_dict("records")), plan)
+
+
+def groups_editor(plan: dict) -> None:
+    """The Groups section: rename, reorder or remove whole groups, add a group with its first line,
+    and add back what the starter set has and the file doesn't."""
+    names = budget.class_names(plan)
+    shown = pd.DataFrame(budget.group_rows(plan))
+    starter = [entry["label"] for entry in budget.starter_missing(plan)]
+    st.caption("A group exists while it has lines. Renaming one renames it on every line in it.")
+    with st.form("groups_form", border=False):
+        edited = st.data_editor(
+            shown, key="edit_groups_table", num_rows="fixed", hide_index=True, width="stretch",
+            height=table_height(len(shown), 1), disabled=["lines"], column_config={
+                "no": st.column_config.NumberColumn("No.", format="%d", min_value=1, step=1),
+                "group": st.column_config.TextColumn("Group"),
+                "lines": st.column_config.NumberColumn("Lines", format="%d"),
+                "remove": st.column_config.CheckboxColumn("Remove", default=False),
+                "was": None,
+            })
+        delete = st.checkbox("Delete the lines of removed groups", key="delete_group_lines",
+                             help="Removing a group removes its lines, and their adjustments.")
+        st.subheader("Add a group")
+        name, item, kind, amount = st.columns(4)
+        new_name = name.text_input("Group name", key="new_group_name")
+        new_item = item.text_input("First line item", key="new_group_item")
+        new_class = kind.selectbox("Class", names, index=names.index("Discretionary") if "Discretionary" in names else 0,
+                                   key="new_group_class")
+        new_amount = amount.number_input("Monthly ($)", min_value=0.0, value=None, format="%.2f", key="new_group_monthly")
+        back = st.multiselect("Add back from the starter set", starter, key="add_back_starter",
+                              placeholder="Nothing is missing" if not starter else "Choose what to add back",
+                              help="Lines come back at $0, in the example's group and class.")
+        saved = st.form_submit_button("Save", type="primary", key="save_groups")
+    if saved:
+        new_group = ({"group": new_name, "item": new_item, "class": new_class, "monthly": new_amount}
+                     if new_name.strip() or new_item.strip() else None)
+        save_budget_edit(lambda: budget.edited_groups(plan, edited.to_dict("records"), delete, new_group, back), plan)
+
+
+ADJUSTMENT_COLUMNS_NARROW = ["line", "year", "months", "change", "amount"]  # what fits a 390 px phone; the rest sit behind the switch
+
+
+def phone_browser() -> bool:
+    """Whether this request comes from a phone's browser, by its User-Agent: the page can't read the width."""
+    try:
+        return "Mobile" in ((st.context.headers or {}).get("User-Agent") or "")
+    except Exception:  # no request to read (a bare script run)
+        return False
+
+
+def adjustments_editor(plan: dict) -> None:
+    """The Adjustments section: every adjustment in one table, taking added rows. A blank Year is every year."""
+    typed = [line["item"] for line in plan["line"] if "monthly" in line]
+    columns = ["line", "year", "months", "change", "amount", "funding", "note", "remove", "at"]
+    shown = pd.DataFrame(budget.adjustment_rows(plan), columns=columns)
+    shown = shown.astype({"year": float, "amount": float, "remove": bool, "at": float})
+    st.caption("An adjustment changes a typed line's amount in some months. Leave Year blank for every year. From "
+               "surplus: that month's surplus absorbs the change. Keep the year's total: the line's other months "
+               "in that year pay for it. The saved result shows in Month by month on the Budget tab. Flip Show every column before "
+               "typing: it reloads the table.")
+    # Eight columns scroll sideways at 390 px: a phone starts with the five that say what changes, and
+    # one switch brings back Funding, Note and Remove (the table keeps their values either way). The
+    # switch sits outside the form and reruns the page, so the caption asks for it before any typing.
+    st.session_state.setdefault("adjustments_all_columns", not phone_browser())
+    every_column = st.toggle("Show every column", key="adjustments_all_columns")
+    with st.form("adjustments_form", border=False):
+        edited = st.data_editor(
+            shown, key="edit_adjustments_table", num_rows="add", hide_index=True, width="stretch",
+            height=table_height(len(shown)), placeholder="",
+            column_order=None if every_column else ADJUSTMENT_COLUMNS_NARROW, column_config={
+                "line": st.column_config.SelectboxColumn("Line", options=typed),
+                "year": st.column_config.NumberColumn("Year", format="%d", min_value=2000, max_value=2100, step=1,
+                                                      width="small"),
+                "months": st.column_config.MultiselectColumn("Months", options=budget.MONTH_NAMES),
+                "change": st.column_config.SelectboxColumn("Change", options=list(budget.CHANGES), default="Set to $",
+                                                           width="small"),
+                "amount": st.column_config.NumberColumn("Amount", width="small"),
+                "funding": st.column_config.SelectboxColumn("Funding", options=list(budget.FUNDING_LABELS),
+                                                            default="From surplus"),
+                "note": st.column_config.TextColumn("Note"),
+                "remove": st.column_config.CheckboxColumn("Remove", default=False),
+                "at": None,
+            })
+        saved = st.form_submit_button("Save", type="primary", key="save_adjustments")
+    if saved:
+        rows = [{**row, "months": list(row["months"]) if isinstance(row["months"], (list, tuple, np.ndarray)) else row["months"]}
+                for row in edited.to_dict("records")]
+        save_budget_edit(lambda: budget.edited_adjustments(plan, rows), plan)
+
+
+def classes_editor(plan: dict) -> None:
+    """The Classes section: the order of the summary's rows, a rename, new classes, and Necessary or
+    Discretionary back when they were dropped. Surplus stays."""
+    shown = pd.DataFrame(budget.class_rows(plan))
+    lost = budget.missing_classes(plan)
+    st.caption("Every line has a class. The summary by class lists them in this order. Surplus can't be renamed or removed.")
+    with st.form("classes_form", border=False):
+        edited = st.data_editor(
+            shown, key="edit_classes_table", num_rows="add", hide_index=True, width="stretch",
+            height=table_height(len(shown), 2), placeholder="", disabled=["lines"], column_config={
+                "no": st.column_config.NumberColumn("No.", format="%d", min_value=1, step=1),
+                "class": st.column_config.TextColumn("Class"),
+                "lines": st.column_config.NumberColumn("Lines", format="%d"),
+                "remove": st.column_config.CheckboxColumn("Remove", default=False),
+                "was": None,
+            })
+        back = st.multiselect("Add back", lost, key="restore_classes") if lost else []
+        saved = st.form_submit_button("Save", type="primary", key="save_classes")
+    if saved:
+        save_budget_edit(lambda: budget.edited_classes(plan, edited.to_dict("records"), back), plan)
+
+
+def budget_editor(plan: dict) -> None:
+    """The Edit view: a choice of section, and only the chosen one drawn, so no editor sits in a hidden tab."""
+    saved = st.session_state.get("edit_budget_section_saved")
+    if "edit_budget_section" not in st.session_state and saved in BUDGET_SECTIONS:
+        st.session_state["edit_budget_section"] = saved  # Edit comes back to the section last saved from
+    section = st.radio("Section", BUDGET_SECTIONS, horizontal=True, key="edit_budget_section",
+                       label_visibility="collapsed")
+    st.caption("Each section saves on its own. Changing section or group, or turning Edit off, drops edits you "
+               "haven't saved.")
+    {"Lines": lines_editor, "Groups": groups_editor, "Adjustments": adjustments_editor,
+     "Classes": classes_editor}[section](plan)
+
+
+def year_picker(plan: dict) -> int | None:
+    """The Budget tab's Year, when the file has adjustments: this year, next year and any year one names."""
+    if not budget.adjustments_of(plan):
+        return None
+    this_year = date.today().year
+    years = budget.budget_years(plan, this_year)
+    return st.selectbox("Year", years, index=years.index(this_year), key="budget_year")
+
+
+def over_budget_banners(plan: dict, lines: pd.DataFrame) -> None:
+    """The usual month over budget, today's message; and with adjustments, every month of every year
+    the picker offers, whichever year is picked."""
+    surplus = budget.surplus_monthly(lines)
+    if round(surplus, 2) < 0:
+        st.error(f"Over budget: the lines add up to {queries.money(-surplus)} a month more than gross pay.",
+                 icon=":material/error:")
+    over = budget.over_budget_months(plan, budget.budget_years(plan, date.today().year))
+    if over:
+        st.error(budget.over_budget_text(over), icon=":material/error:")
+
+
+def month_by_month(plan: dict, year: int) -> None:
+    """The Month by month table: each line an adjustment touches in the year, then Surplus and Total
+    allocated, Jan to Dec and the year, in whole dollars. A month an adjustment decides is marked " *"."""
+    st.subheader("Month by month")
+    lines = budget.line_items(plan)
+    amounts = budget.month_amounts(plan, year)
+    marked = budget.adjusted_months(plan, year)
+    touched = budget.touched_lines(plan, year)
+    surplus = pd.Series([line.get("from") == "surplus" for line in plan["line"]]).to_numpy()  # the surplus line, by source
+    if not any(flag and not is_surplus for flag, is_surplus in zip(touched, surplus)):
+        st.caption(f"No adjustment changes a line in {year}.")
+        return
+    shown = []
+
+    def add(label: str, months: pd.Series, marks: set[int] = frozenset()) -> None:
+        """One row: the label, each month's whole dollars (marked), and the year's total."""
+        row = {"item": label, "year": whole_dollars(math.fsum(months))}
+        row.update({f"m{month}": whole_dollars(months[month]) + (" *" if month in marks else "") for month in range(1, 13)})
+        shown.append(row)
+
+    for position, item in enumerate(lines["item"]):
+        if touched[position] and not surplus[position]:
+            add(item, amounts.iloc[position], marked.get(item, set()))
+    add("Surplus", amounts[surplus].sum())
+    add("Total allocated", amounts.sum())
+    headers = {"item": "Line item", **{f"m{month}": name for month, name in enumerate(budget.MONTH_ABBR, start=1)},
+               "year": f"{year}"}
+    static_table(pd.DataFrame(shown), headers)
+    st.caption(f"{year}, in whole dollars. * An adjustment decides that month. Where an adjustment keeps the "
+               "year's total, the line's other months are lowered to pay for it, and they are not marked.")
 
 
 def budget_page(plan: dict, example: bool) -> None:
-    """The Budget tab: the spreadsheet's summary by class, summary by group and every line."""
+    """The Budget tab: the spreadsheet's summary by class, summary by group and every line, and with
+    adjustments a Year picker and the month-by-month table. Edit opens the four sections."""
     if example:
         st.warning(f"Showing the made-up example. Copy budget.example.toml to {budget.budget_path()} "
                    "and fill in your amounts to see your own budget, or Edit it here: saving starts yours.")
     if edit_switch("edit_lines"):
-        lines_editor(plan)
+        budget_editor(plan)
         return
-    lines = budget.line_items(plan)
+    year = year_picker(plan)
+    lines = budget.line_items(plan, year)
     gross = plan["income"]["salary"] / 12
     split, pay = budget.summary_by_class(plan, lines)
-    surplus = split.loc[split["label"].str.startswith("Surplus"), "monthly"].iloc[0]
-    if round(surplus, 2) < 0:
-        st.error(f"Over budget: the lines add up to {queries.money(-surplus)} a month more than gross pay.",
-                 icon=":material/error:")
+    over_budget_banners(plan, lines)
     st.caption("Every dollar of gross pay is assigned to a line; whatever is left is surplus for the taxable "
                "brokerage. Calculated lines (taxes, payroll savings, the premium and the commuter benefit) "
-               "come from the Assumptions & taxes tab.")
+               "come from the Assumptions & taxes tab."
+               + (f" Monthly is the usual month; Annual is {year}'s, with its adjustments." if year else ""))
     by_class, by_group = st.columns(2, gap="large")
     with by_class:
         st.subheader("Summary by class")
@@ -1923,6 +2074,8 @@ def budget_page(plan: dict, example: bool) -> None:
                          calculated=lines["calculated"].map(lambda calculated: "calculated" if calculated else ""))
     static_table(shown, {"group": "Group", "item": "Line item", "class": "Class", "monthly": "Monthly",
                          "annual": "Annual", "share": "% gross", "calculated": "Source", "note": "Notes"})
+    if year:
+        month_by_month(plan, year)
 
 
 def assumptions_editor(plan: dict) -> None:
@@ -1932,6 +2085,7 @@ def assumptions_editor(plan: dict) -> None:
     caps = config.CAPS.get(year, {})
     yours = bool(actions.your_accounts())
     answers: dict[tuple[str, str], float] = {}
+    unused = budget.unused_inputs(plan)
     with st.form("assumptions_form", border=False):
         inputs, parameters = st.columns(2, gap="large")
         heading = None
@@ -1943,7 +2097,8 @@ def assumptions_editor(plan: dict) -> None:
             percent = kind == "percent"
             cap = caps.get(CAP_INPUTS.get((section, key), ""))
             answers[section, key] = column.number_input(
-                f"{question} ({'%' if percent else '$'})", min_value=0.0, format="%.2f",
+                f"{question} ({'%' if percent else '$'})" + (NO_LINE_USES_IT if (section, key) in unused else ""),
+                min_value=0.0, format="%.2f",
                 max_value=100.0 if (section, key) in budget.FRACTIONS else None,
                 value=float(plan[section][key]) * (100 if percent else 1),
                 step=0.01 if percent else 1.0 if key.endswith("monthly") else 100.0,
@@ -1991,17 +2146,26 @@ def assumptions_page(plan: dict, example: bool) -> None:
         return
     calc = budget.tax_calculation(plan)
     income, hsa, tax, match = plan["income"], plan["hsa"], plan["tax"], plan["employer_match"]
+    unused, taken = budget.unused_inputs(plan), budget.sources_taken(plan)
+
+    def unmarked(label: str, section: str, key: str) -> str:
+        """An input's label, marked when no line uses it."""
+        return label + (NO_LINE_USES_IT if (section, key) in unused else "")
+
+    def tax_amount(key: str) -> str:
+        """A tax's annual amount, or why it isn't counted when no line takes it."""
+        return dollars(calc[key]) if key in taken else NOT_COUNTED
     value = {"label": "Input", "value": "Value"}
     inputs, parameters = st.columns(2, gap="large")
     with inputs:
         st.subheader("Income and savings")
         static_table(rows([
             ("Annual salary", dollars(income["salary"])),
-            ("401(k) contribution, annual (pre-tax)", dollars(income["retirement_401k"])),
-            ("HSA contribution, annual via payroll (the limit minus the employer's)", dollars(calc["hsa_payroll"])),
-            ("Roth IRA contribution, annual (after-tax)", dollars(income["roth_ira"])),
-            ("HDHP premium, monthly (pre-tax)", dollars(income["hdhp_premium_monthly"])),
-            ("Employer commuter benefit cap, monthly", dollars(income["commuter_benefit_cap_monthly"])),
+            (unmarked("401(k) contribution, annual (pre-tax)", "income", "retirement_401k"), dollars(income["retirement_401k"])),
+            (unmarked("HSA contribution, annual via payroll (the limit minus the employer's)", "hsa", "limit"), dollars(calc["hsa_payroll"])),
+            (unmarked("Roth IRA contribution, annual (after-tax)", "income", "roth_ira"), dollars(income["roth_ira"])),
+            (unmarked("HDHP premium, monthly (pre-tax)", "income", "hdhp_premium_monthly"), dollars(income["hdhp_premium_monthly"])),
+            (unmarked("Employer commuter benefit cap, monthly", "income", "commuter_benefit_cap_monthly"), dollars(income["commuter_benefit_cap_monthly"])),
         ]), value)
         st.subheader("Employer money")
         static_table(rows([
@@ -2009,8 +2173,8 @@ def assumptions_page(plan: dict, example: bool) -> None:
             ("Match cap (share of salary)", f"{match['cap_share_of_salary']:.0%}"),
             ("Annual employer match", dollars(calc["employer_match"])),
             ("Monthly employer match", dollars(calc["employer_match"] / 12)),
-            ("HSA annual limit (self-only)", dollars(hsa["limit"])),
-            ("Employer HSA contribution, annual", dollars(hsa["employer"])),
+            (unmarked("HSA annual limit (self-only)", "hsa", "limit"), dollars(hsa["limit"])),
+            (unmarked("Employer HSA contribution, annual", "hsa", "employer"), dollars(hsa["employer"])),
         ]), value)
         st.subheader("Pay schedule")
         planned = [label for cap, label in queries.CAP_LABELS.items() if cap in config.PLANNED_CAPS]
@@ -2038,12 +2202,12 @@ def assumptions_page(plan: dict, example: bool) -> None:
         ("Less: HDHP premium", dollars(-calc["hdhp_premium"])),
         ("Taxable wages (federal and Illinois)", dollars(calc["taxable_wages"])),
         ("Federal taxable income (after the standard deduction)", dollars(calc["federal_taxable_income"])),
-        ("Federal income tax", dollars(calc["federal_income_tax"])),
+        ("Federal income tax", tax_amount("federal_income_tax")),
         ("FICA wages (the 401(k) doesn't reduce them; payroll HSA and the premium do)", dollars(calc["fica_wages"])),
-        ("Social Security tax", dollars(calc["social_security"])),
-        ("Medicare tax", dollars(calc["medicare"])),
+        ("Social Security tax", tax_amount("social_security")),
+        ("Medicare tax", tax_amount("medicare")),
         ("Illinois taxable income", dollars(calc["illinois_taxable_income"])),
-        ("Illinois income tax", dollars(calc["illinois_income_tax"])),
+        ("Illinois income tax", tax_amount("illinois_income_tax")),
         ("Total taxes", dollars(calc["total_taxes"])),
         ("Effective tax rate on gross", f"{calc['effective_tax_rate']:.1%}"),
         ("Annual take-home pay", dollars(calc["take_home"])),
@@ -2186,7 +2350,6 @@ def page() -> None:
 
 try:
     frame()
-    phone_address()  # inside the try, so a phone.py from before an update gets the Restart button
     page()
 except (AttributeError, ImportError) as error:
     if not stale_code(error):

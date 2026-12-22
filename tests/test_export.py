@@ -1,6 +1,7 @@
 """Tests for export_public.py's choice of files and its personal-data check. Nothing here is real."""
 
 import re
+import subprocess
 
 import pytest
 
@@ -26,6 +27,22 @@ def test_the_tracked_engine_files_include_the_code_and_leave_out_the_rest():
     assert not [path for path in files if path.startswith(("samples/", "docs/", "data/"))]
 
 
+def test_every_root_python_file_is_in_the_engine_or_kept_private():
+    """The server image and the launchers run these files, so one left out of ENGINE ships a copy that
+    breaks (hosts.py, which the Dockerfile's CMD runs, was once phone.py's)."""
+    import subprocess
+
+    if not (export_public.ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    tracked = subprocess.run(["git", "ls-files", "*.py", "*.pyw"], cwd=export_public.ROOT, capture_output=True,
+                             text=True, check=True).stdout.split()
+    root_files = [path for path in tracked if "/" not in path]
+    kept_private = {"export_due.py"}
+    assert {"hosts.py", "dashboard.py"} <= set(root_files)
+    left_out = [path for path in root_files if not export_public.is_engine(path) and path not in kept_private]
+    assert not left_out, left_out
+
+
 def test_an_export_reads_a_commits_tree_with_its_modes():
     if not (export_public.ROOT / ".git").exists():
         pytest.skip("not a git checkout")
@@ -34,6 +51,40 @@ def test_an_export_reads_a_commits_tree_with_its_modes():
     committed = export_public.engine_files(ref="HEAD")
     assert "dashboard.py" in committed and "docs/spec.md" not in committed
     assert export_public.committed_texts(["pyproject.toml"], "HEAD")["pyproject.toml"].startswith("[project]")
+
+
+def test_git_is_read_as_utf_8_not_the_platforms_encoding(monkeypatch):
+    """On Windows the default is cp1252, which can't decode every byte of a UTF-8 file."""
+    calls = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_run(command, **kwargs):
+        calls.append((command, kwargs))
+        if command[:2] == ["git", "config"]:
+            raise Stop
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(export_public.subprocess, "run", fake_run)
+    export_public.git("status")
+    with pytest.raises(Stop):
+        export_public.personal_terms()
+    assert [command[:2] for command, _ in calls] == [["git", "status"], ["git", "config"]]
+    for command, kwargs in calls:
+        assert kwargs.get("encoding") == "utf-8", command
+
+
+def test_a_files_non_ascii_text_comes_back_from_a_commit_unchanged(monkeypatch, tmp_path):
+    text = "caf\u00e9 \u2014 \u20ac5 \u201cquoted\u201d \u4e2d\u6587 \U0001f600\n"
+    run = lambda *args: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                                       cwd=tmp_path, check=True, capture_output=True)
+    run("init", "-q")
+    (tmp_path / "notes.md").write_bytes(text.encode("utf-8"))
+    run("add", "notes.md")
+    run("commit", "-q", "-m", "x")
+    monkeypatch.setattr(export_public, "ROOT", tmp_path)
+    assert export_public.committed_texts(["notes.md"], "HEAD") == {"notes.md": text}
 
 
 def test_emails_and_phone_numbers_are_found_but_safe_ones_pass():
@@ -72,6 +123,25 @@ def test_fidelitys_own_names_for_its_accounts_are_never_personal(tmp_path, monke
     terms = [label for label, _ in export_public.personal_terms() if label.startswith("an account")]
     found = export_public.scan({"t.py": "# Individual - TOD\n# the rainy day fund\n"}, export_public.personal_terms())
     assert terms == ["an account in accounts.toml"] and found == ["t.py:2: an account in accounts.toml"]
+
+
+def test_an_old_phone_json_in_the_data_folder_still_keeps_its_names_out_of_an_export(tmp_path, monkeypatch):
+    """Phone access is gone, but a data folder (or a copy of a Mac's) may still hold the file it wrote."""
+    import json
+
+    path = tmp_path / "phone.json"
+    path.write_text(json.dumps({"host": "mymac.example-tailnet.ts.net", "login": "pat@example.org", "port": 8501}))
+    monkeypatch.setattr(export_public, "PHONE", path)
+    monkeypatch.setattr(export_public.config, "ACCOUNTS_PATH", tmp_path / "accounts.toml")
+    monkeypatch.setattr(export_public.config, "BUDGET_PATH", tmp_path / "budget.toml")
+    monkeypatch.setattr(export_public, "SAMPLE_ACCOUNTS", tmp_path / "none.toml")
+    labels = {label for label, _ in export_public.personal_terms()}
+    assert {"your Mac's tailnet address", "your Mac's name on your tailnet", "your tailnet's name",
+            "your Tailscale login"} <= labels
+    found = export_public.scan({"t.md": "see https://mymac.example-tailnet.ts.net\n"}, export_public.personal_terms())
+    assert "t.md:1: your Mac's tailnet address" in found
+    path.unlink()  # no file: no such terms
+    assert not {label for label, _ in export_public.personal_terms() if "Mac" in label or "tailnet" in label}
 
 
 def test_a_term_is_found_inside_snake_case_names_and_across_spaces():

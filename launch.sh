@@ -6,9 +6,6 @@
 #     sh launch.sh           # start the page if need be, then open it
 #     sh launch.sh --stop    # stop the page this copy started
 #
-# With phone access on (phone.py), a LaunchAgent runs `launch.sh --serve-always 8501` instead,
-# which keeps the page up with no idle stop; the Desktop app then just opens it.
-#
 # After a move to a server, server.url in the data folder holds the page's address there, and
 # this opens that instead (README, On a server).
 #
@@ -73,6 +70,37 @@ for c in "$(command -v uv 2>/dev/null)" "$HOME/.local/bin/uv" "$HOME/.cargo/bin/
          /opt/homebrew/bin/uv /usr/local/bin/uv; do
   if [ -n "$c" ] && [ -x "$c" ]; then UV=$c; break; fi
 done
+# --serve-always PORT: what phone access's LaunchAgent ran, until phone access was removed (18 Dec
+# 2026). A copy that updates runs this new launch.sh the next time launchd restarts that agent, so
+# this takes the agent down, with the Tailscale address it kept, and exits. launchd then stops
+# restarting it. It needs no uv: a Mac without one gets the shell steps alone. Delete this
+# block, retire_phone and its call below after 1 Jun 2027.
+PHONE_LABEL=io.github.batteys.bs-personal-finance.page
+PHONE_PLIST="$HOME/Library/LaunchAgents/$PHONE_LABEL.plist"
+
+phone_agent_present() {
+  [ -f "$PHONE_PLIST" ] || launchctl print "gui/$(id -u)/$PHONE_LABEL" >/dev/null 2>&1
+}
+
+# Take phone access down where it is on, and do nothing where it isn't: phone_cleanup.py does the
+# whole of it (Tailscale, the old service worker, the agent's file, then the agent), and these
+# shell steps repeat the agent's part in case uv or Python couldn't run it.
+retire_phone() {
+  phone_agent_present || return 0
+  date "+--- %Y-%m-%d %H:%M:%S taking down phone access, which was removed" >>"$LOG"
+  if [ -z "$UV" ] || ! "$UV" run --quiet phone_cleanup.py >>"$LOG" 2>&1; then
+    # The shell steps below can't touch Tailscale, so say how to turn its address off by hand.
+    echo "Phone access's cleanup couldn't run, so a Tailscale address for it may still be up: turn it off with: tailscale serve --https=443 off" | tee -a "$LOG" >&2
+  fi
+  rm -f "$PHONE_PLIST"
+  launchctl bootout "gui/$(id -u)/$PHONE_LABEL" >/dev/null 2>&1 || :
+}
+
+if [ "${1:-}" = --serve-always ]; then
+  retire_phone
+  exit 0
+fi
+
 [ -n "$UV" ] || fail "Personal Finance needs uv, which is not installed. Open Terminal and run:
 
 sh \"$ROOT/install.sh\"
@@ -103,8 +131,9 @@ connections() {
   lsof -nP -a -p "$2" -iTCP:"$1" -sTCP:ESTABLISHED 2>/dev/null | awk 'NR > 1' | wc -l | tr -d ' '
 }
 
-# The phone's home-screen icon, served from Streamlit's static folder (gitignored). Drawn again
-# whenever icon.py is newer, so an update that changes the icon changes the phone's too.
+# The home-screen icon (for a phone's Add to Home Screen), served from Streamlit's static folder
+# (gitignored). Drawn again whenever icon.py is newer, so an update that changes the icon changes
+# the phone's too.
 draw_icon() {
   [ static/apple-touch-icon.png -nt icon.py ] || "$UV" run --quiet icon.py static/apple-touch-icon.png || :
 }
@@ -116,11 +145,11 @@ tab_icon() {
   "$UV" run --quiet icon.py --favicon || :
 }
 
-# The names the page answers (server.allowedHosts): config.toml's, plus the Mac's own address when
-# phone access is set up (phone.py reads phone.json). Streamlit takes the whole list or none, so
+# The names the page answers (server.allowedHosts): config.toml's, plus any a server's deploy sets
+# (hosts.py). Streamlit takes the whole list or none, so
 # this is passed as STREAMLIT_SERVER_ALLOWED_HOSTS; empty, config.toml's list stands.
 page_hosts() {
-  "$UV" run --quiet phone.py hosts 2>/dev/null || :
+  "$UV" run --quiet hosts.py 2>/dev/null || :
 }
 
 # A page starts on the newest version: before starting one, bring this copy up to date, as
@@ -152,20 +181,6 @@ link_app() {
   nohup /bin/sh -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done; exec /bin/sh "$2" --link "$3"' \
     link_app "$applet_pid" "$ROOT/install.sh" "$applet" >>"$LOG" 2>&1 </dev/null &
 }
-
-# --serve-always PORT: what phone access's LaunchAgent runs. Becomes the page, in this same
-# process, so launchd can see it stop and start it again; no idle stop.
-if [ "${1:-}" = --serve-always ]; then
-  port=$2
-  update_copy
-  draw_icon
-  tab_icon
-  echo "$$ $port" >"$PIDFILE"
-  STREAMLIT_SERVER_ALLOWED_HOSTS=$(page_hosts)
-  export STREAMLIT_SERVER_ALLOWED_HOSTS
-  exec "$UV" run streamlit run dashboard.py --server.port "$port" --server.address localhost \
-    --server.headless true
-fi
 
 # --serve PORT: what start_on runs in the background. Runs the page and watches it: once it has
 # had no connections for IDLE_MINUTES, it stops it.
@@ -200,10 +215,6 @@ if [ "${1:-}" = --serve ]; then
 fi
 
 if [ "${1:-}" = --stop ]; then
-  if launchctl print "gui/$(id -u)/io.github.batteys.bs-personal-finance.page" >/dev/null 2>&1; then
-    echo "Phone access keeps the page running. To stop it, turn phone access off: uv run phone.py disable"
-    exit 0
-  fi
   if [ -f "$PIDFILE" ] && read -r pid port <"$PIDFILE" && kill "$pid" 2>/dev/null; then
     echo "Stopped the page on port $port."
   else
@@ -236,6 +247,7 @@ All of it is in $LOG"
   done
 }
 
+retire_phone   # before our_port: a page the old agent kept is taken down, not opened
 if port=$(our_port); then
   link_app   # a page that's starting runs it in --serve
   open_page "$port"

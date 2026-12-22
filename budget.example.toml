@@ -9,6 +9,29 @@
 #   commuter_benefit  (minus the line named in covers, up to the monthly cap)
 #   surplus
 # class is Necessary, Discretionary or Surplus. Groups are shown in the order they first appear.
+#
+# Optional, and off in this example. An [[adjustment]] changes one typed line's amount in some months:
+# months are 1 (January) to 12 (December), year (optional) limits it to that year, and exactly one of
+# set (the month's amount), add (dollars added to the usual month) or percent (a change in percent,
+# so 200 is three times the usual month) says how. funding = "year" keeps the line's total for the
+# year by lowering its other months; left out, the month's surplus pays. To try one, remove the #s
+# and put the tables at the end of the file, after the [[line]] tables.
+#
+#   [[adjustment]]
+#   item = "Gifts & donations"
+#   months = [11, 12]
+#   set = 300
+#   funding = "year"
+#   note = "Holiday gifts"
+#
+#   [[adjustment]]
+#   item = "Travel"
+#   year = 2027
+#   months = [6]
+#   add = 500
+#
+# Classes default to Necessary, Discretionary and Surplus. Add [[class]] tables (a name each, Surplus
+# always among them) to use your own, and `saving = true` on a [[line]] to count it in "Your saving".
 
 [income]
 salary = 100_000                      # annual, gross

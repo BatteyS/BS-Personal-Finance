@@ -109,6 +109,7 @@ def test_the_desktop_app_answers_the_launch_link(tmp_path):
 
 APP_ID = "io.github.batteys.bs-personal-finance"
 on_a_mac = pytest.mark.skipif(platform.system() != "Darwin", reason="osacompile builds the app only on a Mac")
+not_on_windows = pytest.mark.skipif(platform.system() == "Windows", reason="runs launch.sh, which needs a Mac or Linux shell")
 
 
 def old_app(folder: Path, script: str = "on run\nend run\n", bundle_id: str = APP_ID) -> Path:
@@ -226,7 +227,7 @@ def test_the_launcher_asks_for_the_link_for_the_app_that_ran_it_once_that_app_ha
 def test_the_launcher_brings_the_copy_up_to_date_before_starting_a_page():
     launcher = (ROOT / "launch.sh").read_text(encoding="utf-8")
     assert 'run --quiet updates.py update' in launcher and "PF_NO_UPDATE" in launcher
-    assert launcher.count("\n  update_copy\n") == 1  # under phone access's LaunchAgent
+    assert launcher.count("\n  update_copy\n") == 0  # only the one before a fresh page, below
     assert "rm -f \"$PIDFILE\"\nupdate_copy\n" in launcher  # before a fresh page, never for one already up
 
 
@@ -279,3 +280,104 @@ def test_stop_still_stops_this_copys_page_after_the_move(tmp_path):
     (copy / "data" / "server.url").write_text("https://finance.example.ts.net\n", encoding="utf-8")
     stopped = run_launcher(copy, "--stop")
     assert stopped.returncode == 0 and "https://" not in stopped.stdout
+
+
+# ---------------------------------------------------------------- phone access, taken down on update
+
+PHONE_LABEL = "io.github.batteys.bs-personal-finance.page"
+
+
+def phone_copy(tmp_path: Path, plist: bool, loaded: bool = False) -> Path:
+    """A copy with launch.sh, stand-ins for uv and launchctl that write what they were asked into
+    `calls`, and a home holding phone access's LaunchAgent file when `plist` (and its job loaded when
+    `loaded`). Nothing real runs: no streamlit, no launchd."""
+    copy = tmp_path / "copy"
+    stubs = copy / "home" / ".local" / "bin"  # launch.sh puts $HOME/.local/bin first on PATH, after
+    stubs.mkdir(parents=True)                 # macOS's path_helper has put /usr/bin ahead of anything else
+    shutil.copy(ROOT / "launch.sh", copy / "launch.sh")
+    calls = copy / "calls"
+    (stubs / "uv").write_text(f'#!/bin/sh\necho "uv $*" >>"{calls}"\n', encoding="utf-8")
+    (stubs / "launchctl").write_text(
+        f'#!/bin/sh\necho "launchctl $*" >>"{calls}"\n'
+        f'case $1 in print) [ -e "{copy}/loaded" ] ;; bootout) rm -f "{copy}/loaded" ;; esac\n', encoding="utf-8")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    if loaded:
+        (copy / "loaded").touch()
+    agents = copy / "home" / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    if plist:
+        (agents / f"{PHONE_LABEL}.plist").write_text("<plist/>", encoding="utf-8")
+    return copy
+
+
+def calls_of(copy: Path) -> list[str]:
+    seen = copy / "calls"
+    return seen.read_text(encoding="utf-8").splitlines() if seen.exists() else []
+
+
+@not_on_windows
+def test_the_old_phone_agent_s_launch_takes_it_down_instead_of_starting_a_page(tmp_path):
+    """After an update, launchd runs the new launch.sh with the old --serve-always flag. It runs the
+    cleanup, then takes the agent down (its file first, then the job last), and starts no page."""
+    copy = phone_copy(tmp_path, plist=True, loaded=True)
+    stopped = run_launcher(copy, "--serve-always", "8501")
+    assert stopped.returncode == 0, stopped.stderr
+    calls = calls_of(copy)
+    assert calls[0] == "uv run --quiet phone_cleanup.py"  # the file is there, so launchd isn't even asked
+    assert calls[-1] == "launchctl bootout gui/%d/%s" % (os.getuid(), PHONE_LABEL)
+    assert not any("streamlit" in call for call in calls)
+    assert not (copy / "home" / "Library" / "LaunchAgents" / f"{PHONE_LABEL}.plist").exists()
+    assert not (copy / ".page.pid").exists()
+
+
+@not_on_windows
+def test_the_old_phone_flag_does_nothing_where_phone_access_is_gone(tmp_path):
+    copy = phone_copy(tmp_path, plist=False)
+    assert run_launcher(copy, "--serve-always", "8501").returncode == 0
+    assert not [call for call in calls_of(copy) if "bootout" in call or "phone_cleanup" in call]
+
+
+@not_on_windows
+def test_a_failed_cleanup_says_how_to_turn_the_tailscale_address_off(tmp_path):
+    copy = phone_copy(tmp_path, plist=True)
+    (copy / "home" / ".local" / "bin" / "uv").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    done = run_launcher(copy, "--serve-always", "8501")
+    assert done.returncode == 0 and "tailscale serve --https=443 off" in done.stderr
+    assert not (copy / "home" / "Library" / "LaunchAgents" / f"{PHONE_LABEL}.plist").exists()
+
+
+@not_on_windows
+def test_the_old_phone_flag_takes_the_agent_down_even_with_no_uv(tmp_path):
+    copy = phone_copy(tmp_path, plist=True)
+    (copy / "home" / ".local" / "bin" / "uv").unlink()
+    done = run_launcher(copy, "--serve-always", "8501")
+    assert done.returncode == 0 and not (copy / "home" / "Library" / "LaunchAgents" / f"{PHONE_LABEL}.plist").exists()
+    assert calls_of(copy)[-1].startswith("launchctl bootout ")
+
+
+def run_retire_phone(copy: Path) -> subprocess.CompletedProcess:
+    """launch.sh's retire_phone on its own, as a normal start runs it."""
+    text = (ROOT / "launch.sh").read_text(encoding="utf-8")
+    block = text[text.index("PHONE_LABEL="):text.index('if [ "${1:-}" = --serve-always ]')]
+    stubs = copy / "home" / ".local" / "bin"
+    env = {"HOME": str(copy / "home"), "PATH": f"{stubs}:/usr/bin:/bin"}
+    script = f'UV="{stubs}/uv"; LOG="{copy}/log"\n{block}\nretire_phone\n'
+    return subprocess.run(["/bin/sh", "-c", script], env=env, capture_output=True, text=True, timeout=30)
+
+
+@not_on_windows
+def test_a_normal_start_takes_down_a_phone_agent_it_finds_and_leaves_none_alone(tmp_path):
+    copy = phone_copy(tmp_path, plist=False, loaded=False)
+    assert run_retire_phone(copy).returncode == 0
+    assert [call.split()[1] for call in calls_of(copy)] == ["print"]  # asked once, did nothing
+
+    loaded_only = phone_copy(tmp_path / "b", plist=False, loaded=True)  # the file was deleted by hand
+    assert run_retire_phone(loaded_only).returncode == 0
+    assert calls_of(loaded_only)[-1].startswith("launchctl bootout ")
+    assert any(call.endswith("phone_cleanup.py") for call in calls_of(loaded_only))
+
+
+def test_the_installer_refuses_the_removed_phone_option():
+    refused = subprocess.run(["sh", str(ROOT / "install.sh"), "--phone"], capture_output=True, text=True)
+    assert refused.returncode == 1 and "--phone isn't an option" in refused.stderr
