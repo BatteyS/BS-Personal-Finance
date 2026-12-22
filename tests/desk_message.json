@@ -1,0 +1,14 @@
+{
+ "version": 1,
+ "day": "2026-11-07",
+ "positions": [
+  {"account": "Brokerage", "symbol": "SPAXX", "quantity": null, "price": null, "value": 1500.25, "cost_basis": null},
+  {"account": "Brokerage", "symbol": "ACME", "quantity": 10.0, "price": 120.0, "value": 1200.0, "cost_basis": 1000.0},
+  {"account": "Brokerage", "symbol": "-ACME270115C150", "quantity": -1.0, "price": 2.5, "value": -250.0, "cost_basis": -300.0},
+  {"account": "Brokerage", "symbol": "PENDING", "quantity": null, "price": null, "value": -40.0, "cost_basis": null},
+  {"account": "Brokerage 2", "symbol": "WIDG", "quantity": 5.0, "price": 40.0, "value": 200.0, "cost_basis": null},
+  {"account": "401(k)", "symbol": "OTHER1", "quantity": 100.0, "price": 80.0, "value": 8000.0, "cost_basis": 7600.0},
+  {"account": "Roth IRA", "symbol": "FAKEX", "quantity": 2.5, "price": 80.0, "value": 200.0, "cost_basis": 150.0},
+  {"account": "HSA", "symbol": "912828YY0", "quantity": 1000.0, "price": 99.5, "value": 995.0, "cost_basis": 990.0}
+ ]
+}

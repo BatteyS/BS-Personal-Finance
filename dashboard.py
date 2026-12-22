@@ -156,6 +156,7 @@ try:
     import budget
     import categorize
     import config
+    import desk_send
     import formats
     import icon
     import load
@@ -319,6 +320,7 @@ def import_panel() -> None:
         if st.button("Import", type="primary", disabled=not uploads):
             paths = [actions.save_upload(upload.name, upload.getvalue()) for upload in uploads]
             st.session_state["import_results"] = actions.import_files(paths)
+            st.session_state.pop("desk_note", None)  # an earlier send's line, no longer news
             st.session_state["upload_round"] = round_number + 1  # a fresh key empties the uploader
             st.rerun()
         for result in st.session_state.get("import_results", []):
@@ -341,6 +343,8 @@ def import_panel() -> None:
             elif result.get("institution") == load.POSITIONS:
                 day = date.fromisoformat(result["as_of"])
                 st.caption(f"{result['file']}: Fidelity positions, {result['accounts']} accounts as of {day:%b} {day.day}.")
+                if result.get("desk") and not outdated(result["desk_state"]):
+                    desk_line(result["desk_state"], result["desk"])
                 if result.get("skipped"):
                     st.warning(f"{result['file']}: not among your accounts yet, so skipped: {', '.join(result['skipped'])}.")
                     if "path" in result and st.button("Add them", key=f"add_{result['file']}",
@@ -351,6 +355,7 @@ def import_panel() -> None:
                 day = date.fromisoformat(result["as_of"])
                 count = result["accounts"]
                 st.caption(f"{result['file']}: holdings for {count} account{'s' * (count != 1)} as of {day:%b} {day.day}.")
+        desk_panel()
         split_warnings()
         receipt_status()
         last = queries.last_import()
@@ -365,6 +370,46 @@ def import_panel() -> None:
                 st.error(str(error))
         categories_panel()
         update_panel()
+
+
+def desk_line(state: str, text: str) -> None:
+    """What became of a positions file on its way to analyst-desk. A reason may quote analyst-desk, so only the
+    page's own bold words are read as markup."""
+    words = "**".join(queries.plain_markdown(part) for part in text.split("**"))
+    (st.caption if state == "sent" else st.warning)(words)
+
+
+def outdated(state: str) -> bool:
+    """A "not sent yet" line once nothing waits any more: it went since, from here or another tab."""
+    return state == "waiting" and not desk_send.waiting()
+
+
+def send_waiting() -> None:
+    """Send what analyst-desk hasn't accepted yet, and bring the lines on the page up to date."""
+    outcomes = desk_send.send_pending()
+    st.session_state["desk_checked"] = True
+    for result in st.session_state.get("import_results", []):
+        outcome = outcomes.get(result.get("desk_day"))
+        if outcome and result.get("desk_state") != "sent":
+            result |= {"desk": outcome.text, "desk_state": outcome.state}
+    st.session_state["desk_note"] = [outcome for outcome in outcomes.values()]
+
+
+def desk_panel() -> None:
+    """Under the import results: a message still waiting for analyst-desk is sent once when a session starts and
+    again on Send now. Nothing shows unless sending is set up (desk_send)."""
+    if not desk_send.enabled():
+        return
+    if not st.session_state.get("desk_checked"):
+        send_waiting()
+    shown = [result.get("desk") for result in st.session_state.get("import_results", [])]
+    for outcome in st.session_state.get("desk_note", []):
+        if outcome.text not in shown and not outdated(outcome.state):
+            desk_line(outcome.state, outcome.text)
+            shown.append(outcome.text)
+    if desk_send.waiting() and st.button("Send now", help="Send the positions that analyst-desk hasn't accepted yet."):
+        send_waiting()
+        st.rerun()
 
 
 def split_warnings() -> None:
@@ -425,6 +470,7 @@ def check_inbox(settled: list[str] | None = None) -> None:
     st.session_state.pop("inbox_busy", None)
     if outcome["results"]:  # beside an earlier import's results, so a form still waiting stays
         st.session_state["import_results"] = [*st.session_state.get("import_results", []), *outcome["results"]]
+        st.session_state.pop("desk_note", None)
 
 
 def inbox_panel() -> None:
@@ -625,6 +671,7 @@ def finish_teaching(result: dict, outcome: list[dict], replaced: list[dict] = ()
     st.session_state["import_results"] = [
         *(other for other in st.session_state.get("import_results", []) if not any(other is old for old in gone)),
         *outcome]
+    st.session_state.pop("desk_note", None)
     st.rerun()
 
 

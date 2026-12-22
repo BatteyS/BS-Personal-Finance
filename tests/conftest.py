@@ -37,8 +37,11 @@ def test_accounts(monkeypatch, tmp_path):
     for name, file in {"DB_PATH": "finance.db", "RULES_PATH": "rules.csv", "EXPORTS_DIR": "exports",
                        "BUDGET_PATH": "budget.toml", "ACCOUNTS_PATH": "accounts.toml",
                        "SPLITS_PATH": "splits.csv", "ITEM_RULES_PATH": "item_rules.csv",
-                       "RECEIPTS_PATH": "receipts.csv", "RECEIPTS_DIR": "receipts"}.items():
-        monkeypatch.setattr(config, name, tmp_path / file)
+                       "RECEIPTS_PATH": "receipts.csv", "RECEIPTS_DIR": "receipts",
+                       # never the data folder's desk.url: a test would send to the real desk
+                       "DESK_URL_PATH": "desk.url", "DESK_TOKEN_PATH": "desk.token",
+                       "DESK_OUTBOX_PATH": "desk_outbox.json"}.items():
+        monkeypatch.setattr(config, name, tmp_path / file, raising=False)
     # Only the built-in categories unless a test adds some. Fresh lists, since adding one updates
     # them in place.
     monkeypatch.setattr(config, "CATEGORIES_PATH", tmp_path / "categories.toml")

@@ -50,7 +50,7 @@ ENGINE = [
     "CLAUDE.md", "LICENSE", "README.md", "pyproject.toml", "uv.lock",
     "accounts.example.toml", "budget.example.toml", "categories.example.toml", "formats.example.toml",
     "rules.example.csv", "item_rules.example.csv",
-    "actions.py", "budget.py", "categorize.py", "config.py", "dashboard.py", "db.py", "export_public.py",
+    "actions.py", "budget.py", "categorize.py", "config.py", "dashboard.py", "db.py", "desk_send.py", "export_public.py",
     "formats.py", "load.py", "ofx.py", "queries.py", "receipts.py", "scrub.py", "statements.py", "updates.py",
     "install.sh", "launch.sh", "install.ps1", "launch.pyw", "hosts.py", "phone_cleanup.py", "icon.py", "tokens.py", "assets/*",
     "Dockerfile", ".dockerignore", "docker-compose.yml", "deploy/*",

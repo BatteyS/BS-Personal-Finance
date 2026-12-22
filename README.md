@@ -85,6 +85,14 @@ The page can run as one container on a home server too, so the server can be hea
 
 The sidebar's **Update** button doesn't appear in a container; to update, pull and run the same command. The data folder is never touched by an update, and it holds every export and `finance.db`, so back it up the way you would the laptop's.
 
+### Send positions to analyst-desk (optional)
+
+If you also run analyst-desk and its `desk receive` service on another computer, one upload of a Fidelity positions download here is enough. Put two files in the data folder: `desk.url`, one line with the address `desk receive` listens on (`http://<that computer>:<port>/positions`), and `desk.token`, a copy of the token that service made (copy the file; don't open or paste it). Without `desk.url` nothing is ever sent.
+
+After an import, the line under the file says what happened, for example **Sent to analyst-desk: 14 positions in 4 accounts as of Nov 7.** What leaves is a message built field by field: the day and, for each holding in a brokerage, retirement or health savings account, a label made from the account's kind (Brokerage, 401(k), Roth IRA, IRA, HSA), the symbol, quantity, price, value and cost basis. Never account numbers or names, descriptions, the other columns, the file, cash management accounts or anything from a bank or card. A symbol that isn't a ticker, option or CUSIP goes as OTHER1, OTHER2.
+
+Nothing is sent when something looks like an account number, a needed column is gone, the file has no date, another file of the same day couldn't be imported, or an account isn't set up yet (click **Add them**). If the other computer doesn't answer, the message waits in the data folder and goes again when you next open the page, or on **Send now**. The same file twice changes nothing there, and a later upload of a day replaces that day. It is plain HTTP, for your home network only. The page has no sign-in, so anyone who can upload a file here can change what analyst-desk shows.
+
 ## Updating
 
 **Personal Finance** on the Desktop brings your copy up to date each time it starts the page, so you normally run the newest version without doing anything. An update is a fast-forward of your copy to the newest release: it never writes over a change of yours, and skips quietly when you're offline. Versions are numbered after the change they were published for, v1.20 and so on, and each is a release at [github.com/BatteyS/BS-Personal-Finance/releases](https://github.com/BatteyS/BS-Personal-Finance/releases).
@@ -143,6 +151,8 @@ Moves between your own accounts (a card payment, cash to brokerage) are matched 
 | `item_rules.csv` | Your rules for the items on receipts, matched against the product name |
 | `receipts.csv` | Receipts you typed in: each one's items, tax, shipping and discount, and the name of its attachment |
 | `receipts/` | Receipts (PDFs, photos) you attached to a row, kept and opened from the page, never read |
+| `desk.url`, `desk.token` | Only if you send positions to analyst-desk: its address and token |
+| `desk_outbox.json` | The positions message that waits until analyst-desk accepts it (holdings, no account numbers) |
 | `inbox/` | Exports waiting to import, and `held/` for any the page couldn't import by itself |
 | `formats.toml` | The layouts of other banks' files, and which account an OFX file belongs to |
 | `phone.json` | Left over from phone access, which was removed on 18 Dec 2026. Nothing reads it now but the export's personal-data check; delete it when you like |

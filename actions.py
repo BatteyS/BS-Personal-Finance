@@ -29,6 +29,7 @@ import budget
 import categorize
 import config
 import db
+import desk_send
 import formats
 import load
 import receipts
@@ -110,9 +111,12 @@ def import_files(paths: list[Path]) -> list[dict]:
     """Load saved exports, then recategorize everything; return load's result for each file.
 
     If rules.csv or categories.toml can't be read, the files stay loaded (their new rows show as
-    uncategorized) and the error is added as one more result.
+    uncategorized) and the error is added as one more result. Positions then go on to
+    analyst-desk, if that is set up (desk_send).
     """
-    return recategorize_after(load.load_files(paths))
+    results = recategorize_after(load.load_files(paths))
+    desk_send.after_import(paths, results)
+    return results
 
 
 def recategorize_after(results: list[dict]) -> list[dict]:
@@ -328,6 +332,7 @@ def import_inbox(inbox: Path | None = None, now: float | None = None, settled: I
     Raises OSError when the inbox itself can't be made or locked, a permissions problem the page shows."""
     folder = inbox or config.INBOX_DIR
     folder.mkdir(parents=True, exist_ok=True)
+    saved_files: list[Path] = []  # where each was saved, for desk_send
     with inbox_lock(folder, now) as mine:
         if not mine:
             return {"busy": True}
@@ -336,6 +341,7 @@ def import_inbox(inbox: Path | None = None, now: float | None = None, settled: I
         for path in inbox_files(folder, now, settled):
             try:
                 saved = save_upload(path.name, path.read_bytes())
+                saved_files.append(saved)
                 [result] = load.load_files([saved], imported_at=imported_at)
             except Exception as error:  # noqa: BLE001: one bad file must not stop every check after it
                 result = {"file": path.name, "error": f"it couldn't be imported ({type(error).__name__}: {error})"}
@@ -353,6 +359,7 @@ def import_inbox(inbox: Path | None = None, now: float | None = None, settled: I
             results.append(result)
         if results:
             results = recategorize_after(results)
+            desk_send.after_import(saved_files, results)
         return {"busy": False, "results": results}
 
 

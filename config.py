@@ -26,6 +26,10 @@ ITEM_RULES_PATH = DATA_DIR / "item_rules.csv"  # product-name rules for receipt 
 ITEM_RULES_EXAMPLE = Path(__file__).resolve().parent / "item_rules.example.csv"
 RECEIPTS_PATH = DATA_DIR / "receipts.csv"  # receipts typed on the page, one line per item, tax, shipping or discount
 RECEIPTS_DIR = DATA_DIR / "receipts"  # PDFs and photos attached to typed receipts: stored and opened, never read
+# Sending positions to analyst-desk (desk_send.py). Off unless desk.url is there.
+DESK_URL_PATH = DATA_DIR / "desk.url"  # where `desk receive` listens
+DESK_TOKEN_PATH = DATA_DIR / "desk.token"  # copied from the desk's computer, never typed or shown
+DESK_OUTBOX_PATH = DATA_DIR / "desk_outbox.json"  # the message that waits until it is accepted
 # Exports saved here are imported by the page itself (see docs/spec.md, Easier updates and finer
 # detail, 7a). FINANCE_INBOX_DIR puts it elsewhere; on a server it is inbox/ in the mounted data folder.
 INBOX_DIR = Path(os.environ.get("FINANCE_INBOX_DIR") or DATA_DIR / "inbox")
