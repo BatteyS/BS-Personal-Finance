@@ -3,7 +3,8 @@
 # carries personal data: the same check export_public.py runs before an export. There is no
 # data folder here, so the check reads its terms from git and, in the private repo, from
 # tests/accounts.samples.toml. A second job builds the container image (Dockerfile), starts it on
-# an empty data folder and checks that it answers, so the server's deploy is never the first build.
+# an empty data folder, checks that it answers and runs the rules in it as an import does, so the
+# server's deploy is never the first build.
 
 name: tests
 
@@ -45,6 +46,8 @@ jobs:
           curl -fsS http://127.0.0.1:8501/_stcore/health | grep -q ok
           docker exec page /app/.venv/bin/python -c "import dashboard"
           test -f "$RUNNER_TEMP/data/finance.db"
+      - name: The rules run in the image, as every import runs them
+        run: docker exec page /app/.venv/bin/python -c "import actions; actions.rerun_rules()"
       - name: What the page printed
         if: always()
         run: docker logs page || true

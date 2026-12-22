@@ -254,7 +254,8 @@ if "streamlit" in args:
     uv.chmod(0o755)
     port = free_port()
     env = {**os.environ, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}", "LOCALAPPDATA": str(tmp_path / "local"),
-           "PF_PORT": str(port), "PF_NO_BROWSER": "1", "PF_NO_UPDATE": "1"}
+           "PF_PORT": str(port), "PF_NO_BROWSER": "1", "PF_NO_UPDATE": "1",
+           "HOME": str(tmp_path / "home")}  # the launcher puts ~/.local/bin first, where uv's installer puts uv
     pidfile = copy / ".page.pid"
 
     def launch(*args: str) -> subprocess.CompletedProcess:

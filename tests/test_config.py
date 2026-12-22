@@ -1,5 +1,6 @@
 """Tests for reading accounts files. Nothing here is real data."""
 
+import fnmatch
 from pathlib import Path
 
 import pytest
@@ -86,6 +87,22 @@ def test_the_shipped_files_load():
     for path in (config.ACCOUNTS_EXAMPLE, HERE / "accounts.toml", HERE / "accounts.samples.toml"):
         if path.exists():  # the samples' accounts are only in the private copy
             assert config.read_accounts(path)["accounts"], path
+
+
+def test_the_image_keeps_every_example_file():
+    """.dockerignore leaves every *.csv out of the image and lets the examples back in by name. The
+    page copies them into an empty data folder, so one left out crashes the container's first import.
+    Each line is matched against the name, and the last one that matches decides, as Docker does."""
+    lines = (HERE.parent / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    patterns = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    examples = sorted(path.name for path in HERE.parent.glob("*.example.*"))
+    assert "item_rules.example.csv" in examples and "rules.example.csv" in examples
+    for name in examples:
+        kept = True
+        for pattern in patterns:
+            if fnmatch.fnmatchcase(name, pattern.removeprefix("!").rstrip("/")):
+                kept = pattern.startswith("!")
+        assert kept, f"{name} is left out of the image"
 
 
 def test_the_tests_never_use_the_data_folders_accounts():
