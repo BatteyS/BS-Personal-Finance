@@ -23,6 +23,7 @@ def use_accounts(monkeypatch, path: Path) -> None:
     monkeypatch.setattr(config, "TRANSFER_PAIRS", settings["transfer_pairs"])
     monkeypatch.setattr(config, "PLANNED_CAPS", settings["planned_caps"])
     monkeypatch.setattr(config, "CONTRIBUTIONS_PER_YEAR", settings["contributions_per_year"])
+    monkeypatch.setattr(config, "NET_WORTH_START", settings["net_worth_start"])
     monkeypatch.setattr(config, "ACCOUNTS_SOURCE", path)
 
 

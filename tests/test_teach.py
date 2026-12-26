@@ -502,7 +502,7 @@ def test_the_page_asks_what_each_fidelity_account_is(started_by_the_page, tmp_pa
     page.session_state["import_results"] = [unknown]
     page.run()
     assert not page.exception
-    assert page.subheader[0].value == "Teach this file"
+    assert page.subheader[0].value == "Add 5 Fidelity accounts"
     assert any("Fidelity accounts not among yours yet" in warning.value for warning in page.warning)
     row = {label: f"{prefix}_{load.normalize(label)}" for label in FIDELITY_LABELS}
     assert page.selectbox(key=f"{row['Individual - TOD']}_account").options == ["A new account…"]  # none at Fidelity
@@ -532,7 +532,7 @@ def test_saving_one_fidelity_form_imports_the_other_files_waiting_on_the_same_ac
     page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
     page.session_state["import_results"] = results
     page.run()
-    assert page.subheader[0].value == "Teach these 2 files"
+    assert page.subheader[0].value == "Add 5 Fidelity accounts"
     page.button(key="fidelity_Oct.csv_save").click().run()
     assert not page.exception
     assert not [heading for heading in page.subheader if heading.value.startswith("Teach")]
@@ -613,7 +613,7 @@ def test_accounts_a_positions_file_skipped_can_be_added_from_the_sidebar(tmp_pat
     assert not page.exception
     assert not [heading for heading in page.subheader if heading.value.startswith("Teach")]  # only when asked
     page.button(key=f"add_{result['file']}").click().run()
-    assert page.subheader[0].value == "Teach this file"
+    assert page.subheader[0].value == "Add a Fidelity account"
     options = page.selectbox(key=f"{prefix}_KIDS SAVINGS_account").options
     assert "Joint, which Fidelity now calls this" in options
     assert "Individual, which Fidelity now calls this" not in options  # the file has it under its own name

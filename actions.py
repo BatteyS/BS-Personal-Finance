@@ -116,7 +116,47 @@ def import_files(paths: list[Path]) -> list[dict]:
     """
     results = recategorize_after(load.load_files(paths))
     desk_send.after_import(paths, results)
+    open_forms_again(results)
     return results
+
+
+def without_download_time(path: Path) -> bytes:
+    """A file's bytes less Fidelity's "Date downloaded" line, which differs on every download."""
+    return re.sub(rb"(?im)^.*date downloaded.*$", b"", path.read_bytes())
+
+
+def uploaded_before(path: Path) -> bool:
+    """Whether another saved upload holds this file's bytes, the download time aside."""
+    data = without_download_time(path)
+    return any(other != path and other.is_file() and without_download_time(other) == data
+               for other in path.parent.iterdir())
+
+
+def open_forms_again(results: list[dict]) -> None:
+    """A positions file uploaded a second time while some of its accounts still aren't yours was most
+    likely uploaded to get past the message: mark it as waiting on them, so the page opens the form
+    by itself, as Add them does."""
+    for result in results:
+        if result.get("skipped") and "path" in result and uploaded_before(Path(result["path"])):
+            result.update(unknown="fidelity", labels=result["skipped"])
+
+
+def open_forms_for_skipped_again(results: list[dict], earlier: list[dict]) -> None:
+    """The same for an upload that skips an account an earlier import on this page already skipped,
+    whatever else differs in it (a later download has other prices). It takes over the key of a
+    form open for one of those accounts, so what was typed there stays."""
+    seen = {load.normalize(label) for result in earlier for label in result.get("skipped", [])}
+    open_forms = [result for result in earlier if result.get("unknown") == "fidelity" and result.get("skipped")]
+    for result in results:
+        names = set(map(load.normalize, result.get("skipped", [])))
+        if not names & seen:
+            continue
+        result.update(unknown="fidelity", labels=result["skipped"])
+        for old in open_forms:
+            if names & set(map(load.normalize, old["skipped"])):
+                result["form_key"] = old.get("form_key", old["file"])
+                open_forms.remove(old)  # two forms must not share a key
+                break
 
 
 def recategorize_after(results: list[dict]) -> list[dict]:
@@ -283,7 +323,7 @@ def why_held(result: dict) -> str:
     rejection otherwise quotes."""
     if result.get("skipped"):
         return ("Its other accounts imported; these aren't among yours yet: " + ", ".join(result["skipped"])
-                + ". Open the page and click Add them, or Try held files again.\n")
+                + ". Open the page and click Add them (a form opens at the top of the page), or Try held files again.\n")
     if result.get("unknown"):
         return "This file needs teaching: open the page and click Try held files again, then teach it there.\n"
     return f"The page couldn't import this file: {result.get('error', 'no reason given')}\n"
@@ -360,6 +400,7 @@ def import_inbox(inbox: Path | None = None, now: float | None = None, settled: I
         if results:
             results = recategorize_after(results)
             desk_send.after_import(saved_files, results)
+            open_forms_again(results)
         return {"busy": False, "results": results}
 
 
@@ -1302,5 +1343,38 @@ def save_pay_schedule(per_year: dict[str, int], planned: list[str]) -> bool:
             document["planned"] = tomlkit.table()
         budget.set_toml_value(document["planned"], "caps", sorted(planned))
     replace_checked(config.ACCOUNTS_PATH, tomlkit.dumps(document), config.read_accounts)
+    config.reload_accounts()
+    return True
+
+
+def save_net_worth_start(day: date | None) -> bool:
+    """Write the day the net worth history starts on into accounts.toml ([net_worth] start), or take
+    it out (None, to show everything again), keeping its comments and layout, and reload the accounts
+    in place. Only the file changes: no reading or transaction is touched. Returns whether anything
+    changed."""
+    if day == config.NET_WORTH_START:
+        return False
+    if not your_accounts():
+        raise config.AccountsError("The day is kept with your accounts, and there are none yet: import a bank "
+                                   "export and teach it to the page first.")
+    if day and day > date.today():
+        raise config.AccountsError("The history can't start after today.")
+    config.read_accounts(config.ACCOUNTS_PATH)  # a file broken since the page read it is named, not parsed
+    text = config.ACCOUNTS_PATH.read_text(encoding="utf-8")
+    document = tomlkit.parse(text)
+    if day is None:
+        # Only the header and the start line go, as text: tomlkit would drop the comments after them too.
+        written, found = re.subn(r"(?m)^[ \t]*\[net_worth\][ \t]*(?:#.*)?\n((?:[ \t]*(?:#.*)?\n)*)[ \t]*start[ \t]*=.*(?:\n|$)",
+                                 r"\1", text)
+        if not found:  # written another way, such as net_worth = { start = ... }
+            document["net_worth"].pop("start")
+            written = tomlkit.dumps(document)
+        written = written.rstrip("\n") + "\n"
+    elif "net_worth" in document:
+        budget.set_toml_value(document["net_worth"], "start", day, render=date.isoformat)
+        written = tomlkit.dumps(document)
+    else:  # added as text at the end, so it never lands inside another table
+        written = f"{text.rstrip(chr(10))}\n\n[net_worth]\nstart = {day.isoformat()}\n"
+    replace_checked(config.ACCOUNTS_PATH, written, config.read_accounts)
     config.reload_accounts()
     return True

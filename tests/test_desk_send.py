@@ -258,7 +258,7 @@ def test_an_account_to_add_holds_the_whole_day_until_it_is_added(tmp_path, desk,
     known = export(tmp_path, rows=ROWS[1:5], name="a_" + NAME)
     new = export(tmp_path, rows=[row("Z00000009", "Someone Else", "WIDG")], name="b_" + NAME)
     results = actions.import_files([known, new])
-    assert [result["desk"] for result in results] == ["Not sent: click **Add them** first."] * 2
+    assert [result["desk"] for result in results] == ["Not sent: click **Add them** first. A form opens at the top of the page."] * 2
     assert not desk.received
     monkeypatch.setitem(config.ACCOUNTS, "extra", {
         "institution": "fidelity", "kind": "brokerage", "cap_key": None, "name": "Extra",
@@ -444,3 +444,121 @@ def test_a_new_import_drops_the_earlier_note(tmp_path, desk, monkeypatch):
     captions = [caption.value for caption in page.sidebar.caption]
     assert any("as of Nov 9" in text for text in captions)
     assert not any("Sent" in text and "as of Nov 7" in text for text in captions)
+
+
+def test_the_same_file_uploaded_again_opens_the_form_for_its_new_accounts(tmp_path, monkeypatch):
+    new = [row("Z00000009", "Someone Else", "WIDG")]
+    first = actions.save_upload(NAME, export(tmp_path, rows=ROWS[1:5] + new).read_bytes())
+    [result] = actions.import_files([first])
+    [label] = result["skipped"]
+    assert "unknown" not in result  # the message and Add them, first
+    again = actions.save_upload(NAME, first.read_bytes())
+    [result] = actions.import_files([again])
+    assert (result["unknown"], result["labels"], result["skipped"]) == ("fidelity", [label], [label])
+
+
+def test_a_new_download_shows_the_message_first(tmp_path):
+    new = [row("Z00000009", "Someone Else", "WIDG")]
+    first = actions.save_upload(NAME, export(tmp_path, rows=ROWS[1:5] + new).read_bytes())
+    actions.import_files([first])
+    later = export(tmp_path, rows=ROWS[1:4] + new, name="later_" + NAME)
+    [result] = actions.import_files([actions.save_upload(NAME, later.read_bytes())])
+    assert "unknown" not in result
+
+
+def test_the_page_says_the_form_opens_at_the_top_and_names_it(tmp_path, desk):
+    from streamlit.testing.v1 import AppTest
+
+    new = [row("Z00000009", "Someone Else", "WIDG")]
+    saved = actions.save_upload(NAME, export(tmp_path, rows=ROWS[1:5] + new).read_bytes())
+    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = actions.import_files([saved])
+    page = page.run()
+    warnings = " ".join(warning.value for warning in page.sidebar.warning)
+    assert "a form opens at the top of the page" in warnings and "A form opens at the top of the page" in warnings
+    [button] = [button for button in page.sidebar.button if button.label == "Add them"]
+    page = button.click().run()
+    assert not page.exception
+    assert [heading.value for heading in page.main.subheader][0] == "Add a Fidelity account"
+    warnings = " ".join(warning.value for warning in page.sidebar.warning)
+    assert "form at the top of the page" in warnings and "click **Add them**" not in warnings
+    assert any("Fidelity positions" in caption.value for caption in page.sidebar.caption)  # still says what it read
+
+
+NEW = [row("Z00000009", "Someone Else", "WIDG")]
+
+
+def upload(folder: Path, name: str = "one_" + NAME, **changes) -> Path:
+    """A positions export with an account that isn't yours, saved as an upload is."""
+    path = export(folder, name=name, **{"rows": ROWS[1:5] + NEW, **changes})
+    return actions.save_upload(NAME, path.read_bytes())
+
+
+def page_with(results: list[dict]):
+    from streamlit.testing.v1 import AppTest
+
+    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60)
+    page.session_state["import_results"] = results
+    return page.run()
+
+
+def test_a_second_download_of_the_same_positions_opens_the_form(tmp_path):
+    actions.import_files([upload(tmp_path)])
+    footer = [line.replace("1:42 a.m", "11:55 a.m") for line in FOOTER]
+    [result] = actions.import_files([upload(tmp_path, footer=footer)])
+    assert result["unknown"] == "fidelity"
+
+
+def test_an_account_skipped_earlier_in_the_session_opens_the_form(tmp_path):
+    earlier = actions.import_files([upload(tmp_path)])
+    moved = [*ROWS[1:4], row("Z00000009", "Someone Else", "WIDG", "2", "$1.00", "$2.00")]
+    results = actions.import_files([upload(tmp_path, rows=moved)])
+    assert "unknown" not in results[0]  # other prices: not the same file
+    actions.open_forms_for_skipped_again(results, earlier)
+    assert (results[0]["unknown"], results[0]["labels"]) == ("fidelity", results[0]["skipped"])
+    fresh = actions.import_files([upload(tmp_path, rows=ROWS[1:3] + NEW)])
+    actions.open_forms_for_skipped_again(fresh, [])
+    assert "unknown" not in fresh[0]
+
+
+def test_what_is_typed_in_the_form_stays_when_the_file_comes_in_again(tmp_path):
+    actions.import_files([upload(tmp_path)])
+    [first] = actions.import_files([upload(tmp_path)])
+    page = page_with([first])
+    [name] = [box for box in page.main.text_input if box.label == "Its name on this page"]
+    page = name.set_value("My typed name").run()
+    again = actions.import_files([upload(tmp_path)])
+    actions.open_forms_for_skipped_again(again, [first])  # as the Import button does
+    page.session_state["import_results"] = again
+    page = page.run()
+    assert not page.exception
+    assert [box.value for box in page.main.text_input if box.label == "Its name on this page"] == ["My typed name"]
+
+
+@pytest.mark.parametrize("button", ["Check inbox", "Try held files again"])
+def test_a_form_that_a_click_opens_is_brought_into_view(monkeypatch, button):
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", 0)
+    config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    unknown = "Posted,What,How much\n11/02/2026,SHOP,-1.00\n"
+    if button == "Try held files again":
+        (config.INBOX_DIR / "other.csv").write_text(unknown, encoding="utf-8")
+        actions.import_inbox()
+    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60).run()
+    assert "shown_forms" not in page.session_state
+    if button == "Check inbox":
+        (config.INBOX_DIR / "other.csv").write_text(unknown, encoding="utf-8")
+    [click] = [each for each in page.sidebar.button if each.label == button]
+    page = click.click().run()
+    assert not page.exception and page.session_state["shown_forms"] == 1
+
+
+def test_accounts_added_by_the_form_are_drawn_at_once(tmp_path):
+    actions.import_files([upload(tmp_path)])
+    page = page_with(actions.import_files([upload(tmp_path)]))
+    [save] = [each for each in page.main.button if each.label == "Save and import"]
+    page = save.click().run()
+    assert not page.exception
+    [pills] = [each for each in page.get("button_group") if each.label == "Lines"]
+    assert len(pills.value) == len(pills.options)

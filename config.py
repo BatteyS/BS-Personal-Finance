@@ -9,6 +9,7 @@ file holds nothing personal. See docs/spec.md, Config.
 import os
 import re
 import tomllib
+from datetime import date
 from pathlib import Path
 
 # Real data lives outside git: data/ in this repo on the laptop, /data in the container.
@@ -38,7 +39,7 @@ INBOX_DIR = Path(os.environ.get("FINANCE_INBOX_DIR") or DATA_DIR / "inbox")
 # (401(k) and IRA in October or November, HSA in May).
 CAPS = {
     2026: {"401k": 24_500, "roth": 7_500, "hsa": 4_400},
-    2027: {"401k": 25_500, "roth": 7_500, "hsa": 4_500},  # 401k and roth projected; hsa official
+    2027: {"401k": 25_500, "roth": 7_500, "hsa": 4_500},  # 401k and roth: IRS Notice 2026-66, 12 Nov 2026; hsa official
 }
 
 # Caps that count employer money. The 401(k) deferral cap doesn't; the HSA cap does.
@@ -57,8 +58,8 @@ class AccountsError(Exception):
 
 def read_accounts(path: Path) -> dict:
     """Read and check an accounts file. Returns accounts (key to institution, kind, cap_key, name,
-    and, at Fidelity, fidelity_label and fidelity_names where given), transfer_pairs, planned_caps
-    and contributions_per_year, in the shapes the rest of the code reads. Raises AccountsError
+    and, at Fidelity, fidelity_label and fidelity_names where given), transfer_pairs, planned_caps,
+    contributions_per_year and net_worth_start (a date, or None), in the shapes the rest of the code reads. Raises AccountsError
     naming the first problem, such as two accounts sharing a label or name, which would tie on
     every row that matches it."""
     try:
@@ -114,7 +115,13 @@ def read_accounts(path: Path) -> dict:
     if set(per_year) != CAP_KEYS or any(not isinstance(count, int) or count < 1 for count in per_year.values()):
         raise AccountsError(f"{path.name}: [contributions_per_year] needs a whole number for each of "
                             f"{', '.join(sorted(CAP_KEYS))}")
-    return {"accounts": accounts, "transfer_pairs": pairs, "planned_caps": planned, "contributions_per_year": per_year}
+    worth = raw.get("net_worth", {})
+    start = worth.get("start") if isinstance(worth, dict) else None
+    if not isinstance(worth, dict) or set(worth) - {"start"} or (start is not None and type(start) is not date):
+        raise AccountsError(f"{path.name}: [net_worth] takes one line, start = a date without quotes or a time, "
+                            "like start = 2026-12-22")
+    return {"accounts": accounts, "transfer_pairs": pairs, "planned_caps": planned, "contributions_per_year": per_year,
+            "net_worth_start": start}
 
 
 ACCOUNTS_SOURCE = ACCOUNTS_PATH if ACCOUNTS_PATH.exists() else ACCOUNTS_EXAMPLE
@@ -126,12 +133,15 @@ TRANSFER_PAIRS = _settings["transfer_pairs"]
 PLANNED_CAPS = _settings["planned_caps"]
 # Contributions per year for each cap, for the pace slack: 26 biweekly, 24 twice a month, 12 monthly.
 CONTRIBUTIONS_PER_YEAR = _settings["contributions_per_year"]
+# The day the net worth history starts on ([net_worth] start), or None for all of it: no balance is
+# shown for a day before it (queries.net_worth). Spending never reads it.
+NET_WORTH_START = _settings["net_worth_start"]
 
 
 def reload_accounts() -> None:
     """Read the accounts file again, after the page added an account to it. The settings above are
     updated in place, so every module that reads them sees the change without a restart."""
-    global ACCOUNTS_SOURCE
+    global ACCOUNTS_SOURCE, NET_WORTH_START
     ACCOUNTS_SOURCE = ACCOUNTS_PATH if ACCOUNTS_PATH.exists() else ACCOUNTS_EXAMPLE
     settings = read_accounts(ACCOUNTS_SOURCE)
     ACCOUNTS.clear()
@@ -141,6 +151,7 @@ def reload_accounts() -> None:
     PLANNED_CAPS.update(settings["planned_caps"])
     CONTRIBUTIONS_PER_YEAR.clear()
     CONTRIBUTIONS_PER_YEAR.update(settings["contributions_per_year"])
+    NET_WORTH_START = settings["net_worth_start"]
 TRANSFER_WINDOW_DAYS = 5
 # Receipts (docs/spec.md, 7c): a charge matches a receipt's charge group dated 0 to this many days
 # after its ship (or order) date, on a row whose description holds one of the source's hints.

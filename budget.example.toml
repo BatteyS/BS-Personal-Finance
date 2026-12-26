@@ -35,13 +35,13 @@
 
 [income]
 salary = 100_000                      # annual, gross
-retirement_401k = 24_500              # annual, traditional (pre-tax); the IRS employee limit to max it
+retirement_401k = 24_500              # annual, traditional (pre-tax); the 2026 IRS employee limit to max it
 roth_ira = 7_500                      # annual, after-tax; the IRS limit to max it
 hdhp_premium_monthly = 50             # pre-tax
 commuter_benefit_cap_monthly = 75     # the most the employer pays toward commuting each month
 
 [hsa]
-limit = 4_400                         # self-only limit, covering your and your employer's money together
+limit = 4_400                         # 2026 self-only limit, covering your and your employer's money together
 employer = 500                        # employer's annual contribution; payroll covers the rest of the limit
 
 [employer_match]

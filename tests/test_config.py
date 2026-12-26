@@ -108,3 +108,12 @@ def test_the_image_keeps_every_example_file():
 def test_the_tests_never_use_the_data_folders_accounts():
     assert config.ACCOUNTS_SOURCE == HERE / "accounts.toml"
     assert config.ACCOUNTS["fidelity_cash"]["name"] == "Cash Management"
+
+
+def test_2027_caps_are_the_irs_figures_and_cite_their_notice():
+    """401(k) deferral and IRA: IRS Notice 2026-66 (12 Nov 2026). The HSA figure is as before."""
+    assert config.CAPS[2027] == {"401k": 25_500, "roth": 7_500, "hsa": 4_500}
+    source = (HERE.parent / "config.py").read_text(encoding="utf-8")
+    row = next(line for line in source.splitlines() if line.strip().startswith("2027:"))
+    assert "Notice 2026-66" in row and "hsa official" in row
+    assert "projected" not in row  # a later year's row may still be projected

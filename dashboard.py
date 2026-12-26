@@ -289,6 +289,7 @@ for (const [tag, attrs] of [
                 " .pf-version {color: var(--muted); font: var(--text-xs)/3.75rem var(--font-mono);"
                 " white-space: nowrap; overflow: hidden; text-overflow: ellipsis;}"
                 " [data-testid='stButtonGroup'] > div {flex-wrap: wrap;}"
+                " .st-key-new_files {scroll-margin-top: calc(var(--space-14) + var(--space-2));}"
                 " [class*='st-key-statement-'] td:not(:first-child), [class*='st-key-statement-'] th:not(:first-child)"
                 " {text-align: right !important;}"
                 " [data-testid='stHeading'] :is(h2, h3) {color: var(--accent); font-family: var(--font-mono);"
@@ -319,22 +320,27 @@ def import_panel() -> None:
                                    accept_multiple_files=True, key=f"uploads_{round_number}")
         if st.button("Import", type="primary", disabled=not uploads):
             paths = [actions.save_upload(upload.name, upload.getvalue()) for upload in uploads]
-            st.session_state["import_results"] = actions.import_files(paths)
+            results = actions.import_files(paths)
+            actions.open_forms_for_skipped_again(results, st.session_state.get("import_results", []))
+            st.session_state["import_results"] = results
+            if any(result.get("unknown") for result in results):
+                st.session_state["show_form"] = True
             st.session_state.pop("desk_note", None)  # an earlier send's line, no longer news
             st.session_state["upload_round"] = round_number + 1  # a fresh key empties the uploader
             st.rerun()
         for result in st.session_state.get("import_results", []):
             if result.get("inbox_error"):
                 st.warning(queries.plain_markdown(result["inbox_error"]))
-            if result.get("unknown") == "fidelity":
+            if result.get("unknown") == "fidelity" and not result.get("skipped"):
                 one = len(result["labels"]) == 1
                 st.warning(f"{result['file']}: {'a Fidelity account' if one else 'Fidelity accounts'} not among "
-                           f"yours yet. Say what {'it is' if one else 'each is'} on the right.")
+                           f"yours yet. Say what {'it is' if one else 'each is'} in the form at the top of the page.")
             elif result.get("unknown") in load.BUILT_IN_ACCOUNTS:
                 st.warning(f"{result['file']}: {load.BANK_NAMES[result['unknown']]}'s account isn't among yours yet. "
-                           "Add it on the right.")
-            elif result.get("unknown"):
-                st.warning(f"{result['file']}: a layout this tracker doesn't know yet. Teach it on the right.")
+                           "Add it in the form at the top of the page.")
+            elif result.get("unknown") and not result.get("skipped"):
+                st.warning(f"{result['file']}: a layout this tracker doesn't know yet. Teach it in the form at the top "
+                           "of the page.")
             elif "error" in result:
                 held = " It waits in the inbox's held folder." if result.get("held") else ""
                 st.error(f"{result['file']}: {queries.plain_markdown(result['error'])}{held}")
@@ -343,14 +349,27 @@ def import_panel() -> None:
             elif result.get("institution") == load.POSITIONS:
                 day = date.fromisoformat(result["as_of"])
                 st.caption(f"{result['file']}: Fidelity positions, {result['accounts']} accounts as of {day:%b} {day.day}.")
+                form_open = result.get("unknown") == "fidelity"
                 if result.get("desk") and not outdated(result["desk_state"]):
-                    desk_line(result["desk_state"], result["desk"])
+                    if form_open and result["desk"] == desk_send.ADD_THEM_WORDS:  # Add them is clicked already
+                        desk_line(result["desk_state"], "Not sent: save the form at the top of the page first.")
+                    else:
+                        desk_line(result["desk_state"], result["desk"])
                 if result.get("skipped"):
-                    st.warning(f"{result['file']}: not among your accounts yet, so skipped: {', '.join(result['skipped'])}.")
-                    if "path" in result and st.button("Add them", key=f"add_{result['file']}",
-                                 help="Say what each one is, and the file is imported again with them."):
-                        result.update(unknown="fidelity", labels=result["skipped"])
-                        st.rerun()
+                    skipped = f"{result['file']}: not among your accounts yet, so skipped: {', '.join(result['skipped'])}."
+                    if form_open:
+                        st.warning(f"{skipped} Say what {'it is' if len(result['skipped']) == 1 else 'each is'} in the "
+                                   "form at the top of the page.")
+                    elif "path" in result:
+                        st.warning(f"{skipped} Click Add them: a form opens at the top of the page.")
+                        if st.button("Add them", key=f"add_{result['file']}",
+                                     help="Opens a form at the top of the page. Say what each account is, and the file "
+                                          "is imported again with them."):
+                            result.update(unknown="fidelity", labels=result["skipped"])
+                            st.session_state["show_form"] = True
+                            st.rerun()
+                    else:
+                        st.warning(skipped)
             elif result.get("institution") == "ofx" and result.get("accounts"):
                 day = date.fromisoformat(result["as_of"])
                 count = result["accounts"]
@@ -452,7 +471,7 @@ def receipt_status() -> None:
             st.warning(f"{problem['reason']}")
 
 
-def check_inbox(settled: list[str] | None = None) -> None:
+def check_inbox(settled: list[str] | None = None, clicked: bool = False) -> None:
     """Import what is waiting in the inbox. Another tab importing leaves the check for the next
     rerun; a check that ran is done for this session."""
     try:
@@ -471,6 +490,8 @@ def check_inbox(settled: list[str] | None = None) -> None:
     if outcome["results"]:  # beside an earlier import's results, so a form still waiting stays
         st.session_state["import_results"] = [*st.session_state.get("import_results", []), *outcome["results"]]
         st.session_state.pop("desk_note", None)
+        if clicked and any(result.get("unknown") for result in outcome["results"]):
+            st.session_state["show_form"] = True
 
 
 def inbox_panel() -> None:
@@ -488,11 +509,11 @@ def inbox_panel() -> None:
     st.caption(f"Inbox: {', '.join(words) or 'empty'}. Save exports to {queries.plain_markdown(config.INBOX_DIR)} and they import here.")
     check, retry = st.columns(2)
     if check.button("Check inbox", help="Import what is waiting in the inbox now."):
-        check_inbox()
+        check_inbox(clicked=True)
         st.rerun()
     if held and retry.button("Try held files again", help="Held files go back in the inbox and import; one that "
-                                                          "needs teaching then asks on the right."):
-        check_inbox(actions.retry_held())
+                                                          "needs teaching then asks at the top of the page."):
+        check_inbox(actions.retry_held(), clicked=True)
         st.rerun()
 
 
@@ -787,7 +808,7 @@ def teach_fidelity(result: dict) -> None:
     """Say what each Fidelity account a file names, and none of yours matches, is: the account its
     earlier rows were filed under (an unclaimed one), one of your Fidelity accounts whose name there
     changed, or a new one, with what it is."""
-    labels, prefix = result["labels"], f"fidelity_{result['file']}"
+    labels, prefix = result["labels"], f"fidelity_{result.get('form_key', result['file'])}"
     one = len(labels) == 1
     st.markdown(f"This Fidelity file names {'an account' if one else f'{len(labels)} accounts'} not among yours "
                 f"yet. Say what {'it is' if one else 'each is'}, and it's added to your accounts by the name in the "
@@ -875,6 +896,22 @@ def teach_built_in(result: dict) -> None:
             finish_teaching(result, outcome, waiting)
 
 
+def bring_to_the_form() -> None:
+    """Put the form on screen after a click or an upload in the sidebar opened it: on a phone the
+    sidebar covers the page, so it is closed, and the page scrolls to the form."""
+    count = st.session_state["shown_forms"] = st.session_state.get("shown_forms", 0) + 1
+    components.html("""<script>
+// opening %d: a new number makes the browser run this again
+const page = window.parent.document;
+if (window.parent.matchMedia("(max-width: 767.98px)").matches) {
+  const close = page.querySelector("[data-testid='stSidebarCollapseButton'] button");
+  if (close) close.click();
+}
+const form = page.querySelector(".st-key-new_files");
+if (form) form.scrollIntoView();
+</script>""" % count, height=0)
+
+
 def teach_panel() -> None:
     """Above the tabs, while an import has files no layout matches, Fidelity accounts none of
     yours does, or a Bank of America or Amex file whose account isn't yours: a form for each, to
@@ -882,13 +919,22 @@ def teach_panel() -> None:
     pending = [result for result in st.session_state.get("import_results", []) if result.get("unknown")]
     if not pending:
         return
-    st.subheader("Teach this file" if len(pending) == 1 else f"Teach these {len(pending)} files")
-    st.caption("Once taught, files with the same layout import by themselves. Layouts are saved to "
-               "data/formats.toml, and new accounts to data/accounts.toml.")
-    forms = {"ofx": teach_ofx, "fidelity": teach_fidelity, **dict.fromkeys(load.BUILT_IN_ACCOUNTS, teach_built_in)}
-    for result in pending:
-        with st.expander(result["file"], expanded=True):
-            forms.get(result["unknown"], teach_csv)(result)
+    with st.container(key="new_files"):
+        if all(result["unknown"] == "fidelity" for result in pending):
+            count = len({load.normalize(label) for result in pending for label in result["labels"]})
+            st.subheader("Add a Fidelity account" if count == 1 else f"Add {count} Fidelity accounts")
+            st.caption("Say what each one is, then Save and import. They don't count until then. They are saved to "
+                       "data/accounts.toml.")
+        else:
+            st.subheader("Teach this file" if len(pending) == 1 else f"Teach these {len(pending)} files")
+            st.caption("Once taught, files with the same layout import by themselves. Layouts are saved to "
+                       "data/formats.toml, and new accounts to data/accounts.toml.")
+        forms = {"ofx": teach_ofx, "fidelity": teach_fidelity, **dict.fromkeys(load.BUILT_IN_ACCOUNTS, teach_built_in)}
+        for result in pending:
+            with st.expander(result["file"], expanded=True):
+                forms.get(result["unknown"], teach_csv)(result)
+    if st.session_state.pop("show_form", False):
+        bring_to_the_form()
 
 
 def inflow_bars(frame) -> go.Figure:
@@ -1569,14 +1615,18 @@ def net_worth_chart(by_account: pd.DataFrame, total: pd.Series, shown: list[str]
         known = series.dropna()
         if len(known):
             ends.append((name, labels[months.index(known.index[-1])], float(known.iloc[-1])))
+    from_zero = len(months) == 1 and config.NET_WORTH_START is not None
     if ends:
         heights = [value for _, _, value in ends]
-        span = (max(heights) - min(heights)) or abs(heights[0]) or 1.0
+        low, high = (min(0.0, *heights), max(0.0, *heights)) if from_zero else (min(heights), max(heights))
+        span = (high - low) or abs(heights[0]) or 1.0
         for (name, x, _), y in zip(ends, spread_labels(heights, span * 0.06)):
             figure.add_annotation(x=x, y=y, text=name, showarrow=False, xanchor="left", xshift=8,
                                   font={"size": 12})
     figure.update_xaxes(showgrid=False)
-    figure.update_yaxes(tickprefix="$", tickformat=",.0f", gridcolor=GRID, zerolinecolor=TAN, autorange=True)
+    # A single point has no spread of its own: from zero, the axis doesn't repeat one figure on every tick.
+    figure.update_yaxes(tickprefix="$", tickformat=",.0f", gridcolor=GRID, zerolinecolor=TAN, autorange=True,
+                        rangemode="tozero" if from_zero else "normal")
     figure.update_layout(height=360, margin={"l": 0, "r": 120, "t": 30, "b": 0}, hovermode="x unified",
                          showlegend=False)
     return figure
@@ -1600,7 +1650,7 @@ def accounts_table(accounts: pd.DataFrame, month: str, today: date | None = None
     """One row per account at the month end, with totals: balance, how it was known, the change
     since the month before, and for investment accounts money in and growth."""
     investment = accounts["kind"].isin(config.INVESTMENT_KINDS)
-    growth = accounts.loc[investment, "growth"]
+    growth, money_in = accounts.loc[investment, "growth"], accounts.loc[investment, "money_in"]
     shown = pd.DataFrame({
         "name": accounts["name"], "kind": accounts["kind"].map(KIND_LABELS),
         "balance": accounts["balance"].map(queries.money),
@@ -1612,7 +1662,7 @@ def accounts_table(accounts: pd.DataFrame, month: str, today: date | None = None
     shown.loc[len(shown)] = {
         "name": "Total", "kind": "", "balance": queries.money(accounts["balance"].sum()), "as_of": "",
         "change": optional_money(changes.sum()) if len(changes) == len(accounts) else DASH,
-        "money_in": optional_money(accounts.loc[investment, "money_in"].sum()) if investment.any() else DASH,
+        "money_in": optional_money(money_in.sum()) if len(money_in) and money_in.notna().all() else DASH,
         "growth": optional_money(growth.sum()) if len(growth) and growth.notna().all() else DASH,
     }
     static_table(shown, {"name": "Account", "kind": "Kind", "balance": "Balance", "as_of": "As of",
@@ -1696,12 +1746,41 @@ def holdings_section(accounts: pd.DataFrame, month: str, today: date | None = No
                "have one; OFX carries no cost basis.")
 
 
+def history_start_control(worth: dict) -> None:
+    """Where the net worth history starts (config.NET_WORTH_START): a day to start it on, suggested
+    as the newest positions download's, and a way to show everything again. Closed until asked for."""
+    start = config.NET_WORTH_START
+    if not actions.your_accounts() or (start is None and not worth["months"]):
+        return
+    with st.expander(f"History starts on {statements.day_words(start)}" if start else "Start the history on a later day"):
+        today = date.today()
+        day = st.date_input("Start the history on", value=min(start or queries.newest_positions_day() or today, today),
+                            max_value=today, key="history_start")
+        buttons = st.container(horizontal=True)
+        chosen = None
+        if buttons.button("Save", key="history_save"):
+            chosen = (day,)
+        if start and buttons.button("Show everything again", key="history_clear"):
+            chosen = (None,)
+        st.caption("This tab and the balance sheet then show nothing from before that day. Nothing is deleted, and "
+                   "spending and imports are not changed.")
+        if chosen:
+            try:
+                actions.save_net_worth_start(*chosen)
+                st.rerun()
+            except config.AccountsError as error:
+                st.error(str(error))
+
+
 def net_worth_page() -> None:
     """The Net worth tab: the latest month end's net worth and how it changed, the lines over the
     months with a pill to show or hide each, each account's balance, the form for typing one, and
     what each investment account held."""
     worth = queries.net_worth()
-    if not worth["months"]:
+    if not worth["months"] and config.NET_WORTH_START and not queries.readings().empty:
+        st.info(f"The history starts on {statements.day_words(config.NET_WORTH_START)}, and there is no balance from "
+                "then yet.")
+    elif not worth["months"]:
         st.info("No balances yet. Import a Fidelity positions download or a Bank of America export from the "
                 "sidebar, or record a balance below.")
     else:
@@ -1717,7 +1796,7 @@ def net_worth_page() -> None:
             market.metric("Market", queries.signed_money(worth["market"]),
                           help="The investment accounts' growth, beyond what was put into them.")
         lines = ["total", *worth["by_account"].columns]
-        shown = st.pills("Lines", lines, selection_mode="multi", default=lines, key="net_worth_lines",
+        shown = st.pills("Lines", lines, selection_mode="multi", default=lines, key=f"net_worth_lines_{'_'.join(lines)}",
                          format_func=lambda key: "Net worth" if key == "total" else config.ACCOUNTS[key]["name"],
                          label_visibility="collapsed")
         if shown:
@@ -1725,6 +1804,7 @@ def net_worth_page() -> None:
                             width="stretch", config=CHART_CONFIG, key="net_worth")
         else:
             st.caption("Pick a line above to draw it.")
+    history_start_control(worth)
     table, form = st.columns([2, 1], gap="large")
     with table:
         if worth["months"]:
@@ -1734,6 +1814,14 @@ def net_worth_page() -> None:
                        "its change minus the money put in, and shows only between two real readings. Before an "
                        "account's first reading its balance is estimated: that reading less the money put in "
                        "since, as if the market stood still.")
+            if worth["before_start"]:
+                rows_now = worth["accounts"].set_index("key")
+                carried = ", ".join(f"{queries.plain_markdown(rows_now.loc[key, 'name'])} "
+                                    f"({rows_now.loc[key, 'as_of']:%b} {rows_now.loc[key, 'as_of'].day})"
+                                    for key in worth["before_start"])
+                st.caption(f"Still counted with a value from before the history starts: {carried}. If one was already "
+                           f"empty on {statements.day_words(config.NET_WORTH_START)}, record a balance of 0 for it "
+                           "with that date.")
     with form:
         record_balance_form()
     if worth["months"]:
@@ -2321,6 +2409,10 @@ def balance_sheet_page(period: dict) -> None:
     """The Balance sheet tab: assets, liabilities and net worth as of the period's end, beside the
     previous period's end, each line opening to its accounts."""
     sheet = statements.balance_sheet(period)
+    note = statements.start_note(period)
+    if note and queries.month_end(period["end"]) < config.NET_WORTH_START:
+        st.info(f"{note} The day is set on the Net worth tab in Personal mode.")
+        return
     if sheet["end"] is None:
         st.info(f"No balances at the end of {period['label']} yet. Balances come from a Fidelity positions download, "
                 "Bank of America's export, or Record a balance on the Net worth tab in Personal mode.")
@@ -2329,6 +2421,8 @@ def balance_sheet_page(period: dict) -> None:
     if sheet["prior_end"]:
         ends += f", beside {queries.month_label(sheet['prior_end'])}"
     st.caption(f"Balance sheet {ends}. Liabilities are shown as what is owed; net worth is total assets less total liabilities.")
+    if note:
+        st.caption(note)
     statement_table(sheet["lines"], period, "balance-sheet")
     for label, accounts in sheet["accounts"].items():
         with st.expander(f"{label}: {len(accounts)} account{'s' * (len(accounts) != 1)}"):
@@ -2353,6 +2447,10 @@ def cash_flow_page(period: dict) -> None:
     flow = statements.cash_flow(period)
     st.caption(f"Cash flow for {period['label']}, beside {period['previous']['label']}, by the indirect method, reconciled "
                "to the balance sheet. The last line is zero when every transaction is categorized and every transfer matched.")
+    note = statements.flow_start_note(period)
+    if note:
+        st.info(f"{note} Cash at those days and the change in card balances show as —, as do the totals that need "
+                "them, and the cash flow is not checked against them.")
     statement_table(flow["lines"], period, "cash-flow")
 
 

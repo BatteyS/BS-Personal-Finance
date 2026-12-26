@@ -69,6 +69,31 @@ def add(parts: list[float | None]) -> float | None:
     return queries.cents(sum(parts))
 
 
+def day_words(day: date) -> str:
+    """ "Dec 22, 2026"."""
+    return f"{day:%b} {day.day}, {day.year}"
+
+
+def start_note(period: dict, *also: dict) -> str | None:
+    """What a statement says when the net worth history starts after the period's end, or after the
+    end of the period before it (config.NET_WORTH_START): there are no balances then. None when
+    both ends have them."""
+    start = config.NET_WORTH_START
+    if start is None:
+        return None
+    missing = [each["label"] for each in (period, period["previous"], *also) if queries.month_end(each["end"]) < start]
+    if not missing:
+        return None
+    listed = " or ".join(part for part in (", ".join(missing[:-1]), missing[-1]) if part)
+    return f"Balances start on {day_words(start)}, so there are none for the end of {listed}."
+
+
+def flow_start_note(period: dict) -> str | None:
+    """start_note for the cash flow, whose earlier column also opens with the balances of the period
+    before that one."""
+    return start_note(period, queries.previous_period(period["kind"], period["previous"]))
+
+
 def kind_total(balances: dict[str, dict[str, dict]], month: str | None, kind: str) -> float | None:
     """The balances of a kind's accounts at a month end, summed; None when no account of the kind
     has one (or there is no such month end)."""

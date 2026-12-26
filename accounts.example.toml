@@ -35,6 +35,13 @@ roth = 12
 [planned]
 caps = []
 
+# The day the net worth history starts on, when the older months would be wrong (new accounts funded
+# from old ones, say). The Net worth tab and Finance's balance sheet then show nothing from before
+# it. Nothing is deleted, and spending and imports don't change. The Net worth tab writes and removes
+# this itself; by hand it is a date without quotes. Leave it out to show everything.
+# [net_worth]
+# start = 2026-12-22
+
 [[account]]
 key = "fidelity_cash"
 name = "Cash Management"

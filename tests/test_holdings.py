@@ -276,9 +276,10 @@ def test_the_tab_lists_each_accounts_holdings_under_its_balance(tmp_path, monkey
     assert not page.exception
     worth = page.tabs[1]
     accounts = worth.table[0].value.set_index("Account")
-    assert [expander.label for expander in worth.expander] == ["Individual · $2,700 · Nov 2", "401(k) · $8,000 · Nov 2"]
+    opened = [expander for expander in worth.expander if "history" not in expander.label]  # not the start-day control
+    assert [expander.label for expander in opened] == ["Individual · $2,700 · Nov 2", "401(k) · $8,000 · Nov 2"]
     assert accounts.loc["Individual", "Balance"] == "$2,700" and accounts.loc["401(k)", "Balance"] == "$8,000"
-    table = worth.expander[0].table[0].value.set_index("Symbol")
+    table = opened[0].table[0].value.set_index("Symbol")
     assert table.loc["FXAIX"].to_dict() == {"Description": "FIDELITY 500 INDEX FUND", "Shares": "10", "Price": "$250.00",
                                             "Value": "$2,500", "Cost basis": "$2,000", "Gain": "+$500"}
     assert table.loc["WIDGT", "Shares"] == "3.5" and table.loc["WIDGT", "Gain"] == ""

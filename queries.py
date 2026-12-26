@@ -11,7 +11,7 @@ from __future__ import annotations
 import calendar
 import re
 from contextlib import closing
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -621,9 +621,35 @@ def reach_dates(rows: pd.DataFrame) -> dict[str, date]:
     return {key: earliest[institution] for key, institution in institutions.items() if institution in earliest}
 
 
+def balance_at(kind: str, account_readings: pd.DataFrame, account_rows: pd.DataFrame, month: str,
+               reach_from: date | None = None, end: date | None = None) -> dict | None:
+    """month_end_balance, from the day the history starts on (config.NET_WORTH_START), when there is
+    one. An investment account's readings before that day aren't used, unless it has none from then
+    up to the day asked for (or READING_WINDOW_DAYS past it): it then still counts, its last reading
+    carried with its date, never estimated back. Cash, cards and loans are brought to the day by
+    their transactions from their nearest reading, also one before the start."""
+    start = config.NET_WORTH_START
+    if start and kind in config.INVESTMENT_KINDS and not account_readings.empty:
+        last_day = (end or month_end(month)) + timedelta(days=READING_WINDOW_DAYS)
+        before = account_readings[account_readings["as_of"] < start]
+        since = account_readings[account_readings["as_of"] >= start].reset_index(drop=True)
+        if not before.empty and not (since["as_of"] <= last_day).any():
+            last = before.iloc[-1]
+            return {"balance": cents(last["balance"]), "as_of": last["as_of"], "exact": False, "estimated": False}
+        account_readings = since
+    return month_end_balance(kind, account_readings, account_rows, month, reach_from, end)
+
+
+def newest_positions_day(db_path: Path | None = None) -> date | None:
+    """The day of the newest positions download's readings, or None without one."""
+    day = read("SELECT MAX(as_of) AS day FROM balances WHERE source = 'fidelity_positions'", db_path=db_path)["day"].iloc[0]
+    return date.fromisoformat(day) if day else None
+
+
 def month_end_balances(today: date | None = None, db_path: Path | None = None) -> tuple[list[str], dict[str, dict[str, dict]]]:
     """Every account's balance at every month end before today, from the first month end any
-    account has a balance for (a reading's, or earlier where transactions reach back from one):
+    account has a balance for (a reading's, or earlier where transactions reach back from one) and,
+    with config.NET_WORTH_START set, none before that day:
     the months, and {account: {month: month_end_balance}} with only the months the account has a
     balance for. Both empty with no readings."""
     today = today or date.today()
@@ -638,11 +664,13 @@ def month_end_balances(today: date | None = None, db_path: Path | None = None) -
     if first > last:
         return [], {}
     months = [str(period) for period in pd.period_range(first, last, freq="M")]
+    if config.NET_WORTH_START:
+        months = [month for month in months if month_end(month) >= config.NET_WORTH_START]
     balances: dict[str, dict[str, dict]] = {}
     for key, spec in config.ACCOUNTS.items():
         own_readings = all_readings[all_readings["account"] == key].reset_index(drop=True)
         own_rows = all_rows[all_rows["account"] == key]
-        found = {month: month_end_balance(spec["kind"], own_readings, own_rows, month, reach.get(key)) for month in months}
+        found = {month: balance_at(spec["kind"], own_readings, own_rows, month, reach.get(key)) for month in months}
         balances[key] = {month: found for month, found in found.items() if found}
     shown = [month for month in months if any(month in by_month for by_month in balances.values())]
     return (months[months.index(shown[0]):] if shown else []), balances
@@ -655,18 +683,25 @@ def today_balances(today: date, db_path: Path | None = None) -> dict[str, dict]:
     to today}, by the month-end rules: an investment reading within READING_WINDOW_DAYS of today is
     exact, an older one is carried; a cash, card or loan reading is brought to today by the
     transactions since. Empty when no reading is that new, so a download from the 2nd, which stands
-    for the month just ended, adds no point of its own."""
+    for the month just ended, adds no point of its own.
+
+    With config.NET_WORTH_START set and no month end from that day on before today, today's point is
+    the history's only one, so it shows whatever the readings' age; before that day it is nothing."""
     all_readings = readings(db_path)
     this_month = today.strftime("%Y-%m")
-    if not any(day <= today and served_month(day) == this_month for day in all_readings["as_of"]):
+    start = config.NET_WORTH_START
+    if start and today < start:
+        return {}
+    first_point = bool(start) and month_end(shift(this_month, -1)) < start
+    if not first_point and not any(day <= today and served_month(day) == this_month for day in all_readings["as_of"]):
         return {}
     all_rows = balance_rows(db_path)
     reach = reach_dates(all_rows)
     found = {}
     for key, spec in config.ACCOUNTS.items():
         own_readings = all_readings[(all_readings["account"] == key) & (all_readings["as_of"] <= today)].reset_index(drop=True)
-        balance = month_end_balance(spec["kind"], own_readings, all_rows[all_rows["account"] == key], this_month,
-                                    reach.get(key), end=today)
+        balance = balance_at(spec["kind"], own_readings, all_rows[all_rows["account"] == key], this_month,
+                             reach.get(key), end=today)
         if balance:
             found[key] = balance
     return found
@@ -676,7 +711,10 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     """Everything the Net worth tab shows, for the month ends before today from the first one any
     account has a balance for, then today, when a reading belongs to the month under way
     (today_balances; "today" is then that date, and the month under way, the last of "months",
-    stands for today rather than its end; else "today" is None):
+    stands for today rather than its end; else "today" is None). With config.NET_WORTH_START set,
+    nothing is from before that day: with no month end before the latest one, the change and money
+    in are None, and "before_start" lists the investment accounts whose latest balance is a reading
+    from before it:
 
     "months": those months; "by_kind": a table of each kind's total per month (debts negative);
     "by_account": each account's month-end balance per month, a column per account key that has
@@ -690,7 +728,7 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     today = today or date.today()
     empty = {"months": [], "by_kind": pd.DataFrame(), "by_account": pd.DataFrame(), "total": pd.Series(dtype=float),
              "accounts": pd.DataFrame(), "estimated": [], "latest": None, "previous": None, "change": None, "market": None,
-             "you": None, "today": None}
+             "you": None, "today": None, "before_start": []}
     months, balances = month_end_balances(today, db_path)
     current = today_balances(today, db_path)
     if current:
@@ -721,7 +759,8 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
             continue
         before = balances[key].get(previous) if previous else None
         investment = spec["kind"] in config.INVESTMENT_KINDS
-        put_in = money_in(all_rows[all_rows["account"] == key], latest) if investment else None
+        counted = investment and (previous or not config.NET_WORTH_START)  # else the month's money is from before
+        put_in = money_in(all_rows[all_rows["account"] == key], latest) if counted else None
         growth = None
         if investment and before and now["exact"] and before["exact"]:
             growth = cents(now["balance"] - before["balance"] - put_in)
@@ -740,7 +779,9 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
             "estimated": estimated,
             "latest": latest,
             "previous": previous, "change": change, "market": market,
-            "you": cents(change - market) if market is not None else None, "today": today if current else None}
+            "you": cents(change - market) if market is not None else None, "today": today if current else None,
+            "before_start": [row["key"] for row in rows if config.NET_WORTH_START
+                             and row["kind"] in config.INVESTMENT_KINDS and row["as_of"] < config.NET_WORTH_START]}
 
 
 HOLDING_COLUMNS = ["key", "as_of", "symbol", "description", "quantity", "price", "value", "cost_basis", "gain"]
