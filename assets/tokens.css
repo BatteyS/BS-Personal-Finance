@@ -68,6 +68,10 @@
   --size-button: 46px;
   --motion-fast: 150ms;
   --motion-pulse: 1400ms;
+  --motion-short: 200ms;
+  --motion-long: 380ms;
+  --motion-wait: 80ms;
+  --motion-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
   /* The apps' existing names, so current CSS keeps working. */
   --radius: var(--radius-md);

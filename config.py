@@ -31,6 +31,7 @@ RECEIPTS_DIR = DATA_DIR / "receipts"  # PDFs and photos attached to typed receip
 DESK_URL_PATH = DATA_DIR / "desk.url"  # where `desk receive` listens
 DESK_TOKEN_PATH = DATA_DIR / "desk.token"  # copied from the desk's computer, never typed or shown
 DESK_OUTBOX_PATH = DATA_DIR / "desk_outbox.json"  # the message that waits until it is accepted
+FUND_PRICES_PATH = DATA_DIR / "fund_prices.json"  # FXAIX's daily prices, for the S&P 500 line (fund_prices.py)
 # Exports saved here are imported by the page itself (see docs/spec.md, Easier updates and finer
 # detail, 7a). FINANCE_INBOX_DIR puts it elsewhere; on a server it is inbox/ in the mounted data folder.
 INBOX_DIR = Path(os.environ.get("FINANCE_INBOX_DIR") or DATA_DIR / "inbox")

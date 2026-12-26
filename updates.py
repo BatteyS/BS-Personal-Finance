@@ -44,6 +44,17 @@ def git(*args: str, root: Path = ROOT, timeout: float = 20) -> subprocess.Comple
     return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=timeout, env=ENV)
 
 
+def main_checkout(here: Path) -> Path:
+    """The main checkout of the repo at `here`, which its worktrees share; `here` itself outside git.
+    Only the main checkout has the data folder, so the export hook and the personal-data check
+    (export_public.py) both find it this way."""
+    common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=here,
+                            capture_output=True, text=True, encoding="utf-8", timeout=10, env=ENV)
+    if common.returncode == 0 and common.stdout.strip():
+        return Path(common.stdout.strip()).parent
+    return here
+
+
 def release_of(subjects: list[str]) -> tuple[str | None, int]:
     """The newest release among commit subjects (newest first), and how many commits came after it."""
     for count, subject in enumerate(subjects):

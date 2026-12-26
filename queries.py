@@ -8,6 +8,7 @@ before they are compared or shown.
 
 from __future__ import annotations
 
+import bisect
 import calendar
 import re
 from contextlib import closing
@@ -21,7 +22,7 @@ import categorize
 import config
 import db
 import receipts
-from load import normalize
+from load import POSITIONS, normalize
 
 CAP_LABELS = {"401k": "401(k)", "roth": "Roth IRA", "hsa": "HSA"}
 # A reading this many days from a month's last day stands for that month end: the monthly routine
@@ -69,6 +70,31 @@ def plain_markdown(text: str) -> str:
     Without this, ![x](https://...) in a memo makes the browser fetch that address, and $...$,
     :emoji: and [text](link) are read as markup."""
     return re.sub(r"([\\`*_\[\]()#!|~<>$&:])", r"\\\1", str(text))
+
+
+def import_words(result: dict, today: date, newest: date | None = None) -> str:
+    """What a file that imported whole did, for its box: that it worked and what it held, or that all of it was
+    here already. `newest` is the day of the newest positions here: a file from that day, once it is two days old,
+    also says where newer values come from (a server's clock can be a day ahead of yours)."""
+    name = plain_markdown(re.sub(r"^\d{8}-\d{6}_", "", result["file"]))  # without the stamp it was saved under
+    if not result["rows_read"]:
+        return f"**Nothing to import.** {name} has no rows in it."
+    known = result["rows_new"] == 0
+    start = "**Already imported.**" if known else "**Imported.**"
+    if result["institution"] == POSITIONS:
+        day = date.fromisoformat(result["as_of"])
+        words = (f"{start} {name}: Fidelity positions, {result['accounts']} account{'s' * (result['accounts'] != 1)} "
+                 f"as of {day:%b} {day.day}.")
+        if not known:
+            return words
+        words += " Every account in it is set up, and the account totals were here already."
+        if newest and newest > day:
+            return f"{words} The newest positions here are from {newest:%b} {newest.day}."
+        if (today - day).days > 1:
+            return f"{words} For newer values, download the positions at Fidelity again and upload that file."
+        return words
+    rows = f"{result['rows_read']} row{'s' * (result['rows_read'] != 1)}"
+    return f"{start} {name}: {rows}, {'none' if known else result['rows_new']} new."
 
 
 def money_cents(value: float) -> str:
@@ -535,7 +561,7 @@ def readings(db_path: Path | None = None) -> pd.DataFrame:
 def balance_rows(db_path: Path | None = None) -> pd.DataFrame:
     """What the balances need from every transaction: account, date, month, amount, category and
     whether it is a transfer leg."""
-    frame = read("SELECT account, date, month, amount, category, transfer_id IS NOT NULL AS transfer FROM transactions",
+    frame = read("SELECT account, date, month, amount, category, description, transfer_id IS NOT NULL AS transfer FROM transactions",
                  db_path=db_path)
     frame["date"] = pd.to_datetime(frame["date"]).dt.date
     return frame
@@ -722,13 +748,14 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     month end (key, name, kind, balance, as_of, exact, estimated, change, money_in, growth; the
     last three None when they can't be known); "estimated": the months whose net worth includes an
     estimate; "latest" and "previous": those months; "change": net worth's change since the
-    previous month end; "market": the investment accounts' growth, summed, when every one with a
+    previous month end; "start_point": the history's first day when it isn't the first of "months" ({"day",
+    "by_account", "total"}), the chart's first point; "market": the investment accounts' growth, summed, when every one with a
     balance has it (else None); "you": the rest of the change.
     """
     today = today or date.today()
     empty = {"months": [], "by_kind": pd.DataFrame(), "by_account": pd.DataFrame(), "total": pd.Series(dtype=float),
              "accounts": pd.DataFrame(), "estimated": [], "latest": None, "previous": None, "change": None, "market": None,
-             "you": None, "today": None, "before_start": []}
+             "you": None, "today": None, "before_start": [], "start_point": None}
     months, balances = month_end_balances(today, db_path)
     current = today_balances(today, db_path)
     if current:
@@ -773,6 +800,10 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     for column in ("change", "money_in", "growth"):  # None where a figure can't be known, never NaN
         accounts[column] = accounts[column].astype(object).where(accounts[column].notna(), None)
     change = cents(total[latest] - total[previous]) if previous else None
+    start, start_point = config.NET_WORTH_START, None
+    if start and start < (today if current and len(months) == 1 else month_end(months[0])):  # else it is the first point
+        first = {key: found["balance"] for key, found in today_balances(start, db_path).items()}
+        start_point = {"day": start, "by_account": first, "total": cents(sum(first.values()))} if first else None
     growths = accounts.loc[accounts["kind"].isin(config.INVESTMENT_KINDS), "growth"]
     market = cents(growths.sum()) if change is not None and len(growths) and growths.notna().all() else None
     return {"months": months, "by_kind": by_kind, "by_account": by_account, "total": total, "accounts": accounts,
@@ -781,7 +812,89 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
             "previous": previous, "change": change, "market": market,
             "you": cents(change - market) if market is not None else None, "today": today if current else None,
             "before_start": [row["key"] for row in rows if config.NET_WORTH_START
-                             and row["kind"] in config.INVESTMENT_KINDS and row["as_of"] < config.NET_WORTH_START]}
+                             and row["kind"] in config.INVESTMENT_KINDS and row["as_of"] < config.NET_WORTH_START],
+            "start_point": start_point}
+
+
+def from_outside(kind: str, rows: pd.DataFrame) -> pd.Series:
+    """Which of an account's rows are money that came or went, not the account's own activity."""
+    if kind not in config.INVESTMENT_KINDS:
+        return rows["category"] != "investment"
+    named = {*config.INCOME_CATEGORIES, *config.SPENDING_CATEGORIES} - {"uncategorized"}
+    return (rows["transfer"] == 1) | rows["category"].isin(MONEY_IN_CATEGORIES) | rows["category"].map(config.parent).isin(named)
+
+
+def assets_since(worth: dict, points: dict[str, date], start: date,
+                 db_path: Path | None = None) -> tuple[float, list[tuple[date, float]]]:
+    """What the cash and investment accounts held on `start`, and each amount that came in from outside after it (or
+    went out, negative), by day, up to the last of `points` (each of net_worth's months, and the day it is for).
+
+    A row counts when it is from_outside; a transfer between two of these accounts cancels, and a card's or a loan's
+    payment goes out. A cash account also counts what its balance holds beyond its rows, on the first day net worth
+    counts it, so at a flat price the line never misses cash that net worth has; interest on cash is left out, since
+    the same dollars grow with the fund here. An investment account without a balance on `start` arrives when net
+    worth first counts it, less the money in up to its first reading. What else moves one is the market."""
+    end = max(points.values())
+    opening, all_readings, all_rows = today_balances(start, db_path), readings(db_path), balance_rows(db_path)
+    held, flows = 0.0, []
+    for key, spec in config.ACCOUNTS.items():
+        if spec["kind"] in config.DEBT_KINDS or key not in worth["by_account"]:
+            continue
+        rows = all_rows[(all_rows["account"] == key) & (all_rows["date"] > start)]
+        outside = from_outside(spec["kind"], rows)
+        own = rows[outside]
+        later = all_readings[(all_readings["account"] == key) & (all_readings["as_of"] > start)]
+        counted = {points[month]: value for month, value in worth["by_account"][key].dropna().items() if points[month] > start}
+        balance = opening[key]["balance"] if key in opening else 0.0
+        held += balance
+        flows += list(zip(own["date"], own["amount"]))
+        if spec["kind"] in config.INVESTMENT_KINDS:
+            if key not in opening and counted and not later.empty:
+                first = later.iloc[0]
+                before = own.loc[own["date"] <= first["as_of"], "amount"].sum()
+                flows.append((min(first["as_of"], *counted), first["balance"] - before))
+            continue
+        earned = rows[~outside & (rows["amount"] > 0) & rows["description"].map(is_investment_income).astype(bool)]
+        explained, since = pd.concat([own, earned]), start
+        known = {**dict(zip(later["as_of"], later["balance"])), **counted}
+        for day in sorted(day for day in known if day <= end):
+            between = explained.loc[(explained["date"] > since) & (explained["date"] <= day), "amount"].sum()
+            flows.append((day, cents(known[day] - balance - between)))
+            balance, since = known[day], day
+    return cents(held), [(day, float(amount)) for day, amount in flows if amount and day <= end]
+
+
+def in_the_index(held: float, flows: list[tuple[date, float]], prices: dict[date, float], start: date, end: date) -> float:
+    """What `held` on `start` and every flow after it would be on `end`, all of it in the fund from the day it came:
+    bought at the first price from its day on (a fund has none on a weekend), and worth its own amount until then."""
+    days = sorted(prices)
+    at_end = bisect.bisect_right(days, end) - 1
+    worth = held * prices[days[at_end]] / prices[days[bisect.bisect_right(days, start) - 1]]
+    for day, amount in flows:
+        if day > end:
+            continue
+        bought = bisect.bisect_left(days, day)
+        worth += amount * prices[days[at_end]] / prices[days[bought]] if bought <= at_end else amount
+    return cents(worth)
+
+
+def index_line(worth: dict, prices: dict[date, float], db_path: Path | None = None) -> pd.Series:
+    """Net worth had every dollar been in the fund since the history's first day: at each point of the tab
+    (net_worth's "start_point" and months), what the accounts would hold (in_the_index) and what the cards and loans
+    really owed. Empty without a start day or without prices."""
+    start = config.NET_WORTH_START
+    if not start or not prices or not worth["months"] or min(prices) > start:
+        return pd.Series(dtype=float)
+    points = {month: month_end(month) for month in worth["months"]}
+    if worth["today"]:
+        points[worth["latest"]] = worth["today"]
+    held, flows = assets_since(worth, points, start, db_path)
+    debts = worth["by_account"][[key for key in worth["by_account"] if config.ACCOUNTS[key]["kind"] in config.DEBT_KINDS]]
+    owed = debts.sum(axis=1)
+    line = {month: cents(in_the_index(held, flows, prices, start, day) + owed[month]) for month, day in points.items()}
+    if worth["start_point"]:
+        line = {start.isoformat(): worth["start_point"]["total"], **line}
+    return pd.Series(line, dtype=float)
 
 
 HOLDING_COLUMNS = ["key", "as_of", "symbol", "description", "quantity", "price", "value", "cost_basis", "gain"]

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import actions
 import config
 import desk_send
 import load
+import queries
 
 HERE = Path(__file__).resolve().parent
 SHARED = json.loads((HERE / "desk_message.json").read_text(encoding="utf-8"))  # the same file as in analyst-desk
@@ -442,7 +444,7 @@ def test_a_new_import_drops_the_earlier_note(tmp_path, desk, monkeypatch):
     [check] = [button for button in page.sidebar.button if button.label == "Check inbox"]
     page = check.click().run()
     captions = [caption.value for caption in page.sidebar.caption]
-    assert any("as of Nov 9" in text for text in captions)
+    assert any("as of Nov 9" in box.value for box in page.sidebar.success)
     assert not any("Sent" in text and "as of Nov 7" in text for text in captions)
 
 
@@ -562,3 +564,60 @@ def test_accounts_added_by_the_form_are_drawn_at_once(tmp_path):
     assert not page.exception
     [pills] = [each for each in page.get("button_group") if each.label == "Lines"]
     assert len(pills.value) == len(pills.options)
+
+
+# ---------------------------------------------------------------- what a finished upload says
+
+
+def boxes(results: list[dict]) -> list[str]:
+    page = page_with(results).run()
+    assert not page.exception
+    return [box.value for box in page.sidebar.success]
+
+
+def test_a_finished_upload_says_so_in_a_green_box(tmp_path, desk):
+    first = actions.save_upload(NAME, export(tmp_path).read_bytes())
+    [box] = boxes(actions.import_files([first]))
+    assert box.startswith("**Imported.** Portfolio") and "6 accounts as of Nov 7" in box
+    assert "Every account" not in box
+
+
+def test_the_same_file_again_says_it_was_here_and_where_newer_values_come_from(tmp_path, desk):
+    first = actions.save_upload(NAME, export(tmp_path).read_bytes())
+    actions.import_files([first])
+    results = actions.import_files([actions.save_upload(NAME, first.read_bytes())])
+    [box] = boxes(results)
+    assert box.startswith("**Already imported.**") and "as of Nov 7" in box
+    assert "Every account in it is set up" in box and "totals were here already" in box
+    assert "download the positions at Fidelity again" in box
+    assert "download" not in queries.import_words(results[0], date(2026, 11, 8), date(2026, 11, 7))  # as new as can be
+
+
+def test_an_old_file_is_not_told_to_download_what_is_here_already(tmp_path, desk):
+    first = actions.save_upload(NAME, export(tmp_path).read_bytes())
+    newer = export(tmp_path, name="Portfolio_Positions_Nov-09-2026.csv", footer=[])
+    actions.import_files([first, newer])
+    [box] = boxes(actions.import_files([first]))
+    assert "The newest positions here are from Nov 9." in box and "download" not in box
+
+
+def test_a_file_with_an_account_still_to_add_gets_the_message_and_no_green_box(tmp_path):
+    page = page_with(actions.import_files([upload(tmp_path)])).run()
+    assert not page.exception and not page.sidebar.success
+    assert any("Click Add them" in warning.value for warning in page.sidebar.warning)
+
+
+def test_a_transactions_file_says_how_many_rows_were_new(tmp_path):
+    path = tmp_path / "amex.csv"
+    path.write_text("Date,Description,Amount\n10/14/2026,CORNER CAFE,12.50\n10/15/2026,PAWS VET,20.00\n", encoding="utf-8")
+    assert boxes(actions.import_files([path])) == ["**Imported.** amex.csv: 2 rows, 2 new."]
+    assert boxes(actions.import_files([path])) == ["**Already imported.** amex.csv: 2 rows, none new."]
+
+
+@pytest.mark.parametrize("empty", ["positions", "amex"])
+def test_a_file_without_rows_does_not_pass_for_an_import(tmp_path, empty):
+    path = tmp_path / "amex.csv"
+    path.write_text("Date,Description,Amount\n", encoding="utf-8")
+    page = page_with(actions.import_files([export(tmp_path, rows=[]) if empty == "positions" else path])).run()
+    assert not page.exception and not page.sidebar.success
+    assert any("Nothing to import" in box.value for box in page.sidebar.info)

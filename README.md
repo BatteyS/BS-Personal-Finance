@@ -8,7 +8,7 @@ A monthly check of your money from three bank exports: Fidelity, Bank of America
 
 Green when all three hold, red with the reason when one doesn't. Below the answer: where the month went (a ring of spending by category, with each category's biggest line items), brokerage so far this year, a twelve-month trend, and the transactions still waiting for a category. A budget tab rebuilds your monthly budget from your salary, with federal, Illinois and payroll taxes worked out, and a Budget vs actual tab sets it against what you spent.
 
-Everything stays on your machine: your transactions, budget and rules live in a `data/` folder that git never tracks.
+Everything stays on your machine: your transactions, budget and rules live in a `data/` folder that git never tracks. (The S&P 500 line asks Yahoo Finance for one fund's prices; see **All in S&P 500** below.)
 
 ## Get started
 
@@ -129,6 +129,8 @@ An update never writes over a change of yours: a copy whose files you've edited 
 
 **Net worth.** The second tab shows what every account held at the end of each month, and today once you've imported a balance from this month (a positions download from the 28th shows at once, rather than when the month ends), as a line each beside net worth's gold line; a pill per line shows or hides it, and the axis fits the lines shown. It splits each month's change into what the market did and what you did. Balances come from Bank of America's export (its running balance), from the Fidelity positions download (every Fidelity account's value on one day), from another brokerage's OFX or QFX download when it lists positions (map its account once with **Teach this file**), and from **Record a balance** on the tab for anything else: a card's statement balance, a loan, an HSA held elsewhere. A card or loan is recorded as what you owe. Cash, cards and loans are brought to each month end by their transactions, so one typed balance carries a card from then on; an investment account shows a real reading taken within a week of the month end, or its last reading with the date it was taken.
 
+**All in S&P 500.** When the history has a start day (under the chart: **Start the history on**), a dashed line shows what your net worth would be had every dollar in your accounts been in FXAIX, Fidelity's S&P 500 fund, since that day. Money goes in the day it arrives and comes out when you spend it, dividends are reinvested, and cards and loans stay as they are. Its pill turns it off. For this line only, the page asks Yahoo Finance for the fund's prices, about once a day: Yahoo sees the fund's name, the days and your internet address, and nothing about your money. Import Fidelity's history too, not only the positions: a contribution to a 401(k) is only seen there, and a transfer from your bank to a Fidelity investment account counts as money spent until its other side is imported. Without a start day the page asks nothing.
+
 **Starting the history later.** If the older months are wrong, for instance because new accounts were funded from old ones and the estimates give them a past they never had, open **Start the history on a later day** under the chart, pick a day (the newest positions download's is suggested) and **Save**. The tab and Finance's balance sheet then show nothing from before that day. An account with no reading since still counts, with its last value and that value's date; if it was already empty on the start day, record a balance of 0 with that date. Nothing is deleted, spending and imports don't change, and **Show everything again** brings it all back. It is kept as `[net_worth] start` in `data/accounts.toml`.
 
 Under the accounts, **Holdings** opens each investment account to what it held on that reading's day: symbol, description, shares, price, value, cost basis and gain, largest first, with a total that is the account's balance above. Fidelity's download carries cost basis; OFX doesn't, so an OFX account's cost basis and gain are blank. A typed balance has no holdings.
@@ -154,6 +156,7 @@ Moves between your own accounts (a card payment, cash to brokerage) are matched 
 | `receipts.csv` | Receipts you typed in: each one's items, tax, shipping and discount, and the name of its attachment |
 | `receipts/` | Receipts (PDFs, photos) you attached to a row, kept and opened from the page, never read |
 | `desk.url`, `desk.token` | Only if you send positions to analyst-desk: its address and token |
+| `fund_prices.json` | FXAIX's daily prices, for the **All in S&P 500** line; made again when it's gone |
 | `desk_outbox.json` | The positions message that waits until analyst-desk accepts it (holdings, no account numbers) |
 | `inbox/` | Exports waiting to import, and `held/` for any the page couldn't import by itself |
 | `formats.toml` | The layouts of other banks' files, and which account an OFX file belongs to |
@@ -168,7 +171,7 @@ None of it is tracked by git. Back the folder up some other way, such as Time Ma
 uv run pytest
 ```
 
-All of them run on made-up rows. `uv run export_public.py --check` checks that no shared file carries personal data; CI runs both on every push.
+All of them run on made-up rows, in an empty temporary data folder: `tests/conftest.py` sets `FINANCE_DATA_DIR` to it, whatever it said before, and unsets `FINANCE_INBOX_DIR`. `uv run export_public.py --check` checks that no shared file carries personal data; CI runs both on every push. Your account names and amounts come from the data folder of the main checkout (also when you run the check in a git worktree) and from the folder `FINANCE_DATA_DIR` names, if that is another one. With no `accounts.toml` or `budget.toml` in either, as in CI, the check still passes and says which of the two it did not look for.
 
 ## License
 

@@ -319,3 +319,22 @@ def test_the_monogram_opens_the_site_in_the_same_tab_and_carries_no_phone_addres
     assert 'link.target = "_self"' in handler
     assert "#phone=" not in handler and "ts.net" not in handler and "here." not in handler
     assert "rel" not in handler  # Streamlit's rel="noreferrer" stays
+
+
+def test_a_tabs_content_fades_in_with_the_motion_tokens_only_where_motion_is_welcome(tmp_path, monkeypatch):
+    """A change of tab fades the new panel in, by opacity alone so no chart or table moves, and not
+    at all where the device asks for less motion. A redraw keeps the panel, so nothing replays
+    unless something above the tabs appears or goes (checked in a browser when this was built)."""
+    from streamlit.testing.v1 import AppTest
+
+    import config
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
+    page = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60).run()
+    assert not page.exception
+    [style] = [element.value for element in page.markdown if element.value.startswith("<style>")]
+    assert "--motion-long: 380ms;" in style and "--motion-ease:" in style
+    fade = ("@media (prefers-reduced-motion: no-preference) {[data-testid='stTabPanel']"
+            " {animation: pf-tab-fade var(--motion-long) var(--motion-ease);}}")
+    assert fade in style and style.count("animation:") == 1
+    assert "@keyframes pf-tab-fade {from {opacity: 0;} to {opacity: 1;}}" in style

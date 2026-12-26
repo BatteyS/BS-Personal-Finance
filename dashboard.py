@@ -157,6 +157,7 @@ try:
     import categorize
     import config
     import desk_send
+    import fund_prices
     import formats
     import icon
     import load
@@ -303,6 +304,12 @@ for (const [tag, attrs] of [
                 " ::selection {background: var(--accent-fill); color: var(--on-accent);}"
                 " [data-testid='stPlotlyChart'] :is(.slicetext, .annotation-text-g, .legend) text {fill: var(--text) !important;}"
                 " [data-testid='stPlotlyChart'] :is(.xaxislayer-above, .yaxislayer-above) text {fill: var(--muted) !important;}"
+                # A tab's content fades in when the tab changes: its panel is put on the page anew, which starts the
+                # animation, and a redraw keeps the panel, so nothing replays unless something above the tabs appears or
+                # goes (Streamlit then builds the tabs anew). Opacity only, so nothing shifts.
+                " @media (prefers-reduced-motion: no-preference) {[data-testid='stTabPanel']"
+                " {animation: pf-tab-fade var(--motion-long) var(--motion-ease);}}"
+                " @keyframes pf-tab-fade {from {opacity: 0;} to {opacity: 1;}}"
                 "</style>", unsafe_allow_html=True)
 
 
@@ -347,8 +354,11 @@ def import_panel() -> None:
             elif result.get("receipt"):
                 st.caption(f"{result['file']}: receipts, {result['rows_read']} item{'s' * (result['rows_read'] != 1)} read.")
             elif result.get("institution") == load.POSITIONS:
-                day = date.fromisoformat(result["as_of"])
-                st.caption(f"{result['file']}: Fidelity positions, {result['accounts']} accounts as of {day:%b} {day.day}.")
+                if result.get("skipped"):  # part of it is in: the box below says what is left to do
+                    day = date.fromisoformat(result["as_of"])
+                    st.caption(f"{result['file']}: Fidelity positions, {result['accounts']} accounts as of {day:%b} {day.day}.")
+                else:
+                    import_line(result)
                 form_open = result.get("unknown") == "fidelity"
                 if result.get("desk") and not outdated(result["desk_state"]):
                     if form_open and result["desk"] == desk_send.ADD_THEM_WORDS:  # Add them is clicked already
@@ -374,6 +384,8 @@ def import_panel() -> None:
                 day = date.fromisoformat(result["as_of"])
                 count = result["accounts"]
                 st.caption(f"{result['file']}: holdings for {count} account{'s' * (count != 1)} as of {day:%b} {day.day}.")
+            elif "rows_read" in result:
+                import_line(result)
         desk_panel()
         split_warnings()
         receipt_status()
@@ -389,6 +401,12 @@ def import_panel() -> None:
                 st.error(str(error))
         categories_panel()
         update_panel()
+
+
+def import_line(result: dict) -> None:
+    """The box for a file that imported whole: green, or a plain notice when there was nothing in it."""
+    words = queries.import_words(result, date.today(), queries.newest_positions_day())
+    (st.success if result["rows_read"] else st.info)(words)
 
 
 def desk_line(state: str, text: str) -> None:
@@ -1553,6 +1571,8 @@ def static_table(frame: pd.DataFrame, headers: dict[str, str]) -> None:
 # ---------------------------------------------------------------- net worth
 
 DASH = "—"  # a figure the tab can't know yet
+INDEX = "index:"  # the line's key among the accounts' keys, which hold no colon
+INDEX_NAME = "All in S&P 500"
 
 
 def estimate_runs(months: list[str], estimated: list[str]) -> list[tuple[int, int]]:
@@ -1579,17 +1599,26 @@ def spread_labels(values: list[float], gap: float) -> list[float]:
 
 
 def net_worth_chart(by_account: pd.DataFrame, total: pd.Series, shown: list[str],
-                    estimated: list[str] | None = None, today: date | None = None) -> go.Figure:
+                    estimated: list[str] | None = None, today: date | None = None, index: pd.Series | None = None,
+                    start_point: dict | None = None) -> go.Figure:
     """Net worth and each account over the months, as lines: net worth in gold, the accounts in
     cream, each named at its last point. Only the lines in `shown` are drawn ("total" for net
     worth, else account keys), and the dollar axis fits what is drawn. Months whose net worth
     includes an estimate sit in a shaded band labeled Estimated, with hollow net worth markers.
-    With today given, the last point is today's (queries.today_balances) and is labeled Today."""
+    With today given, the last point is today's (queries.today_balances) and is labeled Today. With
+    start_point given (net_worth's), the lines begin there, on the history's first day. `index` is the
+    net worth with every dollar in the S&P 500 fund (queries.index_line), dashed, drawn for INDEX."""
     estimated = estimated or []
-    months = list(total.index)
-    labels = [f"{queries.month_label(month)[:3]} {month[2:4]}" for month in months]
+    labels = [f"{queries.month_label(month)[:3]} {month[2:4]}" for month in total.index]
     if today:
         labels[-1] = "Today"
+    if start_point:
+        first = start_point["day"].isoformat()
+        total = pd.concat([pd.Series({first: start_point["total"]}), total])
+        by_account = pd.concat([pd.DataFrame(start_point["by_account"], index=[first], dtype=float), by_account])
+        # "Dec '26", not "Dec 26", which beside a start on a day reads as one
+        labels = ["Start", *(label if label == "Today" else f"{label[:3]} '{label[4:]}" for label in labels)]
+    months = list(total.index)
     figure = go.Figure()
     for first, last in estimate_runs(months, estimated):
         figure.add_vrect(x0=first - 0.5, x1=last + 0.5, fillcolor=GRID, line_width=0, layer="below",
@@ -1598,6 +1627,8 @@ def net_worth_chart(by_account: pd.DataFrame, total: pd.Series, shown: list[str]
              for key in by_account.columns if key in shown]
     if "total" in shown:
         lines.append(("total", "Net worth", total, GOLD_MARK, 3))
+    if INDEX in shown and index is not None and len(index):  # over the gold line, which it starts on
+        lines.append((INDEX, INDEX_NAME, index.reindex(months), CREAM_MARK, 2))
     ends = []
     for key, name, series, color, width in lines:
         hollow = key == "total"
@@ -1607,7 +1638,7 @@ def net_worth_chart(by_account: pd.DataFrame, total: pd.Series, shown: list[str]
         alone = [here and not (index and known_at[index - 1]) and not (index + 1 < len(months) and known_at[index + 1])
                  for index, here in enumerate(known_at)]
         figure.add_scatter(
-            name=name, x=labels, y=series.values, mode="lines+markers", line={"color": color, "width": width},
+            name=name, x=labels, y=series.values, mode="lines+markers", line={"color": color, "width": width, "dash": "dash" if key == INDEX else "solid"},
             marker={"size": 8 if hollow else [8 if point else 0 for point in alone], "color": color,
                     "symbol": ["circle-open" if month in estimated else "circle" for month in months]},
             customdata=[" (includes estimates)" if hollow and month in estimated else "" for month in months],
@@ -1615,7 +1646,7 @@ def net_worth_chart(by_account: pd.DataFrame, total: pd.Series, shown: list[str]
         known = series.dropna()
         if len(known):
             ends.append((name, labels[months.index(known.index[-1])], float(known.iloc[-1])))
-    from_zero = len(months) == 1 and config.NET_WORTH_START is not None
+    from_zero = len(total) == 1 and config.NET_WORTH_START is not None
     if ends:
         heights = [value for _, _, value in ends]
         low, high = (min(0.0, *heights), max(0.0, *heights)) if from_zero else (min(heights), max(heights))
@@ -1772,6 +1803,37 @@ def history_start_control(worth: dict) -> None:
                 st.error(str(error))
 
 
+def index_note(worth: dict, index: float, prices: dict[date, float]) -> None:
+    """Under the chart: the S&P 500 line's last figure, beside the real one when both are from the same day's market,
+    what the line pretends, and how far the prices go."""
+    day = worth["today"] or queries.month_end(worth["latest"])
+
+    def last_price(until: date) -> date:
+        return max((known for known in prices if known <= until), default=min(prices))
+
+    priced, accounts = last_price(day), worth["accounts"]
+    invested = accounts[accounts["kind"].isin(config.INVESTMENT_KINDS) & (accounts["balance"] != 0)]
+    other_day = [as_of for as_of in invested["as_of"] if last_price(as_of) != priced]
+    gap = round(index - worth["total"][worth["latest"]])
+    stopped = (day - priced).days > 5  # longer than any weekend with a holiday
+    if stopped:
+        compared = "."
+    elif other_day:
+        compared = (f". Your investment accounts are from {min(other_day):%b} {min(other_day).day} and the fund's price from "
+                    f"{priced:%b} {priced.day}, so the two can't be compared"
+                    f"{' until a newer upload' if min(other_day) < priced else ''}.")
+    elif gap:
+        compared = f", {queries.money(abs(gap))} {'more' if gap > 0 else 'less'} than you have."
+    else:
+        compared = ", the same as you have."
+    st.caption(queries.plain_markdown(
+        f"{INDEX_NAME}, {when(worth['latest'], worth['today'])}: {queries.money(index)}{compared} As if every dollar in your "
+        f"accounts had been in FXAIX, Fidelity's S&P 500 fund, since {statements.day_words(config.NET_WORTH_START)}: money "
+        f"coming in is put in the day it arrives and taken out when you spend it, dividends are reinvested, and cards and "
+        f"loans stay as they are. Prices from Yahoo Finance to {priced:%b} {priced.day}"
+        + ("; it has given none since, so the line stands still." if stopped else ".")))
+
+
 def net_worth_page() -> None:
     """The Net worth tab: the latest month end's net worth and how it changed, the lines over the
     months with a pill to show or hide each, each account's balance, the form for typing one, and
@@ -1795,15 +1857,24 @@ def net_worth_page() -> None:
                        help="The change that wasn't the market: money saved, spent and paid down.")
             market.metric("Market", queries.signed_money(worth["market"]),
                           help="The investment accounts' growth, beyond what was put into them.")
-        lines = ["total", *worth["by_account"].columns]
+        index = pd.Series(dtype=float)
+        if config.NET_WORTH_START:
+            prices = fund_prices.prices(config.NET_WORTH_START)
+            index = queries.index_line(worth, prices)
+        lines = ["total", *([INDEX] if len(index) else []), *worth["by_account"].columns]
         shown = st.pills("Lines", lines, selection_mode="multi", default=lines, key=f"net_worth_lines_{'_'.join(lines)}",
-                         format_func=lambda key: "Net worth" if key == "total" else config.ACCOUNTS[key]["name"],
+                         format_func=lambda key: {"total": "Net worth", INDEX: INDEX_NAME}.get(key) or config.ACCOUNTS[key]["name"],
                          label_visibility="collapsed")
         if shown:
-            st.plotly_chart(net_worth_chart(worth["by_account"], worth["total"], shown, worth["estimated"], worth["today"]),
+            st.plotly_chart(net_worth_chart(worth["by_account"], worth["total"], shown, worth["estimated"], worth["today"],
+                                            index, worth["start_point"]),
                             width="stretch", config=CHART_CONFIG, key="net_worth")
         else:
             st.caption("Pick a line above to draw it.")
+        if len(index) and INDEX in shown:
+            index_note(worth, float(index.iloc[-1]), prices)
+        elif config.NET_WORTH_START and not prices:
+            st.caption(f"No {INDEX_NAME} line right now: Yahoo Finance gave no prices. The page tries again in an hour.")
     history_start_control(worth)
     table, form = st.columns([2, 1], gap="large")
     with table:

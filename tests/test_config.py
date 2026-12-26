@@ -1,6 +1,9 @@
 """Tests for reading accounts files. Nothing here is real data."""
 
 import fnmatch
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -117,3 +120,15 @@ def test_2027_caps_are_the_irs_figures_and_cite_their_notice():
     row = next(line for line in source.splitlines() if line.strip().startswith("2027:"))
     assert "Notice 2026-66" in row and "hsa official" in row
     assert "projected" not in row  # a later year's row may still be projected
+
+
+def test_the_suite_never_uses_a_data_folder_inside_the_repository():
+    """tests/conftest.py names a temporary folder before config is imported; a process a test starts
+    must inherit it, and no inbox from elsewhere."""
+    root = HERE.parent
+    assert not config.DATA_DIR.resolve().is_relative_to(root)
+    assert "FINANCE_INBOX_DIR" not in os.environ
+    shown = subprocess.run([sys.executable, "-c", "import config; print(config.DATA_DIR); print(config.INBOX_DIR)"],
+                           cwd=root, capture_output=True, text=True, check=True)
+    for folder in shown.stdout.splitlines():
+        assert not Path(folder).resolve().is_relative_to(root)

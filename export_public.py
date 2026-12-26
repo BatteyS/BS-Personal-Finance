@@ -25,6 +25,12 @@ Before anything is written, every file that would be shared is checked for:
   * this Mac's tailnet address and names, from data/phone.json, if the data folder still has one
     from phone access (removed 18 Dec 2026), so an old one can never ship.
 
+Those data files are read in two places: the main checkout's data folder, also from a worktree and
+whatever FINANCE_DATA_DIR says, and the folder FINANCE_DATA_DIR names when that is another one.
+When neither has accounts.toml or budget.toml, as in CI or a fresh copy of the public repo, the
+check still passes (there is nothing personal there to read) but says what it didn't look for. An
+export stops then and writes nothing.
+
 A hit stops it and names the file, the line and what was found. On real data, run it in your own
 terminal: it reads the data folder.
 """
@@ -41,6 +47,7 @@ import tomllib
 from pathlib import Path
 
 import config
+import updates
 
 ROOT = Path(__file__).resolve().parent
 
@@ -51,7 +58,7 @@ ENGINE = [
     "accounts.example.toml", "budget.example.toml", "categories.example.toml", "formats.example.toml",
     "rules.example.csv", "item_rules.example.csv",
     "actions.py", "budget.py", "categorize.py", "config.py", "dashboard.py", "db.py", "desk_send.py", "export_public.py",
-    "formats.py", "load.py", "ofx.py", "queries.py", "receipts.py", "scrub.py", "statements.py", "updates.py",
+    "formats.py", "fund_prices.py", "load.py", "ofx.py", "queries.py", "receipts.py", "scrub.py", "statements.py", "updates.py",
     "install.sh", "launch.sh", "install.ps1", "launch.pyw", "hosts.py", "phone_cleanup.py", "icon.py", "tokens.py", "assets/*",
     "Dockerfile", ".dockerignore", "docker-compose.yml", "deploy/*",
     "tests/*",
@@ -133,6 +140,30 @@ def amount_patterns(value: float) -> list[str]:
     return sorted(forms)
 
 
+def main_data() -> Path:
+    """The main checkout's data folder, which a worktree doesn't have one of."""
+    return updates.main_checkout(ROOT) / "data"
+
+
+def data_files(path: Path, main: Path) -> list[Path]:
+    """Where one personal file is: `path` (in the folder FINANCE_DATA_DIR names, else this checkout's
+    data/) and the file of that name in `main`, whichever exist, each once."""
+    return list({found.resolve(): found for found in (main / path.name, path) if found.exists()}.values())
+
+
+def unchecked() -> list[str]:
+    """The kinds of personal terms there is no file to read from."""
+    main = main_data()
+    kinds = {"your account names (accounts.toml)": config.ACCOUNTS_PATH,
+             "your salary and budget amounts (budget.toml)": config.BUDGET_PATH}
+    return [kind for kind, path in kinds.items() if not data_files(path, main)]
+
+
+def unchecked_note(kinds: list[str]) -> str:
+    return (f"Not checked: {' and '.join(kinds)}. No such file in the main checkout's data folder "
+            "or the one FINANCE_DATA_DIR names.")
+
+
 def upper(term: str) -> str:
     """A term uppercased with its spaces collapsed, the form account names are compared in."""
     return " ".join(term.upper().split())
@@ -148,12 +179,13 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
         if value:
             found.append((f"your git user.{key}", value))
     generic = {upper(term) for name in GENERIC for term in account_terms(ROOT / name)} | FIDELITY_STOCK_NAMES
-    for source in (config.ACCOUNTS_PATH, SAMPLE_ACCOUNTS):
+    main = main_data()
+    for source in (*data_files(config.ACCOUNTS_PATH, main), SAMPLE_ACCOUNTS):
         for term in account_terms(source):
             if upper(term) not in generic and len(term) >= 4:
                 found.append((f"an account in {source.name}", term))
-    if config.BUDGET_PATH.exists():
-        with config.BUDGET_PATH.open("rb") as file:
+    for budget in data_files(config.BUDGET_PATH, main):
+        with budget.open("rb") as file:
             plan = tomllib.load(file)
         amounts = [plan.get("income", {}).get("salary", 0)]
         amounts += [line.get("monthly", 0) for line in plan.get("line", [])]
@@ -162,8 +194,8 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
             if isinstance(amount, (int, float)) and not isinstance(amount, bool) and abs(amount) >= 1_000:
                 amount = abs(amount)
                 found += [("an amount in your budget", form) for form in amount_patterns(amount)]
-    if PHONE.exists():
-        access = json.loads(PHONE.read_text())
+    for phone in data_files(PHONE, main):
+        access = json.loads(phone.read_text())
         host = str(access.get("host") or "")
         if host:
             mac, _, rest = host.partition(".")
@@ -216,6 +248,9 @@ def export(target: Path, ref: str = "HEAD", label: str | None = None) -> int:
     if ref == "HEAD" and git("status", "--porcelain", "--untracked-files=no").strip():
         print("Commit or stash your changes first: an export is a commit, not what's on disk.", file=sys.stderr)
         return 1
+    if missing := unchecked():
+        print(f"Not exported. {unchecked_note(missing)}", file=sys.stderr)
+        return 1
     modes = tree_files(ref)
     files = sorted(path for path in modes if is_engine(path))
     texts = committed_texts(files, ref)
@@ -257,10 +292,18 @@ def main(argv: list[str] | None = None) -> int:
         files = engine_files(untracked=True)
         hits = scan({path: (ROOT / path).read_text(encoding="utf-8", errors="replace") for path in files},
                     personal_terms())
+        missing = unchecked()
         if hits:
             print("Personal data in files that would be shared:", *hits, sep="\n  ", file=sys.stderr)
+            if missing:
+                print(unchecked_note(missing), file=sys.stderr)
             return 1
-        print(f"{len(files)} files checked: nothing personal.")
+        if missing:
+            # Still 0: CI and a public copy have no data folder by design, and must go on passing.
+            print(f"{len(files)} files checked: no hits, but not everything was looked for.")
+            print(unchecked_note(missing))
+        else:
+            print(f"{len(files)} files checked: nothing personal.")
         return 0
     if not args.target:
         parser.error("give a folder to export into, or --check")
