@@ -14,6 +14,7 @@ import categorize
 import config
 import db
 import queries
+import receipts
 import statements
 
 DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
@@ -333,6 +334,19 @@ def test_stop_itemizing_puts_the_row_back():
     assert config.SPLITS_PATH.read_text(encoding="utf-8") == "id,line,category,amount,memo\n"
 
 
+def test_a_receipts_file_that_cant_be_read_refuses_a_split_and_its_removal_and_nothing_is_written():
+    rows(ORDER)
+    actions.save_split("o1", actions.lines_signed([{"category": "groceries", "amount": 100.0, "memo": ""}]))
+    before = config.SPLITS_PATH.read_text(encoding="utf-8")
+    config.RECEIPTS_PATH.write_text("a,b\n1,2\n", encoding="utf-8")
+    with pytest.raises(receipts.ReceiptError, match="must name the columns"):
+        actions.save_split("o1", actions.lines_signed([{"category": "shopping", "amount": 100.0, "memo": ""}]))
+    with pytest.raises(receipts.ReceiptError, match="must name the columns"):
+        actions.stop_itemizing("o1")
+    assert config.SPLITS_PATH.read_text(encoding="utf-8") == before
+    assert config.RECEIPTS_PATH.read_text(encoding="utf-8") == "a,b\n1,2\n"
+
+
 def test_a_split_line_may_name_a_subcategory():
     actions.add_subcategory("shopping", "linens")
     rows(ORDER)
@@ -543,24 +557,10 @@ def test_the_uncategorized_table_itemizes_a_row_it_lists():
     assert page.selectbox(key="itemize_pick_2026-10_1").value is None  # the picker starts afresh
 
 
-def test_a_row_itemized_in_both_places_at_once_doesnt_clash():
+def test_an_uncategorized_row_opens_with_no_category_so_an_untouched_save_cant_hide_it():
     from streamlit.testing.v1 import AppTest
 
     import dashboard
-
-    write_rules(RULES_HEADER)
-    rows(ORDER)
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    page.selectbox(key="itemize_pick_2026-10_0").set_value("o1").run()
-    key = dashboard.items_key("2026-10", "uncategorized", queries.line_items("2026-10", "uncategorized"))
-    page.session_state[key] = {"selection": {"rows": [0], "columns": [], "cells": []}}
-    page.run()
-    assert not page.exception
-    assert len([button for button in page.button if button.label == "Save itemized"]) == 2
-
-
-def test_an_uncategorized_row_opens_with_no_category_so_an_untouched_save_cant_hide_it():
-    from streamlit.testing.v1 import AppTest
 
     write_rules(RULES_HEADER)
     rows(("o9", "amex", "2026-10-12", -49.49, "AMAZON MKTPLACE", "uncategorized"))
@@ -572,6 +572,12 @@ def test_an_uncategorized_row_opens_with_no_category_so_an_untouched_save_cant_h
     assert save.disabled
     assert any("Give each line a category" in caption.value for caption in page.caption)
     assert queries.uncategorized("2026-10")["count"].tolist() == [1]
+    # the same row itemized in both places at once doesn't clash
+    key = dashboard.items_key("2026-10", "uncategorized", queries.line_items("2026-10", "uncategorized"))
+    page.session_state[key] = {"selection": {"rows": [0], "columns": [], "cells": []}}
+    page.run()
+    assert not page.exception
+    assert len([button for button in page.button if button.label == "Save itemized"]) == 2
 
 
 def test_a_rule_saved_for_the_picked_row_leaves_the_picker_empty():

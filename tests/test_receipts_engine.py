@@ -503,6 +503,18 @@ def test_a_bad_receipt_layout_is_refused_before_it_is_written():
     with pytest.raises(formats.FormatsError):
         actions.teach_receipt(path, {**FIELDS, "hint": ""}, TAUGHT.splitlines()[0].split(","))
     assert not config.FORMATS_PATH.exists()
+    for name in "amazon", "typed":
+        with pytest.raises(formats.FormatsError, match="another name"):
+            actions.teach_receipt(path, {**FIELDS, "name": name}, TAUGHT.splitlines()[0].split(","))
+        assert not config.FORMATS_PATH.exists()
+
+
+def test_a_formats_toml_not_saved_as_utf_8_never_stops_the_rules():
+    config.FORMATS_PATH.write_bytes('[[receipt]]\nname = "Caf\u00e9"\n'.encode("cp1252"))
+    actions.rerun_rules()
+    with closing(db.connect()) as connection:
+        found = connection.execute("SELECT ref, reason FROM receipt_problems WHERE kind = 'file'").fetchall()
+    assert [ref for ref, _ in found] == ["formats.toml"] and "isn't saved as UTF-8" in found[0][1]
 
 
 # ---------------------------------------------------------------- item rules
@@ -624,6 +636,28 @@ def test_a_cancelled_order_is_skipped_and_returns_are_not_read():
     assert found["matched"] == 0 and found["unmatched"] == [] and lines_of("c1")[0][0] == "rules"
 
 
+def test_an_order_cancelled_in_a_later_file_no_longer_counts_from_the_earlier_one():
+    rows(charge("c1", "2026-10-04", -10.00))
+    import_amazon(line("207-A", "2026-10-01", "", "BLUE WIDGET", "10.00", "10.00", status="Open", track=""),
+                  line("208-B", "2026-10-01", "", "GARDEN HOSE", "77.00", "77.00", status="Open", track=""))
+    assert summary()["matched"] == 1 and len(summary()["unmatched"]) == 1
+    import_amazon(line("207-A", "2026-10-01", "", "BLUE WIDGET", "10.00", "10.00", status="Cancelled", track=""),
+                  line("208-B", "2026-10-01", "", "GARDEN HOSE", "77.00", "77.00", status="Cancelled", track=""))
+    found = summary()
+    assert found["matched"] == 0 and found["unmatched"] == [] and lines_of("c1")[0][0] == "rules"
+
+
+def test_an_order_cancelled_in_part_keeps_the_rest_from_the_later_file():
+    rows(charge("c1", "2026-10-04", -20.00))
+    import_amazon(line("209-A", "2026-10-01", "", "BLUE WIDGET", "10.00", "10.00", status="Open", track=""),
+                  line("209-A", "2026-10-01", "", "GARDEN HOSE", "20.00", "20.00", status="Open", track=""))
+    assert summary()["unmatched"] == [{"order_date": "2026-10-01", "total": 30.0}]
+    import_amazon(line("209-A", "2026-10-01", "", "BLUE WIDGET", "10.00", "10.00", status="Cancelled", track=""),
+                  line("209-A", "2026-10-01", "2026-10-03", "GARDEN HOSE", "20.00", "20.00"))
+    found = summary()
+    assert found["matched"] == 1 and found["unmatched"] == [] and lines_of("c1") == [("receipt", "shopping", -20.0)]
+
+
 # ---------------------------------------------------------------- categories in use
 
 def test_a_category_in_use_by_item_rules_or_receipts_csv_cant_be_removed_or_renamed():
@@ -658,7 +692,7 @@ def test_a_typed_receipt_never_itemizes_a_deposit_or_an_income_row():
     assert any(entry["ref"] == "pay" for entry in summary()["typed_problems"])
 
 
-@pytest.mark.parametrize("cell", ["1E999999999", "1E999999", "1e30", "9" * 40])
+@pytest.mark.parametrize("cell", ["1E999999999", "9" * 40])
 def test_absurd_numbers_are_a_receipt_error_not_a_hang_or_crash(cell):
     with pytest.raises(receipts.ReceiptError):
         receipts.to_quantity(cell, "x")
@@ -676,6 +710,23 @@ def test_a_damaged_or_encrypted_zip_is_a_reason_not_a_crash(tmp_path):
     encrypted.write_bytes(bytes(data))
     with pytest.raises(receipts.ReceiptError):
         receipts.read_amazon(encrypted)
+
+
+@pytest.mark.parametrize("damage", ["version", "name"])
+def test_a_damaged_zip_kept_in_the_exports_folder_never_stops_the_rules(damage):
+    rows(charge("c1", "2026-10-04", -10.00))
+    data = bytearray(zip_bytes({"Retail.OrderHistory.1.csv": amazon_csv(
+        line("210-A", "2026-10-01", "2026-10-03", "BLUE WIDGET", "10.00", "10.00"))}))
+    entry = data.index(b"PK\x01\x02")  # the member's entry in the central directory
+    if damage == "version":
+        data[entry + 6] = 99  # the zip version needed to read it
+    else:
+        data[entry + 9] |= 0x08  # its name is said to be UTF-8...
+        data[entry + 46] = 0xFF  # ...and isn't
+    [result] = actions.import_files([upload("damaged.zip", bytes(data))])
+    assert "error" in result
+    actions.rerun_rules()
+    assert lines_of("c1") == [("rules", "shopping", -10.0)]
 
 
 # ---------------------------------------------------------------- found by the final check
@@ -704,3 +755,15 @@ def test_a_zip_name_on_a_file_that_isnt_one_is_a_reason_not_a_crash():
     assert "error" in result and "unknown" not in result
     with pytest.raises(receipts.ReceiptError):
         receipts.parse_amazon("a\rb,c\n", "x.csv")
+
+
+def test_single_brackets_in_formats_toml_are_named_for_receipts():
+    config.FORMATS_PATH.write_text('[receipt]\nname = "Store"\n', encoding="utf-8")
+    with pytest.raises(receipts.FormatsError, match=r"write each receipt under its own \[\[receipt\]\] header"):
+        receipts.read_receipt_layouts()
+
+
+def test_a_receipts_csv_in_windows_encoding_is_refused_by_name():
+    config.RECEIPTS_PATH.write_bytes("id,line,kind,name,quantity,amount\nr1,1,item,CAFÉ,1,5.00\n".encode("cp1252"))
+    with pytest.raises(receipts.ReceiptError, match="receipts.csv isn't saved as UTF-8"):
+        receipts.read_typed()

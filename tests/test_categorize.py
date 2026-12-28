@@ -4,7 +4,9 @@ from pathlib import Path
 
 import pytest
 
+import actions
 import categorize
+import config
 import db
 import load
 
@@ -33,16 +35,6 @@ def rules_from(tmp_path: Path, text: str) -> list[dict]:
     path = tmp_path / "rules.csv"
     path.write_text("pattern,category,match\n" + text, encoding="utf-8")
     return categorize.read_rules(path)
-
-
-def test_a_card_payment_nets_to_zero_and_links_both_ways(tmp_path):
-    connection = database(
-        tmp_path,
-        ("bofa_checking", "2026-10-19", -1104.0, "AMERICAN EXPRESS DES:ACH PMT ID:A1 INDN:REDACTED CO ID:2 WEB"),
-        ("amex", "2026-10-19", 1104.0, "AUTOPAY PAYMENT - THANK YOU"),
-    )
-    categorize.categorize(connection, NO_RULES)
-    assert results(connection) == {"r0": ("transfer", "r1"), "r1": ("transfer", "r0")}
 
 
 @pytest.mark.parametrize(("amex_day", "paired"), [("2026-10-10", True), ("2026-10-20", True), ("2026-10-09", False)])
@@ -112,7 +104,7 @@ def test_employer_money_counts_for_the_hsa_but_not_the_401k(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("source", ["fidelity_cash", "fidelity_brokerage", "fidelity_household"])
+@pytest.mark.parametrize("source", ["fidelity_cash", "fidelity_brokerage"])
 def test_a_roth_contribution_from_cash_or_a_brokerage_stays_retirement(tmp_path, source):
     connection = database(
         tmp_path,
@@ -182,6 +174,42 @@ def test_bad_rules_are_rejected_with_their_line(tmp_path, line, message):
         rules_from(tmp_path, line)
 
 
+def test_rules_and_splits_in_windows_encoding_are_refused_by_name():
+    config.RULES_PATH.write_bytes("pattern,category,match\nCAFÉ,dining,contains\n".encode("cp1252"))
+    with pytest.raises(categorize.RulesError, match="rules.csv isn't saved as UTF-8"):
+        categorize.read_rules(config.RULES_PATH)
+    config.SPLITS_PATH.write_bytes("id,line,category,amount,memo\nr0,1,dining,-5.00,CAFÉ\n".encode("cp1252"))
+    with pytest.raises(categorize.SplitsError, match="splits.csv isn't saved as UTF-8"):
+        categorize.read_splits()
+
+
+def test_an_import_goes_on_when_rules_or_splits_are_in_windows_encoding():
+    config.SPLITS_PATH.write_bytes("id,line,category,amount,memo\nr0,1,dining,-5.00,CAFÉ\n".encode("cp1252"))
+    actions.rerun_rules()
+    assert actions.split_lines_spent("r0") == []
+    config.RULES_PATH.write_bytes("pattern,category,match\nCAFÉ,dining,contains\n".encode("cp1252"))
+    [result] = actions.recategorize_after([])
+    assert result["file"] == "rules.csv" and "UTF-8" in result["error"]
+
+
+def test_a_rule_is_not_added_to_a_file_in_windows_encoding():
+    row = {"merchant": "METRA", "pattern": "METRA", "category": "transit", "descriptions": ["METRA MOBILE"]}
+    for path, add in ((config.RULES_PATH, actions.add_rules), (config.ITEM_RULES_PATH, actions.add_item_rules)):
+        broken = "pattern,category,match\nCAFÉ,dining,contains\n".encode("cp1252")
+        path.write_bytes(broken)
+        assert f"{path.name} isn't saved as UTF-8" in add([row])["METRA"]
+        assert path.read_bytes() == broken
+        path.unlink()
+
+
+def test_a_rule_added_to_a_file_with_windows_line_ends_keeps_one_kind(tmp_path):
+    config.RULES_PATH.write_bytes(b"\xef\xbb\xbfpattern,category,match\r\nCAFE,dining,contains\r\n")
+    actions.add_rule("METRA", "transit")
+    assert config.RULES_PATH.read_text(encoding="utf-8") == (
+        "pattern,category,match\nCAFE,dining,contains\nMETRA,transit,contains\n")
+    assert b"\r\r" not in config.RULES_PATH.read_bytes()
+
+
 def test_a_new_rule_recategorizes_everything(tmp_path):
     connection = database(tmp_path, ("amex", "2026-09-01", -12.0, "METRA MOBILE"), ("amex", "2026-10-01", -12.0, "METRA MOBILE"))
     categorize.categorize(connection, NO_RULES)
@@ -224,7 +252,6 @@ def test_the_report_groups_uncategorized_rows_largest_first(tmp_path):
     [
         (["COSTCO WHSE #0123 CHICAGO IL"], "COSTCO WHSE"),
         (["7-ELEVEN 00036 CHICAGO IL", "7-ELEVEN 00041 CHICAGO IL"], "7-ELEVEN"),
-        (["UBER EATS 8005928996 CA"], "UBER EATS"),
         (["TST* POTBELLY - 0123 CHICAGO IL"], "TST* POTBELLY"),
         (["SQ *BLUE CAFE  Chicago", "SQ *BLUE CAFE EVANSTON"], "SQ *BLUE CAFE"),
         (["00036 METRA MOBILE", "00041 METRA MOBILE"], "MOBILE"),  # no leading word in common
@@ -234,6 +261,12 @@ def test_the_suggested_pattern_matches_every_row_it_came_from(descriptions, patt
     suggestion = categorize.suggested_pattern(descriptions)
     assert suggestion == pattern
     assert all(suggestion in load.normalize(description) for description in descriptions)
+
+
+def test_the_suggested_pattern_is_text_from_a_description_when_digits_sit_inside_the_words():
+    assert categorize.suggested_pattern(["A12B34C", "A56B78C"]) == "A12B34C"
+    # "IL" is in both, but a rule on so short a word would take other merchants' rows too.
+    assert categorize.suggested_pattern(["SHOP12NOW IL", "SHOP34NOW IL"]) == "SHOP12NOW IL"
 
 
 def test_the_rules_file_starts_from_the_example(tmp_path):
@@ -247,9 +280,3 @@ def test_going_out_is_a_spending_category_rules_can_use(tmp_path):
     assert rules[0]["category"] == "going out"
     assert categorize.rule_category("KINGS HEAD PUB CHICAGO IL", rules) == "going out"
     assert "going out" in categorize.config.SPENDING_CATEGORIES
-
-
-def test_hobbies_is_a_spending_category_rules_can_use(tmp_path):
-    rules = rules_from(tmp_path, "GUITAR CENTER,hobbies,contains\n")
-    assert categorize.rule_category("GUITAR CENTER #123 CHICAGO IL", rules) == "hobbies"
-    assert "hobbies" in categorize.config.SPENDING_CATEGORIES

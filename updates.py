@@ -41,7 +41,9 @@ REWRITTEN = ("The repository rewrote its history (the same releases, with the sa
 
 
 def git(*args: str, root: Path = ROOT, timeout: float = 20) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, timeout=timeout, env=ENV)
+    """Run git and return its result, its text read as UTF-8, which Windows wouldn't do by itself."""
+    return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, env=ENV)
 
 
 def main_checkout(here: Path) -> Path:

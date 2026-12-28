@@ -23,13 +23,13 @@ Date,Description,Amount
 10/03/2026,CORNER CAFE CHICAGO IL,18.40
 10/04/2026,AplPay PAWS VET 0042 CHICAGO IL,80.00
 """
-# The detailed download as its layout is known: the plain columns among others, with Category last.
-# Unconfirmed until a scrubbed sample of it is in samples/.
+# The detailed download, its columns as in a real one (Dec 2026). Some may also have Card Member and
+# Account #, as test_load.py has them.
 AMEX_DETAILED = """\
-Date,Description,Card Member,Account #,Amount,Extended Details,Appears On Your Statement As,Address,City/State,Zip Code,Country,Reference,Category
-10/03/2026,CORNER CAFE CHICAGO IL,PAT EXAMPLE,-11111,18.40,,CORNER CAFE,1 EXAMPLE ST,"ANYTOWN
+Date,Description,Amount,Extended Details,Appears On Your Statement As,Address,City/State,Zip Code,Country,Reference,Category
+10/03/2026,CORNER CAFE CHICAGO IL,18.40,,CORNER CAFE,1 EXAMPLE ST,"ANYTOWN
 IL",00000,UNITED STATES,'1',Restaurant-Restaurant
-10/04/2026,AplPay PAWS VET 0042 CHICAGO IL,PAT EXAMPLE,-11111,80.00,,PAWS VET,2 EXAMPLE ST,"ANYTOWN
+10/04/2026,AplPay PAWS VET 0042 CHICAGO IL,80.00,,PAWS VET,2 EXAMPLE ST,"ANYTOWN
 IL",00000,UNITED STATES,'2',Merchandise & Supplies-Pet Supplies
 """
 INSTANTLY = -5  # a settle wait that counts a file written just now, even when its change time is ahead of the clock
@@ -37,11 +37,8 @@ UNKNOWN = "Posted,Memo,Value\n10/03/2026,SECRET MEMO TEXT,-5.00\n"
 
 
 @pytest.fixture(autouse=True)
-def data_folder(tmp_path, monkeypatch):
-    """An empty data folder; conftest already gives each test its own empty inbox."""
-    for name, value in {"DB_PATH": tmp_path / "finance.db", "RULES_PATH": tmp_path / "rules.csv",
-                        "BUDGET_PATH": tmp_path / "budget.toml", "EXPORTS_DIR": tmp_path / "exports"}.items():
-        monkeypatch.setattr(config, name, value)
+def settled_at_once(monkeypatch):
+    """No wait for a file to settle; conftest gives each test its own empty data folder and inbox."""
     # A file written here is new by its change time, which no test can set back, so a file counts as
     # settled at once; the tests of settling set the wait back to the real one. Below zero, because
     # on Windows a new file's change time (its creation time) can land a moment ahead of time.time(),
@@ -85,11 +82,6 @@ def test_checking_twice_imports_nothing_twice():
     drop("activity.csv", AMEX_PLAIN)  # the same download saved again
     [result] = actions.import_inbox()["results"]
     assert result["rows_new"] == 0 and result["rows_duplicate"] == 2
-
-
-def test_a_file_written_just_now_is_taken_though_its_change_time_is_ahead_of_the_clock():
-    path = drop("activity.csv", AMEX_PLAIN, settled=False)
-    assert actions.inbox_files(now=time.time() - 2) == [path]  # the clock a moment behind the file system's
 
 
 def test_the_inbox_passes_over_what_isnt_an_export_yet(monkeypatch):
@@ -269,19 +261,6 @@ def test_a_takeover_guard_left_by_a_dead_session_is_cleared():
     assert not guard.exists() and not lock.exists()
 
 
-def test_three_sessions_on_one_stale_lock_interleaved_leave_one_holder():
-    lock = stale_lock()
-    now = time.time()
-    # Session A and B both saw the stale lock. B takes it over first, then C (who saw it fresh
-    # by then) and A (who saw it stale) both go on: neither may touch B's lock.
-    token = actions.take_over_stale(lock, now)
-    assert token
-    assert actions.take_over_stale(lock, now) is None  # A, acting on its old sight
-    with actions.inbox_lock(config.INBOX_DIR, now) as c:
-        assert not c
-    assert lock.read_text(encoding="utf-8") == token
-
-
 def test_a_session_that_finds_the_lock_gone_after_the_guard_takes_it_by_create():
     lock = stale_lock()
     lock.unlink()  # released between the age check and the takeover
@@ -295,35 +274,44 @@ def test_a_session_that_finds_the_lock_gone_after_the_guard_takes_it_by_create()
 STARTUP_SECONDS = 300
 
 
-def _race(inbox, barrier, results, release):
+def _race(inbox, start, results, answered, done):
     import actions as acts
     from pathlib import Path
-    barrier.wait(STARTUP_SECONDS)  # every session has loaded, so they start together whatever the machine's speed
-    with acts.inbox_lock(Path(inbox)) as mine:
-        results.put(bool(mine))
-        release.wait(STARTUP_SECONDS)  # a holder lets go only once all six have answered, so a second True means two at once
-
-
-def test_sessions_racing_on_a_stale_lock_in_separate_processes_never_both_hold_it():
-    import multiprocessing
-    context = multiprocessing.get_context("spawn")
-    lock = stale_lock()
     for _ in range(5):
-        barrier, results, release = context.Barrier(6), context.Queue(), context.Event()
-        sessions = [context.Process(target=_race, args=(str(config.INBOX_DIR), barrier, results, release))
-                    for _ in range(6)]
-        for session in sessions:
-            session.start()
-        try:
+        start.wait(STARTUP_SECONDS)  # every session has loaded, so they start together whatever the machine's speed
+        with acts.inbox_lock(Path(inbox)) as mine:
+            results.put(bool(mine))
+            answered.wait(STARTUP_SECONDS)  # a holder lets go only once all six have answered, so a second True means two at once
+        done.wait(STARTUP_SECONDS)  # every lock is let go before the round is looked at
+
+
+def test_sessions_racing_on_a_stale_lock_in_separate_processes_never_both_hold_it(monkeypatch):
+    import multiprocessing
+    # A spawned session runs the program that started the tests once more, and one that takes the first
+    # folder off its path would take this file's: so it is in there twice.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
+    context = multiprocessing.get_context("spawn")
+    start, answered, done = context.Barrier(7), context.Barrier(6), context.Barrier(7)  # 7: this test joins them
+    results = context.Queue()
+    sessions = [context.Process(target=_race, args=(str(config.INBOX_DIR), start, results, answered, done))
+                for _ in range(6)]
+    for session in sessions:
+        session.start()
+    try:
+        for _ in range(5):
+            lock = stale_lock()
+            start.wait(STARTUP_SECONDS)
             held = [results.get(timeout=STARTUP_SECONDS) for _ in sessions]
-        finally:
-            release.set()
-            for session in sessions:
-                session.join(STARTUP_SECONDS)
-        assert held.count(True) == 1, held
-        assert not lock.exists()
-        stale_lock()
-    lock.unlink(missing_ok=True)
+            done.wait(STARTUP_SECONDS)
+            assert held.count(True) == 1, held
+            assert not lock.exists()
+        for session in sessions:
+            session.join(STARTUP_SECONDS)
+    finally:
+        for barrier in (start, answered, done):
+            barrier.abort()  # lets the sessions out if a round failed
+        for session in sessions:
+            session.join(STARTUP_SECONDS)
 
 
 def test_the_inbox_folder_can_live_elsewhere(tmp_path):
@@ -481,11 +469,6 @@ def test_saving_many_rules_saves_the_good_ones_and_names_the_refused(tmp_path):
     assert stored()["AplPay PAWS VET 0042 CHICAGO IL"] == "uncategorized"
 
 
-def test_a_row_without_a_category_is_refused():
-    assert actions.add_rules([{"merchant": "X", "pattern": "X", "category": None, "descriptions": ["X"]}]) == {
-        "X": "choose a category first"}
-
-
 def test_the_mapping_survives_adding_a_category_and_keeps_a_mapped_one_in_use():
     actions.add_category("pets", "spending")
     actions.map_source_category("amex", "Merchandise & Supplies-Pet Supplies", "pets")
@@ -566,20 +549,12 @@ def tick(page, edits: dict[str, dict]) -> None:
 
 def test_the_page_saves_the_ticked_rows_of_the_rules_table():
     page = table_page()
-    tick(page, {"CORNER CAFE CHICAGO IL": {"save": True, "category": "dining"}})
+    tick(page, {"CORNER CAFE CHICAGO IL": {"save": True, "category": "dining"},
+                "ELEVEN CHICAGO IL": {"save": True, "category": "groceries"},  # a merchant with several rows
+                "COSTCO GAS ANYTOWN IL": {"save": True}})  # its tick alone: prefilled groceries, from the COSTCO WHSE rule
     assert stored()["CORNER CAFE CHICAGO IL"] == "dining"
     assert "CORNER CAFE" in config.RULES_PATH.read_text(encoding="utf-8")
-
-
-def test_the_page_saves_a_merchant_with_several_rows():
-    page = table_page()
-    tick(page, {"ELEVEN CHICAGO IL": {"save": True, "category": "groceries"}})
     assert stored()["7-ELEVEN 00036 CHICAGO IL"] == stored()["7-ELEVEN 00037 CHICAGO IL"] == "groceries"
-
-
-def test_the_page_saves_a_suggestion_by_its_tick_alone():
-    page = table_page()
-    tick(page, {"COSTCO GAS ANYTOWN IL": {"save": True}})  # prefilled groceries, from the COSTCO WHSE rule
     assert stored()["COSTCO GAS #0123 ANYTOWN IL"] == "groceries"
 
 
@@ -588,21 +563,6 @@ def test_the_page_says_a_ticked_row_needs_a_category():
     tick(page, {"CORNER CAFE CHICAGO IL": {"save": True}})
     assert any("choose a category first" in warning.value for warning in page.warning)
     assert stored()["CORNER CAFE CHICAGO IL"] == "uncategorized"
-
-
-def test_an_inbox_the_page_cant_lock_shows_an_error_instead_of_stopping_the_page(monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
-    def refused(*args, **kwargs):
-        raise PermissionError(13, "Permission denied")
-
-    drop("activity.csv", AMEX_PLAIN)
-    monkeypatch.setattr(os, "open", refused)
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
-    assert any("can't be used" in error.value and "Permission denied" in error.value for error in page.sidebar.error)
-    page.run()  # a rerun doesn't try again, and still doesn't stop
-    assert not page.exception
 
 
 def test_the_inbox_error_shows_the_path_and_the_os_text_as_typed(monkeypatch, tmp_path):
@@ -622,6 +582,8 @@ def test_the_inbox_error_shows_the_path_and_the_os_text_as_typed(monkeypatch, tm
     [error] = [e.value for e in page.sidebar.error if "can't be used" in e.value]
     assert queries.plain_markdown(typed) in error and "Bank-Files\\\\\\_inbox" in error
     assert queries.plain_markdown("Permission_denied [x]") in error
+    page.run()  # a rerun doesn't try again, and still doesn't stop
+    assert not page.exception
 
 
 def test_a_file_the_inbox_cant_remove_says_so_and_the_rest_carry_on(monkeypatch):

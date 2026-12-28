@@ -14,6 +14,7 @@ import pytest
 import actions
 import config
 import db
+import load
 import queries
 
 DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
@@ -84,13 +85,9 @@ def test_the_import_panel_counts_the_receipts_and_lists_unmatched_orders_by_date
 
 def test_the_import_panel_says_nothing_of_receipts_when_there_are_none():
     config.RULES_PATH.write_text(RULES, encoding="utf-8")
-    assert not any("charge" in text and "matched" in text for text in captions(app()))
-
-
-def test_the_uploader_takes_zip_files():
     page = app()
-    uploader = page.sidebar.get("file_uploader")[0]
-    assert ".zip" in list(uploader.proto.type)
+    assert not any("charge" in text and "matched" in text for text in captions(page))
+    assert ".zip" in list(page.sidebar.get("file_uploader")[0].proto.type)
 
 
 def items_editor_key(month: str = MONTH, round_number: int = 0) -> str:
@@ -156,24 +153,6 @@ def test_a_receipt_row_shows_its_source_and_lines_and_leaves_the_itemize_picker(
     assert any("Nothing uncategorized this month" in caption.value for caption in page.caption)
 
 
-def test_the_line_items_table_shows_the_receipt_under_a_selected_row():
-    import dashboard
-
-    orders()
-    page = app()
-    items = queries.line_items(MONTH, "shopping")
-    assert set(items["source"]) == {"receipt"} and len(items) == 2
-    page.session_state[dashboard.items_key(MONTH, "shopping", items)] = {
-        "selection": {"rows": [0], "columns": [], "cells": []}}
-    page.run()
-    assert not page.exception
-    assert any(text.value.startswith("**Receipt**: Amazon order of 2026-10-02, $30.00") for text in page.markdown)
-    frames = [frame.value for frame in page.dataframe if "memo" in frame.value.columns and "name" in frame.value.columns]
-    assert frames and sorted(frames[0]["name"]) == ["GLORP GADGET BETA", "ZORBLAT WIDGET ALPHA"]
-    assert round(frames[0]["amount"].sum(), 2) == 30.0
-    assert any(text.value.startswith("**Itemize**") for text in page.markdown)  # a split can still override it
-
-
 def test_line_detail_marks_a_receipt_line():
     import dashboard
 
@@ -233,3 +212,53 @@ def test_a_receipt_form_without_a_hint_cannot_be_saved():
     [save] = [button for button in page.button if button.label == "Save and import"]
     assert save.disabled
     assert not config.FORMATS_PATH.exists()
+
+
+def teach_page(name: str, text: str):
+    """The page with a file no layout matches waiting in the Teach this file form."""
+    from streamlit.testing.v1 import AppTest
+
+    results = actions.import_files([actions.save_upload(name, text.encode())])
+    assert results[0]["unknown"] == "csv"
+    page = AppTest.from_file(DASHBOARD, default_timeout=60)
+    page.session_state["import_results"] = results
+    return page.run()
+
+
+@pytest.mark.parametrize("header, row", [("Posted,Payee,Value,,", "2026-10-02,CORNER CAFE,-12.50,,"),
+                                         ("Posted,Value,Payee,Value", "2026-10-02,-12.50,CORNER CAFE,-12.50")])
+def test_a_file_with_blank_or_doubled_column_names_can_be_taught(header, row):
+    page = teach_page("corner.csv", f"{header}\n{row}\n")
+    assert not page.exception
+    [sample] = [frame.value for frame in page.dataframe if "Posted" in frame.value.columns]
+    assert [name.strip() for name in sample.columns] == [name.strip() for name in header.split(",")]
+    assert sample.iloc[0].tolist() == row.split(",")
+    [account] = [box for box in page.selectbox if box.label == "Which account is this file for?"]
+    account.set_value("amex").run()
+    [save] = [button for button in page.button if button.label == "Save and import"]
+    assert not save.disabled
+    save.click().run()
+    assert not page.exception
+    with closing(db.connect()) as connection:
+        assert connection.execute("SELECT date, amount, description FROM transactions").fetchall() == [
+            ("2026-10-02", -12.5, "CORNER CAFE")]
+
+
+def test_an_amount_with_markdown_in_it_is_shown_as_typed_in_the_teaching_forms_error():
+    page = teach_page("corner.csv", "Posted,Payee,Amount\n2026-10-02,CORNER CAFE,![x](https://example.com/p.png)\n")
+    [error] = [error.value for error in page.error if error.value.startswith("That column doesn't hold amounts")]
+    assert "\\!\\[x\\]\\(https" in error and "![" not in error
+
+
+def test_a_refused_teaching_shows_the_cell_it_quotes_as_typed(monkeypatch):
+    def refuse(*args):
+        raise load.LoadError("row 12: the amount '![x](https://example.com/p.png)' is not a number")
+
+    monkeypatch.setattr(actions, "teach_csv", refuse)
+    page = teach_page("corner.csv", "Posted,Payee,Amount\n2026-10-02,CORNER CAFE,-12.50\n")
+    [account] = [box for box in page.selectbox if box.label == "Which account is this file for?"]
+    account.set_value("amex").run()
+    [save] = [button for button in page.button if button.label == "Save and import"]
+    save.click().run()
+    [error] = [error.value for error in page.error if error.value.startswith("row 12")]
+    assert "\\!\\[x\\]\\(https" in error and "![" not in error

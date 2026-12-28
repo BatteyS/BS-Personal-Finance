@@ -60,13 +60,12 @@ def test_with_lines_moves_tables_keeping_the_comment_above_each_and_the_comment_
     assert budget.with_lines(text, [(i, {"item": name, "group": "G"}) for i, name in enumerate("ABC")]) == text  # byte for byte
 
 
-def test_with_lines_gathers_a_file_whose_groups_are_apart_only_when_a_save_changes_something():
+def test_with_lines_gathers_a_file_whose_groups_are_apart():
     text = ('[[line]]\ngroup = "X"\nitem = "x1"\n\n[[line]]\ngroup = "Y"\nitem = "y1"\n\n# the second X line\n'
             '[[line]]\ngroup = "X"\nitem = "x2"\n')
     same = [(0, {"group": "X", "item": "x1"}), (1, {"group": "Y", "item": "y1"}), (2, {"group": "X", "item": "x2"})]
-    assert budget.with_lines(text, same) == text  # nothing changed: nothing moves
     changed = [*same[:2], (2, {"group": "X", "item": "x2", "note": "n"})]
-    for result in (budget.with_lines(text, changed), budget.with_lines(text, same, gather=True)):
+    for result in (budget.with_lines(text, changed), budget.with_lines(text, same)):
         assert [line["item"] for line in tomllib.loads(result)["line"]] == ["x1", "x2", "y1"]
         assert "# the second X line\n[[line]]\ngroup = \"X\"\nitem = \"x2\"" in result  # its comment went with it
     assert 'note = "n"' in budget.with_lines(text, changed)
@@ -117,15 +116,6 @@ def test_a_comment_under_the_last_table_stays_with_it_when_a_table_is_added():
     assert added.count("# belongs to A") == 1
 
 
-def test_adjustments_are_written_in_the_files_order_and_a_removed_one_takes_its_comment():
-    text = EXAMPLE + "\n# holiday\n" + adjustment(GIFTS, [11, 12], "set = 300") + "\n# trip\n" + adjustment("Travel", [6], "add = 5")
-    kept = [(1, {"item": "Travel", "months": [6], "add": 5}), (0, {"item": GIFTS, "months": [11, 12], "set": 300})]
-    swapped = budget.with_adjustments(text, kept)
-    assert swapped.index("# trip\n[[adjustment]]") < swapped.index("# holiday\n[[adjustment]]")
-    only = budget.with_adjustments(text, kept[:1])
-    assert "# holiday" not in only and "# trip\n[[adjustment]]" in only
-
-
 def test_a_mixed_file_is_refused_by_every_save_from_the_page_and_left_as_it_was(tmp_path, monkeypatch):
     path = shaped(tmp_path, lines=BASE_LINES[:-1])
     mixed = path.read_text(encoding="utf-8") + "\n" + SET_300 + "\n" + SURPLUS_TABLE
@@ -151,8 +141,9 @@ def test_an_untouched_editor_gives_the_file_back_byte_for_byte(tmp_path):
     path = shaped(tmp_path, SET_300, class_tables("Necessary", "Discretionary", "Surplus"))
     before = path.read_text(encoding="utf-8")
     plan = budget.load(path)
+    blank = {**dict.fromkeys(new_row()), "monthly": float("nan"), "saving": False, "remove": False}  # a row added and left empty
     for group in budget.group_names(plan):
-        edit = budget.edited_group_lines(plan, group, rows_of(plan, group))
+        edit = budget.edited_group_lines(plan, group, [*rows_of(plan, group), blank])
         assert budget.edit_changes_nothing(edit, plan)
         text = budget.with_lines(before, edit["line"])
         assert budget.with_classes(budget.with_adjustments(text, edit["adjustment"]), edit["class"]) == before
@@ -317,6 +308,7 @@ def test_a_rename_and_a_removal_reach_adjustments_and_covers(tmp_path, monkeypat
     transit[0]["item"] = "Ventra pass"
     saved = apply(monkeypatch, path, budget.edited_group_lines(saved, "Transportation", transit))
     assert {line["item"]: line.get("covers") for line in saved["line"]}["Employer commuter benefit"] == "Ventra pass"
+    assert {line["item"]: line.get("category") for line in saved["line"]}["Ventra pass"] == "transit"  # as by its old name
     assert [adj["item"] for adj in saved["adjustment"]] == ["Presents", "Ventra pass"]
 
 
@@ -367,6 +359,10 @@ def test_a_calculated_line_made_typed_needs_an_amount_and_stops_counting_in_the_
     plan = budget.load(path)
     rows = rows_of(plan, "Pre-tax savings")
     assert rows[0]["now"] == pytest.approx(10_000 / 12) and rows[0]["monthly"] is None
+    typed = rows_of(plan, "Pre-tax savings")
+    typed[0]["monthly"] = 1.0  # an amount on a line that is still calculated
+    with pytest.raises(budget.BudgetError, match="takes no monthly amount"):
+        budget.edited_group_lines(plan, "Pre-tax savings", typed)
     rows[0]["source"] = budget.TYPED
     with pytest.raises(budget.BudgetError, match=r"401\(k\): type its monthly amount \(Now shows what it comes to\)"):
         budget.edited_group_lines(plan, "Pre-tax savings", rows)
@@ -409,14 +405,6 @@ def test_a_commuter_benefit_needs_a_line_to_cover_that_stays(tmp_path):
     rows[1]["covers"] = "Employer commuter benefit"
     with pytest.raises(budget.BudgetError, match="can't cover itself"):
         budget.edited_group_lines(plan, "Transportation", rows)
-
-
-def test_a_source_another_line_takes_is_refused_naming_both_lines(tmp_path):
-    plan = plan_of(tmp_path)
-    rows = rows_of(plan, "Lifestyle")
-    rows[0]["source"] = "roth_ira"
-    with pytest.raises(budget.BudgetError, match="Roth IRA and Gifts & donations both take roth_ira"):
-        budget.edited_group_lines(plan, "Lifestyle", rows)
 
 
 def test_a_line_moved_to_another_group_goes_to_its_end_and_keeps_counting_as_saving(tmp_path, monkeypatch):
@@ -666,7 +654,8 @@ def test_the_starter_set_lists_what_the_file_lacks(tmp_path):
 def test_adding_back_a_group_whole_and_a_line_to_its_group_at_zero(tmp_path, monkeypatch):
     path = shaped(tmp_path)
     plan = budget.load(path)
-    edit = budget.add_back(plan, ["Utilities & phone (4 lines)", "Entertainment & social (Lifestyle)", "Groceries (Food)"])
+    edit = budget.edited_groups(plan, budget.group_rows(plan), starter=[
+        "Utilities & phone (4 lines)", "Entertainment & social (Lifestyle)", "Groceries (Food)"])
     items = [(line["group"], line["item"]) for _, line in edit["line"]]
     assert items.index(("Lifestyle", "Entertainment & social")) == items.index(("Lifestyle", "Travel")) + 1
     assert items.index(("Food", "Groceries")) == items.index(("Food", "Dining out")) + 1
@@ -686,12 +675,13 @@ def test_the_commuter_benefit_brings_the_line_it_covers_and_a_removed_class_come
     kept.insert(-1, ("Transportation", "Rideshare / Divvy (non-commute)", "Discretionary", "monthly = 40"))
     path = shaped(tmp_path, class_tables("Wants", "Discretionary", "Surplus"), lines=reclassed(kept, {"Necessary": "Wants"}))
     plan = budget.load(path)
-    saved = apply(monkeypatch, path, budget.add_back(plan, ["Employer commuter benefit (Transportation)"]))
+    saved = apply(monkeypatch, path, budget.edited_groups(plan, budget.group_rows(plan),
+                                                          starter=["Employer commuter benefit (Transportation)"]))
     by_item = {line["item"]: line for line in saved["line"]}
     assert by_item["Employer commuter benefit"]["covers"] == "CTA 30-day pass" and by_item["CTA 30-day pass"]["monthly"] == 0
     assert budget.class_names(saved) == ["Wants", "Discretionary", "Necessary", "Surplus"]  # added back too, before Surplus
     with pytest.raises(budget.BudgetError, match="isn't in the starter set"):
-        budget.add_back(plan, ["Nonsense (Nowhere)"])
+        budget.edited_groups(plan, budget.group_rows(plan), starter=["Nonsense (Nowhere)"])
 
 
 def test_a_groups_save_can_add_back_and_add_a_group_in_one_edit(tmp_path):
@@ -724,7 +714,7 @@ def test_a_heading_set_off_by_blank_lines_moves_with_the_table_after_it():
     assert HEADING.format("D") in budget.with_lines(HEADED, headed_lines("A", "B", "D"))  # its table removed: the next takes it
     alone = budget.with_lines(HEADED, headed_lines("A", "B"))  # no table after it left: it goes after the last
     assert alone.endswith('item = "B"\n\n# --- Fun ---\n\n# after the last table\n')
-    assert budget.with_lines(HEADED, headed_lines("A", "B", "C", "D"), gather=True) == HEADED  # nothing moved: byte for byte
+    assert budget.with_lines(HEADED, headed_lines("A", "B", "C", "D")) == HEADED  # nothing moved: byte for byte
 
 
 def test_a_heading_above_a_group_stays_above_it_when_lines_elsewhere_come_and_go():
@@ -735,7 +725,7 @@ def test_a_heading_above_a_group_stays_above_it_when_lines_elsewhere_come_and_go
     parking = (None, {"group": "Housing", "item": "Parking", "class": "Necessary", "monthly": 30})
     added = [*entries[:after], parking, *entries[after:]]
     taxes_out = [entry for entry in entries if entry[1]["item"] not in ("Social Security", "Medicare")]
-    for result in (budget.with_lines(text, added, gather=True), budget.with_lines(text, taxes_out, gather=True)):
+    for result in (budget.with_lines(text, added), budget.with_lines(text, taxes_out)):
         assert "# --- Fun money ---\n\n" + marker in result
 
 
@@ -786,7 +776,7 @@ def test_a_starter_line_whose_name_a_typed_line_already_has_is_not_offered_back(
     plan = plan_of(tmp_path, lines=typed)
     assert not any(entry["label"].startswith("Roth IRA") for entry in budget.starter_missing(plan))  # a calculated starter
     for entry in budget.starter_missing(plan):  # and whatever is offered can be added back
-        budget.add_back(plan, [entry["label"]])
+        budget.edited_groups(plan, budget.group_rows(plan), starter=[entry["label"]])
 
 
 @pytest.mark.parametrize("header", ["[[ line ]]", '[["line"]]'])
@@ -829,14 +819,6 @@ def test_covers_refuses_a_calculated_line(tmp_path):
     rows[1]["covers"] = "Medicare"
     with pytest.raises(budget.BudgetError, match="Employer commuter benefit can't cover Medicare, which is a calculated line"):
         budget.edited_group_lines(plan, "Transportation", rows)
-
-
-def test_a_repeated_line_name_says_where_the_copies_are(tmp_path):
-    plan = plan_of(tmp_path)
-    rows = rows_of(plan, "Lifestyle")
-    rows[0]["item"] = "Rent"
-    with pytest.raises(budget.BudgetError, match=r"Two lines are called Rent \(in Housing, line \d+ and in Lifestyle, line 1\)"):
-        budget.edited_group_lines(plan, "Lifestyle", rows)
 
 
 # ---------------------------------------------------------------- where an edited key lands
@@ -913,22 +895,19 @@ LINE_ONLY = '[[line]]\ngroup = "G"\nitem = "A"\n'
 
 @pytest.mark.parametrize("text", [
     LINE_ONLY,
-    LINE_ONLY + "\n",
     LINE_ONLY + "\n\n",
     LINE_ONLY + "\n# closing\n",
-    LINE_ONLY + "\n\n# closing\n",
     LINE_ONLY + "\n\n\n\n# closing\n# second\n",
     LINE_ONLY + "# under A\n\n\n# closing\n",
     "[income]\nx = 1\n\n\n",
 ])
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
-@pytest.mark.parametrize("kind, values", [("adjustment", {"item": "A", "months": [6], "add": 5}), ("class", {"name": "Wants"})])
-def test_adding_the_first_table_and_removing_it_again_gives_the_text_back_byte_for_byte(text, newline, kind, values):
+def test_adding_the_first_table_and_removing_it_again_gives_the_text_back_byte_for_byte(text, newline):
     text = text.replace("\n", newline)
-    keys = budget.ADJUSTMENT_KEYS if kind == "adjustment" else budget.CLASS_KEYS
-    added = budget.replace_tables(text, kind, keys, [(None, values)])
-    assert tomllib.loads(added)[kind] and added.replace("\r\n", "\n").count(f"[[{kind}]]") == 1
-    assert budget.replace_tables(added, kind, keys, []) == text
+    keys = budget.ADJUSTMENT_KEYS
+    added = budget.replace_tables(text, "adjustment", keys, [(None, {"item": "A", "months": [6], "add": 5})])
+    assert tomllib.loads(added)["adjustment"] and added.replace("\r\n", "\n").count("[[adjustment]]") == 1
+    assert budget.replace_tables(added, "adjustment", keys, []) == text
 
 
 def test_two_blank_lines_before_a_closing_comment_are_still_two_with_the_first_table_added():

@@ -11,7 +11,7 @@ enableStaticServing = true
 # Answer only the names this page is reached by, so a web page can't reach it by pointing its own
 # name at this computer (DNS rebinding). Ports are ignored. The first three are the desktop page and
 # the launchers' own checks. A page reached by any other name needs it added: FINANCE_ALLOWED_HOSTS
-# on a server (hosts.py reads it, and the launchers and the Dockerfile pass Streamlit the whole list).
+# on a server (hosts.py reads it, and launch.sh and the Dockerfile pass Streamlit the whole list).
 allowedHosts = ["localhost", "127.0.0.1", "::1"]
 
 [client]
@@ -24,7 +24,7 @@ toolbarMode = "minimal"
 # text. primaryColor and linkColor stay that text gold because Streamlit colors text with them;
 # the mustard fill of the buttons (--accent-fill) comes only from dashboard.py's injected CSS.
 # The page follows the computer's setting.
-# dashboard.py reads each mode's textColor and primaryColor for what a theme can't style.
+# dashboard.py reads each mode's primaryColor for the monogram, which a theme can't style.
 #
 # The charts wear the same three colors: gold, cream and the page's brown. Streamlit swaps the
 # placeholder colors a chart is drawn in for these, in the browser, by the theme showing:
@@ -43,7 +43,6 @@ baseRadius = "8px"
 buttonRadius = "full"
 
 [theme.dark]
-base = "dark"
 backgroundColor = "#17120d"
 secondaryBackgroundColor = "#211a14"
 textColor = "#f2e9d8"
@@ -73,7 +72,6 @@ chartSequentialColors = ["#b8860b", "#c59320", "#d1a02e", "#dead3c", "#ebba48",
                          "#f2c662", "#f2cf84", "#f2d8a1", "#f2e1bd", "#f2e9d8"]
 
 [theme.light]
-base = "light"
 backgroundColor = "#f9eee2"
 secondaryBackgroundColor = "#fefbf4"
 textColor = "#47250e"

@@ -112,6 +112,8 @@ CASH, HSA, OWN = "fidelity_cash", "fidelity_hsa", "fidelity_brokerage"
      ((CASH, "2026-12-26", 1000.0), ("fidelity_401k", "2027-01-20", 50000.0))),
     # an account first read after the month end, with a deposit in between
     ((row("dep", CASH, "2027-01-01", 300.0, "income", None),), ((OWN, "2026-12-26", 1000.0), (CASH, "2027-01-02", 5000.0))),
+    # money that reaches an investment account between the month end and its reading
+    ((row("in", OWN, "2027-01-02", 300.0),), ((OWN, "2026-12-26", 1000.0), (OWN, "2027-01-03", 1300.0))),
     # money that never touches a cash account
     ((row("clinic", HSA, "2027-01-08", -500.0, "health", None),), ((HSA, "2026-12-26", 3000.0), (HSA, "2027-01-29", 2500.0))),
     ((row("pay", OWN, "2027-01-08", 3000.0, "income", None),), ((OWN, "2026-12-26", 1000.0), (OWN, "2027-01-29", 4000.0))),
@@ -234,7 +236,8 @@ def recent(tmp_path: Path) -> tuple[Path, dict[date, float]]:
     start = today - timedelta(days=10)
     db_path = database(tmp_path, readings=(("fidelity_brokerage", start.isoformat(), 1000.0),
                                            ("fidelity_brokerage", (today - timedelta(days=1)).isoformat(), 1050.0)))
-    return db_path, {start - timedelta(days=1): 100.0, today - timedelta(days=1): 110.0}
+    return db_path, {start - timedelta(days=1): 100.0, **{start + timedelta(days=n): 100.0 for n in range(9)},
+                     today - timedelta(days=1): 110.0}
 
 
 def traces(shown) -> dict[str, dict]:
@@ -248,7 +251,9 @@ def test_the_page_draws_the_line_with_a_pill_that_hides_it(tmp_path, monkeypatch
     start_on(monkeypatch, date.today() - timedelta(days=10))
     shown = page(monkeypatch, db_path, yahoo(prices))
     assert traces(shown)["All in S&P 500"]["line"]["dash"] == "dash"
-    assert any("All in S&P 500" in text.value.replace("\\", "") and "than you have" in text.value for text in shown.main.caption)
+    # from the 2nd to the 8th yesterday's reading stands for last month's end, a day with another price
+    words = "can't be compared" if 2 <= date.today().day <= 8 else "than you have"
+    assert any("All in S&P 500" in text.value.replace("\\", "") and words in text.value for text in shown.main.caption)
     [pills] = [group for group in shown.main.get("button_group") if "index:" in (group.value or [])]
     shown = pills.set_value([key for key in pills.value if key != "index:"]).run()
     assert "All in S&P 500" not in traces(shown) and "Net worth" in traces(shown)

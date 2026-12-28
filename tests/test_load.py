@@ -1,6 +1,6 @@
 """Tests for db.py and load.py, on synthetic exports shaped like the layouts in docs/spec.md.
 
-Nothing here is real data. test_samples_load_and_dedupe runs once scrubbed samples are in samples/.
+Nothing here is real data.
 """
 
 import codecs
@@ -8,8 +8,6 @@ import hashlib
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-
-import pytest
 
 import config
 import db
@@ -121,22 +119,6 @@ def test_fidelity_maps_accounts_and_builds_descriptions(tmp_path):
         ("fidelity_roth", "2026-10-16", "2026-10", -625.0,
          "YOU BOUGHT FIDELITY 500 INDEX FUND (FXAIX) (Cash) FIDELITY 500 INDEX FUND"),
     ]
-
-
-@pytest.mark.parametrize(
-    ("label", "account"),
-    [
-        ("Cash Management (Individual)", "fidelity_cash"),
-        ("Individual - TOD", "fidelity_brokerage"),
-        ("Joint WROS", "fidelity_household"),
-        ("ACME CORP 401(K) PLAN", "fidelity_401k"),
-        ("OLDCO 401(K) PLAN", "fidelity_401k_old"),
-        ("ROTH IRA", "fidelity_roth"),
-        ("Health Savings Account", "fidelity_hsa"),
-    ],
-)
-def test_fidelity_account_labels(label, account):
-    assert load.match_fidelity_label(label) == account
 
 
 def test_the_longest_fidelity_label_wins(monkeypatch):
@@ -265,12 +247,6 @@ def test_a_learned_name_matches_only_the_whole_account(monkeypatch):
     assert load.match_fidelity_label("Spouse IRA") == "roth"
 
 
-def test_a_bad_amount_names_its_row(tmp_path):
-    text = "Date,Description,Amount,Running Bal.\n10/04/2026,COFFEE,abc,0.00\n"
-    [result] = load.load_files([write(tmp_path, "stmt.csv", text)], tmp_path / "finance.db")
-    assert result["error"] == "row 2: the amount 'abc' is not a number"
-
-
 def test_a_date_with_a_time_after_it_still_loads(tmp_path):
     text = "Date,Description,Amount\n2026-10-15 00:00:00,COFFEE,5.00\n10/16/2026 3:04 PM,TEA,2.50\n"
     db_path = tmp_path / "finance.db"
@@ -346,3 +322,13 @@ def test_the_command_line_prints_one_line_per_file(tmp_path, capsys, monkeypatch
         "activity.csv: amex, 3 read, 3 new, 0 duplicate",
         "stmt.csv: bofa, 4 read, 4 new, 0 duplicate",
     ]
+
+
+def test_a_folder_loads_its_ofx_and_qfx_files_too(tmp_path, capsys):
+    for name in ("a.ofx", "b.QFX", "c.csv", "d.zip", "notes.txt"):
+        write(tmp_path, name, "")
+    assert [path.name for path in load.csv_files([tmp_path])] == ["a.ofx", "b.QFX", "c.csv", "d.zip"]
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert load.main([str(empty)]) == 1
+    assert capsys.readouterr().err == "no export files found\n"

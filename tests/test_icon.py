@@ -1,5 +1,6 @@
 """Tests for icon.py: the app's icon, drawn without a browser."""
 
+import os
 import struct
 
 import icon
@@ -48,8 +49,30 @@ def test_the_tab_and_home_screen_icons_have_no_clear_pixel():
     assert rounded.mode == "RGBA" and rounded.getpixel((0, 0))[3] == 0
 
 
-def test_the_iconset_has_every_size_macos_wants(tmp_path):
+def test_the_iconset_has_every_size_macos_wants(tmp_path, monkeypatch):
+    # Only the names and the sizes asked for matter here; drawing them all takes half a minute.
+    monkeypatch.setattr(icon, "draw", lambda size, square=False: str((size, square)).encode())
     icon.write_iconset(tmp_path / "icon.iconset")
     names = sorted(path.name for path in (tmp_path / "icon.iconset").iterdir())
     assert "icon_16x16.png" in names and "icon_512x512@2x.png" in names and len(names) == 12
-    assert png_size((tmp_path / "icon.iconset" / "icon_512x512@2x.png").read_bytes()) == (1024, 1024)
+    assert (tmp_path / "icon.iconset" / "icon_512x512@2x.png").read_bytes() == b"(1024, False)"
+    assert (tmp_path / "icon.iconset" / "icon_16x16.png").read_bytes() == b"(16, False)"
+
+
+def test_the_tab_icon_changes_only_this_copy_s_streamlit_not_the_files_uv_links_it_to(tmp_path):
+    """uv hard-links a package's files from its cache into each environment, so writing in place
+    would change Streamlit for every other project too."""
+    cache, static = tmp_path / "cache", tmp_path / "static"
+    cache.mkdir()
+    static.mkdir()
+    was = {"favicon.png": b"Streamlit's", "apple-touch-icon.png": b"another icon",
+           "index.html": b'<link rel="shortcut icon" href="./favicon.png" />'}
+    for name, data in was.items():
+        (cache / name).write_bytes(data)
+        (cache / name).chmod(0o640)
+        os.link(cache / name, static / name)
+    assert icon.install_favicon(static)
+    assert {name: (cache / name).read_bytes() for name in was} == was
+    assert all((static / name).read_bytes() != data for name, data in was.items())
+    assert {(static / name).stat().st_mode for name in was} == {(cache / "index.html").stat().st_mode}
+    assert sorted(path.name for path in static.iterdir()) == sorted(was)  # nothing left beside them

@@ -7,7 +7,7 @@ Everything money-like here is integer cents (Decimal only to read a cell), never
 
     items   -> charge_groups -> dedupe_groups -> match_groups (against candidate_rows) -> group_lines
 
-An *item* is a dict (see ITEM_FIELDS). A *charge group* is the unit one charge on a card pays: for
+An *item* is a dict (see read_amazon). A *charge group* is the unit one charge on a card pays: for
 Amazon the items of one order that shipped together, for a taught layout the order.
 
 Product names are private. No message raised here, and nothing returned for display, holds one.
@@ -21,17 +21,16 @@ import io
 import os
 import re
 import shutil
-import tomllib
 import zipfile
 import zlib
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 import config
 import formats
-from categorize import RulesError, merchant_key, read_rules, rule_matches
+from categorize import RulesError, merchant_key, read_rules, read_text, rule_matches
 from formats import FormatsError, header_key
 from load import normalize, parse_date
 
@@ -47,30 +46,22 @@ NOT_CANDIDATE_CATEGORIES = {"transfer", "retirement", "employer_match", "investm
 CANDIDATE_KINDS = {"credit", "cash"}
 MAX_DIGITS = 12  # a cell with a bigger exponent than this is not an amount or a quantity
 
-# The last known Amazon order-history layout. Unconfirmed until a scrubbed sample exists: correct the
-# names HERE and nowhere else. key -> (the header as Amazon names it, required). Address and gift
-# columns exist in the file and are never read. Matching ignores case, spacing and a "($)" suffix.
-AMAZON_COLUMNS: dict[str, tuple[str, bool]] = {
-    "order_id": ("Order ID", True),
-    "order_date": ("Order Date", True),
-    "ship_date": ("Ship Date", False),
-    "name": ("Product Name", True),
-    "quantity": ("Quantity", True),
-    "unit_price": ("Unit Price", True),
-    "unit_tax": ("Unit Price Tax", False),
-    "shipping": ("Shipping Charge", False),
-    "discounts": ("Total Discounts", False),
-    "subtotal": ("Shipment Item Subtotal", False),
-    "subtotal_tax": ("Shipment Item Subtotal Tax", False),
-    "total_owed": ("Total Owed", True),
-    "payment": ("Payment Instrument Type", False),  # the scrubbed form holds CARD, BANK or OTHER
-    "status": ("Order Status", False),
-    "tracking": ("Carrier Name & Tracking Number", False),  # absent in the scrubbed form
+# Amazon's order history: key -> (the header's names, required). The first name is what the file of
+# December 2026 says (a scrubbed sample confirms it); a second one is what files before it said.
+# Correct the names HERE and nowhere else. Matching ignores case, spacing and a "($)" suffix.
+AMAZON_COLUMNS: dict[str, tuple[tuple[str, ...], bool]] = {
+    "order_id": (("Order ID",), True),
+    "order_date": (("Order Date",), True),
+    "ship_date": (("Ship Date",), False),
+    "name": (("Product Name",), True),
+    "quantity": (("Original Quantity", "Quantity"), True),
+    "unit_price": (("Unit Price",), True),
+    "total_owed": (("Total Amount", "Total Owed"), True),
+    "payment": (("Payment Method Type", "Payment Instrument Type"), False),  # scrubbed: CARD, BANK or OTHER
+    "status": (("Order Status",), False),
+    "tracking": (("Carrier Name & Tracking Number",), False),  # gone since December 2026, and when scrubbed
 }
-
-# What an item dict holds, for every source.
-ITEM_FIELDS = ("source", "order_id", "order_date", "ship_date", "tracking", "name", "quantity", "unit_price",
-               "subtotal", "total_owed", "pay", "status", "tax", "shipping", "total")
+AMAZON_FILE = re.compile(r"^(?:retail\.orderhistory\..*|order history)\.csv$", re.IGNORECASE)
 
 
 class ReceiptError(Exception):
@@ -104,8 +95,20 @@ def to_date(text: str | None) -> str | None:
     return parse_date(text) or parse_date(text[:10]) if text else None
 
 
-def to_quantity(text: str | None, where: str) -> int:
-    """A quantity cell as a whole number, 1 when empty."""
+def days_here(text: str | None) -> tuple[str, ...]:
+    """The days a date cell may mean on a card's statement: its own, and the day before for a moment in
+    UTC ("2026-12-05T03:55:15.866Z") that was still the evening before somewhere in the mainland US."""
+    text = (text or "").strip()
+    day = to_date(text)
+    if not day:
+        return ()
+    if not re.match(r"\d{4}-\d{2}-\d{2}T0[0-7]:.*Z$", text):
+        return (day,)
+    return ((date.fromisoformat(day) - timedelta(days=1)).isoformat(), day)
+
+
+def to_quantity(text: str | None, where: str, least: int = 1) -> int:
+    """A quantity cell as a whole number, 1 when empty. Raises ReceiptError for one below `least`."""
     text = (text or "").strip()
     if not text:
         return 1
@@ -113,8 +116,8 @@ def to_quantity(text: str | None, where: str) -> int:
         value = Decimal(text)
         if not value.is_finite() or value.adjusted() > MAX_DIGITS:
             raise ReceiptError(f"{where}: the quantity isn't a whole number of one or more")
-        if value != value.to_integral_value() or value < 1:
-            raise ReceiptError(f"{where}: the quantity isn't a whole number of one or more")
+        if value != value.to_integral_value() or value < least:
+            raise ReceiptError(f"{where}: the quantity isn't a whole number of {'one' if least else 'zero'} or more")
         return int(value)
     except (InvalidOperation, OverflowError, ValueError):
         raise ReceiptError(f"{where}: the quantity isn't a number") from None
@@ -142,11 +145,10 @@ _BANK_WORDS = ("BANK", "CHECKING", "SAVINGS", "ACH", "ECHECK")
 
 
 def payment_class(text: str | None) -> str:
-    """"card", "bank" or "other" for a Payment Instrument Type. Gift cards, points and rewards are
-    "other" (paid another way); an empty cell is "card" (unknown, so worth a try)."""
+    """"card", "bank" or "other" for what an order was paid with. Gift cards, points and rewards are
+    "other" (paid another way), as is a scrubbed OTHER. Anything not known, an empty cell too, is "card":
+    worth a try, and an order that finds no charge is listed, where "other" would hide it."""
     upper = normalize(text or "")
-    if not upper:
-        return "card"
     rest = upper
     for phrase in _PHRASES:
         rest = rest.replace(phrase, " ")
@@ -154,7 +156,7 @@ def payment_class(text: str | None) -> str:
         return "bank"
     if any(word in rest for word in _CARD_WORDS):
         return "card"
-    return "other"
+    return "other" if rest != upper or upper == "OTHER" else "card"
 
 
 # ---------------------------------------------------------------- Amazon
@@ -164,12 +166,12 @@ def amazon_positions(names: list[str]) -> tuple[dict[str, int], list[str]]:
     Amazon names them)."""
     keys = [header_key(name) for name in names]
     found, missing = {}, []
-    for key, (header, required) in AMAZON_COLUMNS.items():
-        wanted = header_key(header)
-        if wanted in keys:
-            found[key] = keys.index(wanted)
+    for key, (headers, required) in AMAZON_COLUMNS.items():
+        spots = [keys.index(header_key(header)) for header in headers if header_key(header) in keys]
+        if spots:
+            found[key] = spots[0]
         elif required:
-            missing.append(header)
+            missing.append(" or ".join(headers))
     return found, missing
 
 
@@ -177,7 +179,7 @@ def amazon_intent(names: list[str]) -> bool:
     """Whether a header row looks like an Amazon order history (an Order ID and a Product Name), even
     if it lacks a required column: such a file is held with the columns named, not quoted."""
     keys = {header_key(name) for name in names}
-    return header_key(AMAZON_COLUMNS["order_id"][0]) in keys and header_key(AMAZON_COLUMNS["name"][0]) in keys
+    return all(header_key(AMAZON_COLUMNS[key][0][0]) in keys for key in ("order_id", "name"))
 
 
 def is_amazon_header(names: list[str]) -> bool:
@@ -186,10 +188,9 @@ def is_amazon_header(names: list[str]) -> bool:
 
 
 def amazon_members(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
-    """The Retail.OrderHistory.*.csv members of a zip, in name order; every other member is ignored."""
-    pattern = re.compile(r"^retail\.orderhistory\..*\.csv$", re.IGNORECASE)
+    """The order-history members of a zip (AMAZON_FILE), in name order; every other member is ignored."""
     members = [info for info in archive.infolist()
-               if not info.is_dir() and pattern.match(PurePosixPath(info.filename.replace("\\", "/")).name)]
+               if not info.is_dir() and AMAZON_FILE.match(PurePosixPath(info.filename.replace("\\", "/")).name)]
     return sorted(members, key=lambda info: info.filename.lower())
 
 
@@ -202,17 +203,19 @@ def decode(raw: bytes) -> str:
 
 
 def read_amazon(path: Path) -> list[dict]:
-    """The items in an Amazon order-history .zip (every Retail.OrderHistory.*.csv inside, read in
-    memory, nothing extracted) or in a bare CSV. Items are dicts with ITEM_FIELDS: amounts in cents,
-    the tracking number hashed, payment as card, bank or other. Raises ReceiptError, naming the
-    missing columns or the row, when a file can't be used."""
+    """The items in an Amazon order-history .zip (every order history inside, read in memory, nothing
+    extracted) or in a bare CSV. An item, from any source, is a dict of source,
+    order_id, order_date, ship_date, tracking (hashed), name, quantity, subtotal, total_owed, pay (card,
+    bank or other), status, tax, shipping and total, its amounts in cents; an Amazon one also has
+    ref_dates (days_here of its ship date, else its order date). Raises ReceiptError, naming
+    the missing columns or the row, when a file can't be used."""
     path = Path(path)
     if zipfile.is_zipfile(path):
         items = []
         with zipfile.ZipFile(path) as archive:
             members = amazon_members(archive)
             if not members:
-                raise ReceiptError(f"{path.name} has no Retail.OrderHistory.*.csv inside")
+                raise ReceiptError(f"{path.name} has no Order History.csv or Retail.OrderHistory.*.csv inside")
             for info in members:
                 if info.file_size > MAX_MEMBER_BYTES:
                     raise ReceiptError(f"{path.name}: a file inside is too large to read")
@@ -248,18 +251,32 @@ def parse_amazon(text: str, label: str) -> list[dict]:
         order_id, order_date = cell(row, "order_id").strip(), to_date(cell(row, "order_date"))
         if not order_id or not order_date:
             raise ReceiptError(f"{where}: no order id or order date")
-        quantity = to_quantity(cell(row, "quantity"), where)
-        unit = to_cents(cell(row, "unit_price"), where, "the unit price")
-        owed = to_cents(cell(row, "total_owed"), where, "the total owed")
+        shipped, status = cell(row, "ship_date").strip(), cell(row, "status").strip()
+        if cancelled(status):  # kept, so that it replaces the order of an earlier file; its figures don't count
+            quantity = unit = owed = 0
+        else:
+            quantity = to_quantity(cell(row, "quantity"), where, least=0)  # 0: never sent
+            unit = to_cents(cell(row, "unit_price"), where, "the unit price")
+            owed = to_cents(cell(row, "total_owed"), where, "the total owed")
+            if quantity == 0:
+                unit, owed = unit or 0, owed or 0
         if unit is None or owed is None:
             raise ReceiptError(f"{where}: the unit price or total owed is empty")
         items.append({
             "source": AMAZON_SOURCE, "order_id": order_id, "order_date": order_date,
-            "ship_date": to_date(cell(row, "ship_date")), "tracking": track_key(cell(row, "tracking")),
-            "name": cell(row, "name").strip(), "quantity": quantity, "unit_price": unit,
+            "ship_date": to_date(shipped),
+            # Without a tracking column, the moment it was sent tells one shipment of a day from another.
+            "tracking": track_key(cell(row, "tracking") if "tracking" in found else shipped[10:] and shipped),
+            "name": cell(row, "name").strip(), "quantity": quantity,
             "subtotal": unit * quantity, "total_owed": owed, "pay": payment_class(cell(row, "payment")),
-            "status": cell(row, "status").strip(), "tax": None, "shipping": None, "total": None})
+            "status": status, "tax": None, "shipping": None, "total": None,
+            "ref_dates": days_here(shipped) or days_here(cell(row, "order_date"))})
     return items
+
+
+def cancelled(status: str | None) -> bool:
+    """Whether an Order Status says the order was cancelled."""
+    return "cancel" in (status or "").lower()
 
 
 # ---------------------------------------------------------------- taught layouts
@@ -311,13 +328,9 @@ def read_receipt_layouts(path: Path | None = None) -> list[dict]:
     path = path or config.FORMATS_PATH
     if not path.exists():
         return []
-    try:
-        with path.open("rb") as file:
-            raw = tomllib.load(file)
-    except tomllib.TOMLDecodeError as error:
-        raise FormatsError(f"{path.name} isn't valid TOML: {error}") from None
+    raw = config.load_toml(path, FormatsError)
     return [check_receipt_layout(entry, f"{path.name}, receipt layout {number}")
-            for number, entry in enumerate(raw.get("receipt", []), start=1)]
+            for number, entry in enumerate(config.table_list(raw, "receipt", path.name, FormatsError), start=1)]
 
 
 def read_layout_receipts(rows: list[list[str]], header_index: int, layout: dict) -> list[dict]:
@@ -360,7 +373,7 @@ def read_layout_receipts(rows: list[list[str]], header_index: int, layout: dict)
         items.append({
             "source": layout["name"], "order_id": order_id, "order_date": order_date, "ship_date": None,
             "tracking": "", "name": cell("item").strip(), "quantity": quantity,
-            "unit_price": amount // quantity if quantity else amount, "subtotal": amount, "total_owed": None,
+            "subtotal": amount, "total_owed": None,
             "pay": "card", "status": "", "tax": None, "shipping": None, "total": None, "_order": order_id})
     for item in items:
         level = order_level[item.pop("_order")]
@@ -389,23 +402,25 @@ def csv_head(path: Path) -> list[list[str]]:
     """The first rows of a CSV file (read from its first 64 KB), or none when it can't be read as CSV."""
     try:
         with path.open("rb") as file:
-            text = decode(file.read(HEAD_BYTES))
-        return list(csv.reader(io.StringIO(text)))[:HEAD_ROWS]
+            raw = file.read(HEAD_BYTES)
+        if len(raw) == HEAD_BYTES:  # end on a whole line: half a letter would read as another encoding
+            raw = raw[:raw.rfind(b"\n") + 1] or raw
+        return list(csv.reader(io.StringIO(decode(raw))))[:HEAD_ROWS]
     except (OSError, csv.Error):
         return []
 
 
 def file_kind(path: Path, layouts: list[dict] | None = None) -> tuple[str, dict | None] | None:
     """What a kept export is as a receipt file: ("amazon", None), (a taught layout's name, the layout),
-    or None when it is no receipt file (a bank export, an OFX file, a zip with no order history). A
-    CSV with Amazon's columns, or a header exactly a [[receipt]] layout's, is one; a file that names
+    or None when it is no receipt file (a bank export, an OFX file, a damaged zip or one with no order
+    history). A CSV with Amazon's columns, or a header exactly a [[receipt]] layout's, is one; a file that names
     some of Amazon's columns but lacks a required one is not (the import said why)."""
     suffix = path.suffix.lower()
     if suffix == ".zip":
         try:
             with zipfile.ZipFile(path) as archive:
                 return (AMAZON_SOURCE, None) if amazon_members(archive) else None
-        except (zipfile.BadZipFile, OSError):
+        except (zipfile.BadZipFile, OSError, NotImplementedError, ValueError):
             return None
     if suffix != ".csv":
         return None
@@ -451,12 +466,12 @@ def read_receipt_file(path: Path, layout: dict | None = None) -> list[dict]:
 
 def charge_groups(items: list[dict], source: str) -> list[dict]:
     """The charge groups of one file's items. Amazon: one per (order, ship date, tracking); anything
-    else: one per order. Cancelled orders are skipped. A group is a dict: key, source, order_id,
-    order_date, ship_date, ref_dates (the dates a charge is expected after), total and subtotal (cents),
-    paid_other_way, items."""
+    else: one per order. Cancelled orders and items never sent (quantity 0, nothing owed) are skipped.
+    A group is a dict: key, source, order_id, order_date, ship_date, ref_dates (the dates a charge is
+    expected after), total and subtotal (cents), paid_other_way, items."""
     grouped: dict[tuple, list[dict]] = {}
     for item in items:
-        if "cancel" in (item.get("status") or "").lower():
+        if cancelled(item.get("status")) or (item["quantity"] == 0 and not item["total_owed"]):
             continue
         if source == AMAZON_SOURCE:
             ident = (item["order_id"], item.get("ship_date") or "", item.get("tracking") or "")
@@ -479,17 +494,22 @@ def charge_groups(items: list[dict], source: str) -> list[dict]:
         ship = first.get("ship_date") or None
         groups.append({
             "key": key, "source": source, "order_id": first["order_id"], "order_date": first["order_date"],
-            "ship_date": ship, "ref_dates": (ship or first["order_date"],), "total": total, "subtotal": subtotal,
+            "ship_date": ship, "ref_dates": first.get("ref_dates") or (first["order_date"],),
+            "total": total, "subtotal": subtotal,
             "paid_other_way": total <= 0 or all(item["pay"] == "other" for item in members), "items": members})
     return groups
 
 
-def dedupe_groups(groups_by_file: list[list[dict]]) -> list[dict]:
+def dedupe_groups(groups_by_file: list[list[dict]], orders_by_file: list[set[tuple[str, str]]] | None = None) -> list[dict]:
     """The groups of every kept file, one order seen in several files taken from the latest file that
     has it (files in the order given, oldest first). The later file wins a whole order, so a shipment
-    that changed its ship date between exports isn't counted twice."""
+    that changed its ship date between exports isn't counted twice. `orders_by_file` is each file's
+    (source, order id) pairs, cancelled ones included: an order the later file cancels has no group
+    there, and those of earlier files are dropped."""
     latest: dict[tuple[str, str], list[dict]] = {}
-    for groups in groups_by_file:
+    for index, groups in enumerate(groups_by_file):
+        for order in orders_by_file[index] if orders_by_file else ():
+            latest.pop(order, None)
         mine: dict[tuple[str, str], list[dict]] = {}
         for group in groups:
             mine.setdefault((group["source"], group["order_id"]), []).append(group)
@@ -667,14 +687,9 @@ def typed_path() -> Path:
     return config.RECEIPTS_PATH
 
 
-def attachments_dir() -> Path:
-    """Where attached PDFs and photos are kept. They are stored and opened, never read."""
-    return config.RECEIPTS_DIR
-
-
 def safe_attachment_name(name: str) -> bool:
     """Whether an attachment is a plain file name (no folder, no dots-only name), safe to join to
-    attachments_dir()."""
+    config.RECEIPTS_DIR."""
     name = (name or "").strip()
     return bool(name) and name not in {".", ".."} and "/" not in name and "\\" not in name and ":" not in name \
         and name == Path(name).name
@@ -690,7 +705,7 @@ def read_typed(path: Path | None = None) -> dict[str, list[dict]]:
     if not path.exists():
         return {}
     receipts: dict[str, list[dict]] = {}
-    with path.open(newline="", encoding="utf-8-sig") as file:
+    with read_text(path, ReceiptError) as file:
         reader = csv.DictReader(file)
         if not set(TYPED_COLUMNS[:6]) <= set(reader.fieldnames or []):
             raise ReceiptError(f"{path.name}: the first line must name the columns {', '.join(TYPED_COLUMNS)}")

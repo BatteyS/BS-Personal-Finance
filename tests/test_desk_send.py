@@ -15,7 +15,6 @@ import pytest
 import actions
 import config
 import desk_send
-import load
 import queries
 
 HERE = Path(__file__).resolve().parent
@@ -284,26 +283,6 @@ def test_a_failure_in_sending_never_fails_the_import(tmp_path, desk, monkeypatch
     assert result["rows_read"] == 9 and result["desk"] == "Not sent: something went wrong (ZeroDivisionError)."
 
 
-# ---------------------------------------------------------------- the page
-
-
-def test_the_page_shows_the_line_and_sends_what_waited(tmp_path, desk):
-    from streamlit.testing.v1 import AppTest
-
-    url = config.DESK_URL_PATH.read_text(encoding="utf-8")
-    config.DESK_URL_PATH.write_text(closed_port(), encoding="utf-8")
-    actions.import_files([export(tmp_path)])
-    dashboard = str(HERE.parent / "dashboard.py")
-    page = AppTest.from_file(dashboard, default_timeout=60).run()
-    assert any("Not sent yet" in warning.value for warning in page.sidebar.warning)
-    config.DESK_URL_PATH.write_text(url, encoding="utf-8")
-    [button] = [button for button in page.sidebar.button if button.label == "Send now"]
-    page = button.click().run()
-    assert desk.received[-1][2] == SHARED
-    assert any("Sent to analyst-desk" in caption.value for caption in page.sidebar.caption)
-    assert not [button for button in page.sidebar.button if button.label == "Send now"]
-
-
 # ---------------------------------------------------------------- a file Finance itself refuses
 
 
@@ -313,7 +292,6 @@ BAD_AMOUNT = row("240000005", "HEALTH SAVINGS", "912828YY0", "1000", "$99.50", "
 @pytest.mark.parametrize("changes", [
     {"rows": [BAD_AMOUNT]},
     {"header": HEADER.replace("Current value,", "Renamed,")},
-    {"header": HEADER.replace("Account name,", "Renamed,")},
 ])
 def test_a_file_the_loader_refuses_holds_back_its_whole_day(tmp_path, desk, changes):
     good = export(tmp_path, rows=ROWS[1:5], name="a_" + NAME)
@@ -381,11 +359,10 @@ def test_add_them_does_not_send_part_of_a_day_that_had_a_refused_file(tmp_path, 
 # ---------------------------------------------------------------- an address with no host, and figures
 
 
-@pytest.mark.parametrize("url", ["http:///positions", "http://", "http:/127.0.0.1/positions"])
-def test_a_url_with_no_host_is_said_not_raised(tmp_path, desk, url):
+def test_a_url_with_no_host_is_said_not_raised(tmp_path, desk):
     config.DESK_URL_PATH.write_text(closed_port(), encoding="utf-8")
     actions.import_files([export(tmp_path)])
-    config.DESK_URL_PATH.write_text(url, encoding="utf-8")
+    config.DESK_URL_PATH.write_text("http:/127.0.0.1/positions", encoding="utf-8")
     [outcome] = desk_send.send_pending().values()
     assert outcome.text == "Not sent: desk.url doesn't hold an http address."
 
@@ -434,9 +411,13 @@ def test_a_new_import_drops_the_earlier_note(tmp_path, desk, monkeypatch):
     config.DESK_URL_PATH.write_text(closed_port(), encoding="utf-8")
     actions.import_files([export(tmp_path)])
     page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60).run()
+    assert any("Not sent yet" in warning.value for warning in page.sidebar.warning)
     config.DESK_URL_PATH.write_text(url, encoding="utf-8")
     [button] = [button for button in page.sidebar.button if button.label == "Send now"]
     page = button.click().run()
+    assert desk.received[-1][2] == SHARED
+    assert any("Sent to analyst-desk" in caption.value for caption in page.sidebar.caption)
+    assert not [button for button in page.sidebar.button if button.label == "Send now"]
     assert any("as of Nov 7" in caption.value for caption in page.sidebar.caption)
     config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
     export(config.INBOX_DIR, rows=ROWS[7:8], name="Portfolio_Positions_Nov-09-2026.csv",

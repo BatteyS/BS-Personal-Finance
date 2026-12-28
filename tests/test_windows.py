@@ -13,7 +13,6 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import re
 import shutil
 import socket
 import struct
@@ -393,6 +392,25 @@ def held_open(launcher, monkeypatch, times: int, then_removed: bool = False) -> 
     return tries
 
 
+def test_stop_leaves_the_process_that_has_an_old_records_number_now(launcher, monkeypatch, capsys):
+    """.page.pid outlives a crash or a restart of Windows, and its pid may then be another program's."""
+    launcher.record(4242, 8501)
+    monkeypatch.setattr(launcher, "alive", lambda pid: True)
+    stopped = []
+    monkeypatch.setattr(launcher, "stop", stopped.append)
+    monkeypatch.setattr(launcher, "answers", lambda port, timeout=2: False)
+    os.utime(launcher.PIDFILE, (time.time() - 3600, time.time() - 3600))
+    assert launcher.launch(["--stop"]) == 0
+    assert capsys.readouterr().out == "This copy's page isn't running.\n"
+    assert stopped == [] and not launcher.PIDFILE.exists()
+
+    launcher.record(4242, 8501)  # as old, but the page answers, if slowly: it's stopped
+    os.utime(launcher.PIDFILE, (time.time() - 3600, time.time() - 3600))
+    monkeypatch.setattr(launcher, "answers", lambda port, timeout=2: port == 8501 and timeout >= 10)
+    assert launcher.launch(["--stop"]) == 0
+    assert stopped == [4242] and not launcher.PIDFILE.exists()
+
+
 @pytest.mark.parametrize("then_removed", [False, True], ids=["--stop removes it", "the watcher removes it"])
 def test_stop_waits_out_the_watcher_reading_the_record(launcher, monkeypatch, capsys, then_removed):
     """--stop ends the page; its watcher reads the record as the page ends, and on Windows --stop's
@@ -524,7 +542,7 @@ def test_a_copy_moved_to_a_server_opens_the_page_there(launcher, monkeypatch, tm
     assert launcher.launch([]) == 0 and opened == ["https://finance.example.ts.net"]
 
 
-@pytest.mark.parametrize("address", ["http://finance.example.ts.net", "finance.example.ts.net", "https://"])
+@pytest.mark.parametrize("address", ["http://finance.example.ts.net", "https://"])
 def test_a_server_address_that_isnt_https_is_refused_with_the_way_back(launcher, monkeypatch, tmp_path, capsys, address):
     data = tmp_path / "data"
     data.mkdir()

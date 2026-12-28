@@ -76,12 +76,13 @@ def day_words(day: date) -> str:
 
 def start_note(period: dict, *also: dict) -> str | None:
     """What a statement says when the net worth history starts after the period's end, or after the
-    end of the period before it (config.NET_WORTH_START): there are no balances then. None when
-    both ends have them."""
+    end of the period before it or of one of `also` (config.NET_WORTH_START): there are no balances
+    then. None when all of them have some."""
     start = config.NET_WORTH_START
     if start is None:
         return None
-    missing = [each["label"] for each in (period, period["previous"], *also) if queries.month_end(each["end"]) < start]
+    ends = {each["end"]: each["label"] for each in (period, period["previous"], *also)}
+    missing = [ends[end] for end in sorted(ends, reverse=True) if queries.month_end(end) < start]
     if not missing:
         return None
     listed = " or ".join(part for part in (", ".join(missing[:-1]), missing[-1]) if part)
@@ -89,9 +90,9 @@ def start_note(period: dict, *also: dict) -> str | None:
 
 
 def flow_start_note(period: dict) -> str | None:
-    """start_note for the cash flow, whose earlier column also opens with the balances of the period
-    before that one."""
-    return start_note(period, queries.previous_period(period["kind"], period["previous"]))
+    """start_note for the cash flow, whose columns also open with the balances from just before each
+    one starts."""
+    return start_note(period, *(queries.period_before(period["kind"], each) for each in (period, period["previous"])))
 
 
 def kind_total(balances: dict[str, dict[str, dict]], month: str | None, kind: str) -> float | None:
@@ -162,8 +163,10 @@ def line_accounts(balances: dict[str, dict[str, dict]], kind: str, end: str | No
             "name": spec["name"],
             "amount": None if now is None else queries.cents(sign * now["balance"]),
             "prior": None if before is None else queries.cents(sign * before["balance"]),
-            "as_of": queries.as_of_label(kind, now["as_of"], now["exact"], end, now["estimated"]) if now else "—",
-            "prior_as_of": queries.as_of_label(kind, before["as_of"], before["exact"], prior_end, before["estimated"]) if before else "—",
+            "as_of": queries.as_of_label(kind, now["as_of"], now["exact"], end, now["estimated"],
+                                         adjusted=now["adjusted"]) if now else "—",
+            "prior_as_of": queries.as_of_label(kind, before["as_of"], before["exact"], prior_end, before["estimated"],
+                                               adjusted=before["adjusted"]) if before else "—",
         })
     return pd.DataFrame(rows, columns=["name", "amount", "prior", "as_of", "prior_as_of"])
 
@@ -327,7 +330,7 @@ def legs_to(figures: dict | None, kinds: set[str]) -> float | None:
 
 def flow_figures(figures: dict | None, balances: dict[str, dict[str, dict]], start: str | None, end: str | None) -> dict:
     """One period's column of the cash flow, by the indirect method, from its income statement
-    figures and the balance sheets at its start (the previous period's end) and its end."""
+    figures and the balance sheets at its start (the month end just before it) and its end."""
     net_income = figure(figures, "net_income")
     kept = None if figures is None else queries.cents(-figures["kept"])
     employer = None if figures is None else queries.cents(-figures["employer"])
@@ -346,16 +349,23 @@ def flow_figures(figures: dict | None, balances: dict[str, dict[str, dict]], sta
 
 def cash_flow(period: dict, today: date | None = None, db_path: Path | None = None) -> dict:
     """The cash flow for a period beside the one before it, indirect method, reconciled to the
-    balance sheet: {"lines": the statement, "figures" and "prior": each column's figures}. The last
-    line, what the balance sheets' change in cash doesn't explain, is zero when every transaction is
-    categorized and every transfer matched."""
+    balance sheet: {"lines": the statement, "figures" and "prior": each column's figures, "end" and
+    "start": the month ends of its balances, None without any}. Each column starts from the month
+    end just before its first month (for year to date, last December's). The last line, what the
+    balance sheets' change in cash doesn't explain, is zero when every transaction is categorized
+    and every transfer matched."""
     months, balances = queries.month_end_balances(today, db_path)
     data_months = set(queries.months(db_path))
+
+    def ends(column: dict) -> tuple[str | None, str | None]:
+        """The month ends a column starts and ends at, None for one without balances."""
+        start = queries.period_before(period["kind"], column)["end"]
+        return start if start in months else None, column["end"] if column["end"] in months else None
+
     previous = period["previous"]
-    before = queries.previous_period(period["kind"], previous)
-    end, prior_end, before_end = (month if month in months else None for month in (period["end"], previous["end"], before["end"]))
-    now = flow_figures(period_figures(period["months"], data_months, db_path), balances, prior_end, end)
-    prior = flow_figures(period_figures(previous["months"], data_months, db_path), balances, before_end, prior_end)
+    start, end = ends(period)
+    now = flow_figures(period_figures(period["months"], data_months, db_path), balances, start, end)
+    prior = flow_figures(period_figures(previous["months"], data_months, db_path), balances, *ends(previous))
 
     lines = [line("Operating activities", "section"),
              line("Net income", "line", *pair(now, prior, "net_income")),
@@ -375,4 +385,4 @@ def cash_flow(period: dict, today: date | None = None, db_path: Path | None = No
              line("Not explained by the transactions", "total", *pair(now, prior, "unexplained")),
              line("Memo", "section"),
              line("Non-cash investing: payroll deferrals and employer money", "line", *pair(now, prior, "non_cash"))]
-    return {"lines": as_statement(lines), "figures": now, "prior": prior, "end": end, "prior_end": prior_end}
+    return {"lines": as_statement(lines), "figures": now, "prior": prior, "end": end, "start": start}

@@ -88,6 +88,10 @@ def test_a_typed_receipt_with_tax_and_a_discount_is_saved_through_the_page():
     fill_receipt(page)
     assert any(caption.value == "Rest: $0.00" for caption in page.caption)
     assert not buttons(page, "Save receipt")[0].disabled and buttons(page, "Save receipt")[0].proto.type != "primary"
+    # the preview: an item rule names an item's category unless one is chosen
+    frames = [frame.value for frame in page.dataframe if list(frame.value.columns) == ["name", "category", "amount", "memo"]]
+    assert frames[0].set_index("name")["category"].to_dict() == {"Nails": "groceries", "Paint": "dining"}
+    assert round(frames[0]["amount"].sum(), 2) == 50.0
     buttons(page, "Save receipt")[0].click().run()
     assert not page.exception
     text = config.RECEIPTS_PATH.read_text(encoding="utf-8")
@@ -133,16 +137,6 @@ def test_the_save_is_refused_until_rest_is_zero():
     assert not config.RECEIPTS_PATH.exists()
 
 
-def test_an_item_rule_names_the_preview_category_unless_one_is_chosen():
-    start()
-    page = app()
-    select(page)
-    fill_receipt(page)
-    frames = [frame.value for frame in page.dataframe if list(frame.value.columns) == ["name", "category", "amount", "memo"]]
-    assert frames[0].set_index("name")["category"].to_dict() == {"Nails": "groceries", "Paint": "dining"}
-    assert round(frames[0]["amount"].sum(), 2) == 50.0
-
-
 def test_ticking_from_a_receipt_on_a_split_row_and_saving_removes_the_split():
     start()
     actions.save_split("r1", [{"category": "groceries", "amount": -30.0, "memo": ""},
@@ -175,6 +169,22 @@ def test_saving_a_split_on_a_receipt_row_removes_the_receipt():
     assert {source for *_, source in lines_of()} == {"splits"}
 
 
+def test_a_split_says_why_it_is_not_saved_when_receipts_csv_cannot_be_read():
+    start()
+    actions.save_split("r1", [{"category": "groceries", "amount": -50.0, "memo": ""}])
+    split = config.SPLITS_PATH.read_text(encoding="utf-8")
+    config.RECEIPTS_PATH.write_text("wrong,first,line\n", encoding="utf-8")
+    page = app()
+    select(page, "r1", "groceries")
+    page.session_state["itemize_items_r1_0"] = {
+        "edited_rows": {0: {"category": "shopping"}}, "added_rows": [], "deleted_rows": []}
+    page.run()
+    buttons(page, "Save itemized")[0].click().run()
+    assert not page.exception
+    assert any("the first line must name the columns" in error.value for error in page.error)
+    assert config.SPLITS_PATH.read_text(encoding="utf-8") == split
+
+
 def test_stop_itemizing_removes_the_split_and_the_receipt_and_keeps_the_attachment_file():
     start()
     name = actions.save_attachment("r1", "till.pdf", b"%PDF made up")
@@ -197,6 +207,7 @@ def test_an_attachment_is_saved_with_the_receipt_and_offered_from_the_row():
     fill_receipt(page)
     [uploader] = [box for box in page.main.get("file_uploader")]
     assert set(uploader.proto.type) >= {".pdf", ".png", ".jpg", ".jpeg", ".heic"}
+    assert ".exe" not in list(uploader.proto.type)
     uploader.set_value(("till.pdf", b"%PDF made up", "application/pdf"))
     page.run()
     buttons(page, "Save receipt")[0].click().run()
@@ -207,15 +218,6 @@ def test_an_attachment_is_saved_with_the_receipt_and_offered_from_the_row():
     select(page, "r1", "dining")  # reopen the row
     [offer] = page.get("download_button")
     assert offer.label == "Open the attached receipt"
-
-
-def test_an_attachment_the_page_wont_open_is_refused_by_the_upload_types():
-    start()
-    page = app()
-    select(page)
-    page.checkbox(key="receipt_tick_items_r1_0").check().run()
-    [uploader] = page.main.get("file_uploader")
-    assert ".exe" not in list(uploader.proto.type)
 
 
 def amazon_zip() -> bytes:
@@ -243,12 +245,14 @@ def amazon_row():
 
 def test_an_amazon_matched_row_shows_its_items_read_only_and_a_split_overrides_them():
     amazon_row()
+    assert queries.line_items(MONTH, "shopping")["source"].tolist() == ["receipt", "receipt"]
     page = app()
     select(page, "c1")
     assert any(text.value.startswith("**Receipt**: Amazon order of 2026-10-02, $30.00") for text in page.markdown)
     assert any("overrides this receipt" in caption.value for caption in page.caption)
     frames = [frame.value for frame in page.dataframe if "memo" in frame.value.columns and "name" in frame.value.columns]
     assert sorted(frames[0]["name"]) == ["GLORP GADGET BETA", "ZORBLAT WIDGET ALPHA"]
+    assert round(frames[0]["amount"].sum(), 2) == 30.0
     assert not page.checkbox  # no From a receipt: an imported receipt isn't edited by hand
     assert not buttons(page, "Stop itemizing")
     page.session_state["itemize_items_c1_0"] = {
@@ -272,3 +276,18 @@ def test_the_page_renders_with_receipts_in_both_modes():
     page.session_state["mode"] = "Finance"
     page.run()
     assert not page.exception
+
+
+def test_the_panel_opens_with_a_receipts_csv_in_windows_encoding():
+    start()
+    broken = "id,line,kind,name,quantity,amount\nr1,1,item,CAFÉ,1,50.00\n".encode("cp1252")
+    config.RECEIPTS_PATH.write_bytes(broken)
+    page = app()
+    select(page)
+    page.session_state["itemize_items_r1_0"] = {
+        "edited_rows": {0: {"amount": 20.0}}, "added_rows": [{"category": "dining", "amount": 30.0}], "deleted_rows": []}
+    page.run()
+    buttons(page, "Save itemized")[0].click().run()
+    assert not page.exception
+    assert any("receipts.csv isn't saved as UTF-8" in error.value for error in page.error)
+    assert config.RECEIPTS_PATH.read_bytes() == broken and not config.SPLITS_PATH.exists()

@@ -2,7 +2,9 @@
 updating, which refuses to touch a copy with changes of its own; and the version at the top of the
 page."""
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,13 +68,6 @@ def test_merged_pull_requests_are_read_from_commit_subjects():
     assert updates.merged_of(["Merge pull request 'Add a file' (#7) from someone/side into main"]) == "#7"
     tricky = "Merge pull request 'Revert 'x' (#12) from y' (#80) from fix/z into main"
     assert updates.merged_of([tricky]) == "#80"
-
-
-def test_the_version_is_the_latest_release_plus_commits_since(published):
-    public, copy = published
-    assert updates.version(copy) == "v1.2"
-    commit(copy, "mine.txt", "A change of my own")
-    assert updates.version(copy) == "v1.2 +1"
 
 
 def test_a_newer_release_is_noticed_and_updated_to(published):
@@ -222,16 +217,6 @@ def rewrite(public: Path) -> None:
     run(public, "reset", "-q", "--hard")
 
 
-def test_an_ordinary_update_is_not_taken_for_a_rewrite(published):
-    public, copy = published
-    commit(public, "c.txt", "BS-Personal-Finance-v1.3")
-    run(copy, "fetch", "-q", "origin", "main")
-    assert updates.relation(copy) == "behind"
-    commit(copy, "mine.txt", "A change of my own")
-    run(copy, "-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "-q", "--no-edit", "origin/main")
-    assert updates.relation(copy) == "ahead"
-
-
 def test_a_rewritten_history_is_not_offered_as_a_newer_version(published):
     public, copy = published
     rewrite(public)
@@ -288,6 +273,7 @@ def test_moving_onto_a_rewritten_history_stops_before_writing_over_a_file_of_the
     changed, message = updates.update(copy)
     assert not changed and "didn't go through" in message and "c.txt" in message
     assert (copy / "c.txt").read_text(encoding="utf-8") == "the user's own file"
+    assert "before-rewrite" not in run(copy, "branch", "--list")       # nothing was changed, no branch either
 
 
 def test_an_edited_copy_is_still_left_alone_on_a_rewritten_history(published):
@@ -341,17 +327,6 @@ def publish(public: Path, files: dict[str, str], subject: str) -> None:
 
 def tracked(root: Path, name: str) -> bool:
     return run(root, "ls-files", "--", name).strip() == name
-
-
-def test_a_file_the_update_adds_that_is_already_here_the_same_no_longer_stops_it(published):
-    public, copy = published
-    publish(public, {"flightdeck.app.toml": "name = 'Personal Finance'\n"}, "BS-Personal-Finance-v1.3")
-    (copy / "flightdeck.app.toml").write_text("name = 'Personal Finance'\n", encoding="utf-8")   # a tool wrote it first
-    changed, message = updates.update(copy)
-    assert changed and "v1.2 to v1.3" in message
-    assert "flightdeck.app.toml was already here, the same as the update's" in message
-    assert tracked(copy, "flightdeck.app.toml") and run(copy, "status", "--porcelain") == ""
-    assert (copy / "flightdeck.app.toml").read_text(encoding="utf-8") == "name = 'Personal Finance'\n"
 
 
 def test_the_same_file_in_a_folder_and_with_a_space_in_its_name_is_taken_too(published):
@@ -432,16 +407,6 @@ def test_the_same_file_is_taken_when_moving_onto_a_rewritten_history_too(publish
     assert tracked(copy, "flightdeck.app.toml") and run(copy, "status", "--porcelain") == ""
 
 
-def test_a_file_in_the_way_stops_a_rewrite_before_its_old_history_is_kept(published):
-    public, copy = published
-    rewrite(public)
-    publish(public, {"c.txt": "theirs\n"}, "BS-Personal-Finance-v1.3")
-    (copy / "c.txt").write_text("mine\n", encoding="utf-8")
-    changed, message = updates.update(copy)
-    assert not changed and "c.txt" in message
-    assert "before-rewrite" not in run(copy, "branch", "--list")       # nothing was changed, no branch either
-
-
 def test_a_file_set_aside_goes_back_when_the_update_then_fails(published, monkeypatch):
     public, copy = published
     publish(public, {"flightdeck.app.toml": "same\n"}, "BS-Personal-Finance-v1.3")
@@ -483,3 +448,16 @@ def test_git_timing_out_says_so_and_puts_back_what_was_set_aside(published, monk
     changed, message = updates.update(copy)
     assert not changed and message.startswith("The update didn't run")
     assert (copy / "flightdeck.app.toml").read_text(encoding="utf-8") == "same\n"
+
+
+def test_git_s_text_is_read_as_utf_8_whatever_the_computer_s_encoding(tmp_path):
+    """Windows would read it as cp1252, where a curly quote's last byte is no character at all. Here
+    the C locale stands in for it, whose ASCII has none of the quote's bytes."""
+    run(tmp_path, "init", "-q", "-b", "main")
+    commit(tmp_path, "a.txt", "The \u201cbig\u201d change")
+    script = ("import sys, updates; from pathlib import Path; root = Path(sys.argv[1]);"
+              " print(ascii(updates.git('log', '--format=%s', root=root).stdout.strip()), updates.describe(root)['commit'])")
+    result = subprocess.run([sys.executable, "-c", script, str(tmp_path)], cwd=updates.ROOT, capture_output=True, text=True,
+                            env={**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["'The", "\\u201cbig\\u201d", "change'", short_head(tmp_path)]

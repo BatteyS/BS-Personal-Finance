@@ -262,6 +262,9 @@ def test_one_point_gets_an_axis_from_zero_and_no_estimated_band(tmp_path, monkey
     spec = json.loads(next(iter(page.tabs[1].get("plotly_chart"))).proto.spec)
     assert spec["layout"]["yaxis"]["rangemode"] == "tozero" and "Estimated" not in json.dumps(spec["layout"].get("annotations"))
     assert any(f"History starts on {today:%b} {today.day}, {today.year}" in text.label for text in page.tabs[1].expander)
+    [table] = [table.value for table in page.tabs[1].table if "Money in" in table.value]
+    total = table.iloc[-1]
+    assert (total["Account"], total["Money in"], total["Growth"]) == ("Total", "—", "—")
 
 
 def test_finance_mode_says_that_balances_start_later(tmp_path, monkeypatch):
@@ -279,21 +282,6 @@ def test_finance_mode_says_that_balances_start_later(tmp_path, monkeypatch):
     assert any("Balances start on" in info.value for info in page.info)
 
 
-def test_the_total_of_money_in_is_a_dash_when_it_is_not_known(tmp_path, monkeypatch):
-    today = date.today()
-    path = database(tmp_path, readings=(("fidelity_brokerage", today.isoformat(), 4100.0),
-                                        ("fidelity_household", today.isoformat(), 6050.0)))
-    own_accounts(monkeypatch)
-    actions.save_net_worth_start(today)
-    monkeypatch.setattr(config, "DB_PATH", path)
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    [table] = [table.value for table in page.tabs[1].table if "Money in" in table.value]
-    total = table.iloc[-1]
-    assert (total["Account"], total["Money in"], total["Growth"]) == ("Total", "—", "—")
-
-
 def test_the_cash_flow_says_why_the_earlier_column_has_no_balances(tmp_path, monkeypatch):
     """The first full period after the start: its earlier column opens before the start."""
     start_on(monkeypatch)
@@ -305,6 +293,17 @@ def test_the_cash_flow_says_why_the_earlier_column_has_no_balances(tmp_path, mon
     assert statements.flow_start_note(november).endswith("the end of November 2026, October 2026 or September 2026.")
     february = {**queries.period_of("Month", "2027-02"), "previous": queries.period_of("Month", "2027-01")}
     assert statements.flow_start_note(february) is None
+
+
+def test_the_cash_flows_note_for_year_to_date_names_the_december_it_opens_with(monkeypatch):
+    def note(month: str) -> str | None:
+        period = queries.period_of("Year to date", month)
+        return statements.flow_start_note({**period, "previous": queries.previous_period("Year to date", period)})
+
+    start_on(monkeypatch)
+    assert note("2027-03").endswith("the end of Jan–Mar 2026 or 2025.")  # 2026 ends after the start
+    assert note("2026-10").endswith("the end of Jan–Oct 2026, 2025, Jan–Oct 2025 or 2024.")
+    assert note("2028-01") is None  # its earlier column opens with the end of 2026
 
 
 def test_the_cash_flow_page_shows_that_note(tmp_path, monkeypatch):

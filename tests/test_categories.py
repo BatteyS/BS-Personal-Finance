@@ -1,7 +1,7 @@
 """Tests for categories of your own: adding one, where it shows up at once (rules, the Uncategorized table,
 the budget, spending and income), renaming or removing one that nothing uses, hand edits, and
-existing data carrying on as it was. All made up; conftest gives each test an empty categories.toml
-path and the built-in lists."""
+existing data carrying on as it was. All made up; conftest gives each test an empty data folder and
+the built-in lists."""
 
 import shutil
 from contextlib import closing
@@ -18,14 +18,6 @@ import queries
 
 DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 VET_LINE = '\n[[line]]\ngroup = "Lifestyle"\nitem = "Vet"\nclass = "Discretionary"\nmonthly = 40\ncategory = "pets"\n'
-
-
-@pytest.fixture(autouse=True)
-def data_folder(tmp_path, monkeypatch):
-    """An empty data folder: no rules.csv, budget.toml or database yet."""
-    for name, value in {"DB_PATH": tmp_path / "finance.db", "RULES_PATH": tmp_path / "rules.csv",
-                        "BUDGET_PATH": tmp_path / "budget.toml", "EXPORTS_DIR": tmp_path / "exports"}.items():
-        monkeypatch.setattr(config, name, value)
 
 
 def rows(*entries: tuple) -> None:
@@ -47,14 +39,6 @@ def budget_with_vet_line() -> None:
 
 
 # ---------------------------------------------------------------- with none of your own
-
-
-def test_without_a_categories_file_the_lists_are_the_built_in_ones():
-    assert config.read_categories(config.CATEGORIES_PATH) == {"spending": [], "income": []}
-    config.reload_categories()
-    assert config.SPENDING_CATEGORIES == config.BUILT_IN_SPENDING
-    assert config.INCOME_CATEGORIES == ["income"]
-    assert config.all_categories() == [*config.BUILT_IN_SPENDING, *config.OTHER_CATEGORIES]
 
 
 def test_rows_already_categorized_keep_their_categories_when_one_is_added():
@@ -231,6 +215,35 @@ def rule_table_categories(page) -> list[str]:
 
     [table] = [frame for frame in page.dataframe if frame.proto.editing_mode]
     return json.loads(table.proto.columns)["category"]["type_config"]["options"]
+
+
+WINDOWS_FILES = {
+    "BUDGET_PATH": '[[line]]\nitem = "Café"\ncategory = "pets"\n', "RULES_PATH": "pattern,category,match\nCAFÉ,dining,contains\n",
+    "ITEM_RULES_PATH": "pattern,category,match\nCAFÉ,dining,contains\n",
+    "SPLITS_PATH": "id,line,category,amount,memo\nr0,1,dining,-5.00,CAFÉ\n",
+    "RECEIPTS_PATH": "id,line,kind,name,quantity,amount\nr0,1,item,CAFÉ,1,5.00\n",
+}
+
+
+def test_the_page_opens_with_a_category_of_yours_and_files_in_windows_encoding():
+    from streamlit.testing.v1 import AppTest
+
+    rows(("v1", "amex", "2026-10-03", -80.0, "PAWS VET CLINIC 0042", "uncategorized"))
+    actions.add_category("pets", "spending")
+    for name, text in WINDOWS_FILES.items():
+        getattr(config, name).write_bytes(text.encode("cp1252"))
+        assert f"{getattr(config, name).name}, which can't be read right now" in actions.category_uses("pets")
+    with pytest.raises(config.CategoriesError, match="can't be removed"):
+        actions.remove_category("pets")
+    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    assert not page.exception
+    assert any("rules.csv, which can't be read right now" in caption.value for caption in page.sidebar.caption)
+
+
+def test_a_budget_with_single_brackets_keeps_the_category_and_the_page():
+    actions.add_category("pets", "spending")
+    config.BUDGET_PATH.write_text('[line]\nitem = "Vet"\ncategory = "pets"\n', encoding="utf-8")
+    assert actions.category_uses("pets") == "the budget line in budget.toml, which can't be read right now"
 
 
 def test_the_page_adds_a_category_that_the_rule_table_offers_at_once():

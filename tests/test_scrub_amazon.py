@@ -70,9 +70,18 @@ def test_amounts_are_rounded_and_dates_and_status_kept():
     assert row["Unit Price Tax"] == "1.00" and row["Shipping Charge"] == "0"
 
 
+def test_an_amount_in_an_unknown_format_becomes_zero():
+    text = "Order ID,Order Date,Product Name,Total Discounts,Total Owed\n111-2223334-5556667,2026-10-01,X,'-1.50',12.40-\n"
+    out, counts = scrub.scrub_text(text, [], 1, {})
+    row = parse(out)[0]
+    assert (row["Total Discounts"], row["Total Owed"]) == ("'-0.00'", "0.00-") and counts["numbers zeroed"] == 2
+
+
 def test_keep_items_keeps_product_names():
     out, counts = scrub.scrub_text(TEXT, [], 1, {}, keep_items=True)
     assert "Acme Widget Deluxe" in out and counts["items renamed"] == 0
+    out, _ = scrub.scrub_text(TEXT.replace("Gadget Cable", "Gadget 16.90 oz"), [], 1, {}, keep_items=True)
+    assert "Gadget 16.90 oz" in out  # a size, not money
 
 
 def test_missing_required_column_is_refused():
@@ -135,12 +144,40 @@ def test_zip_without_order_history_or_not_a_zip_is_refused(tmp_path):
     empty = tmp_path / "e.zip"
     with zipfile.ZipFile(empty, "w") as archive:
         archive.writestr("notes.txt", "hi")
-    with pytest.raises(ValueError, match="no Retail.OrderHistory"):
+    with pytest.raises(ValueError, match="no Order History.csv or Retail.OrderHistory"):
         scrub.scrub_zip(empty, tmp_path / "out", [], 1, {})
     bad = tmp_path / "b.zip"
     bad.write_bytes(b"not a zip")
     with pytest.raises(ValueError, match="not a readable zip"):
         scrub.scrub_zip(bad, tmp_path / "out", [], 1, {})
+
+
+def with_password(path):
+    """make_zip's zip, its order histories marked as encrypted, which zipfile can read but not write."""
+    make_zip(path)
+    data = bytearray(path.read_bytes())
+    for mark, flags in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        at = data.find(mark)
+        while at >= 0:
+            data[at + flags] |= 0x01
+            at = data.find(mark, at + 4)
+    path.write_bytes(data)
+
+
+def test_a_zip_with_a_password_is_refused_and_the_files_after_it_are_done(tmp_path, capsys):
+    locked, damaged, fine = tmp_path / "locked.zip", tmp_path / "damaged.zip", tmp_path / "Retail.OrderHistory.3.csv"
+    with_password(locked)
+    make_zip(damaged)
+    data = bytearray(damaged.read_bytes())
+    data[data.find(b"PK\x01\x02") + 16] ^= 0xFF  # the first file's checksum
+    damaged.write_bytes(data)
+    fine.write_text(TEXT, encoding="utf-8")
+    out = tmp_path / "out"
+    assert scrub.main([str(locked), str(damaged), str(fine), "--out", str(out)]) == 1
+    said = capsys.readouterr().err
+    assert "locked.zip: not scrubbed: the zip has a password" in said
+    assert "damaged.zip: not scrubbed: can't read a file in the zip (BadZipFile)" in said
+    assert [path.name for path in out.iterdir()] == ["Retail.OrderHistory.3.scrubbed.csv"]
 
 
 def test_zip_will_not_overwrite_without_force(tmp_path):
@@ -180,3 +217,39 @@ def test_columns_that_name_the_product_another_way_are_dropped():
     out, counts = scrub.scrub_text(text, [], 1, {})
     assert list(parse(out)[0]) == ["Order ID", "Order Date", "Product Name", "Quantity", "Unit Price", "Total Owed"]
     assert counts["columns dropped"] == 2 and "MADEUP" not in out and "Widget" not in out
+
+
+def test_text_in_a_column_it_does_not_know_becomes_x():
+    text = ("Order ID,Order Date,Product Name,Purchase Order Number,Customer Name,Website,Payment Method Type\n"
+            "111-2223334-5556667,2026-10-01,X,Jane kitchen,Jane Example,Amazon.com,Some New Way\n")
+    row = parse(scrub.scrub_text(text, [], 1, {})[0])[0]
+    assert (row["Purchase Order Number"], row["Customer Name"], row["Website"]) == ("x", "x", "Amazon.com")
+    assert row["Payment Method Type"] == "UNKNOWN"
+
+
+def test_the_file_of_december_2026_is_scrubbed_by_its_new_names(tmp_path):
+    text = ("Order Date,Order ID,Original Quantity,Payment Method Type,Product Name,Shipping Address,Total Amount\n"
+            "2026-12-04T20:17:40.324Z,111-2223334-5556667,1,Visa - 1234,Acme Widget Deluxe,1 Test St,99.40\n"
+            "2026-12-04T20:17:40.324Z,111-2223334-5556667,0,Amazon Gift Card,Gadget Cable,1 Test St,0\n")
+    path = tmp_path / "Your Orders.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("Your Orders/Your Amazon Orders/Order History.csv", text)
+        archive.writestr("Your Orders/Your Amazon Orders/Cart History.csv", "Product Name\nAcme Widget Deluxe\n")
+    [(target, _)] = scrub.scrub_zip(path, tmp_path / "out", [], 1, {})
+    out = target.read_text(encoding="utf-8")
+    assert target.name == "Order History.scrubbed.csv"
+    assert [row["Payment Method Type"] for row in parse(out)] == ["CARD", "OTHER"]
+    assert [row["Total Amount"] for row in parse(out)] == ["99.00", "0"]
+    assert not [secret for secret in SECRETS if secret in out]
+
+
+def test_a_long_number_in_a_zip_members_name_is_replaced(tmp_path):
+    first = tmp_path / "o.zip"
+    make_zip(first)
+    with zipfile.ZipFile(first) as archive:
+        history = next(archive.read(name) for name in archive.namelist() if "OrderHistory" in name)
+    renamed = tmp_path / "p.zip"
+    with zipfile.ZipFile(renamed, "w") as archive:
+        archive.writestr("x/Retail.OrderHistory.76543210_2026-10-31.csv", history)
+    (target, _), = scrub.scrub_zip(renamed, tmp_path / "out", [], 1, {})
+    assert target.name == "Retail.OrderHistory.00000001_2026-10-31.scrubbed.csv"

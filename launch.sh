@@ -113,11 +113,27 @@ probe() {
   [ $? -eq 7 ] && echo free || echo up
 }
 
+# Whether process $1 is a page, or the launcher (--serve) still getting one ready. The record
+# outlives a crash or a restart of the Mac, and its number may be another program's by then.
+is_page() {
+  case $(ps -ww -o command= -p "$1" 2>/dev/null) in
+    *"streamlit run dashboard.py"*|*"launch.sh --serve "*) return 0 ;;
+  esac
+  return 1
+}
+
 # The port of the page this copy started, if it is still running and answering.
 our_port() {
   [ -f "$PIDFILE" ] || return 1
   read -r pid port <"$PIDFILE" 2>/dev/null || return 1
-  kill -0 "$pid" 2>/dev/null && [ "$(probe "$port")" = up ] && echo "$port"
+  is_page "$pid" && [ "$(probe "$port")" = up ] && echo "$port"
+}
+
+# The port of a page another click started in the last five minutes, which may not answer yet.
+starting_port() {
+  [ -n "$(find "$PIDFILE" -mmin -5 2>/dev/null)" ] || return 1
+  read -r pid port <"$PIDFILE" 2>/dev/null || return 1
+  is_page "$pid" && echo "$port"
 }
 
 open_page() {
@@ -126,9 +142,10 @@ open_page() {
     fail "The page is running, but no browser opened. Open http://localhost:$1/ in yours."
 }
 
-# How many connections the page on port $1 has open: one per open tab.
+# How many connections the page on port $1 has open: one per open tab. Counted by the page's end of
+# each, not by process: uv run's child is the one that holds them.
 connections() {
-  lsof -nP -a -p "$2" -iTCP:"$1" -sTCP:ESTABLISHED 2>/dev/null | awk 'NR > 1' | wc -l | tr -d ' '
+  lsof -nP -iTCP:"$1" -sTCP:ESTABLISHED 2>/dev/null | awk -v end=":$1->" 'index($0, end)' | wc -l | tr -d ' '
 }
 
 # The home-screen icon (for a phone's Add to Home Screen), served from Streamlit's static folder
@@ -186,6 +203,9 @@ link_app() {
 # had no connections for IDLE_MINUTES, it stops it.
 if [ "${1:-}" = --serve ]; then
   port=$2
+  # This process stands in the record until the page runs: the steps before it can take a while, as
+  # the first uv run after an update installs its packages.
+  echo "$$ $port" >"$PIDFILE"
   # Here rather than before the update, so the first open after an update that brought link_app
   # runs it: the launcher that started this page is the old code, this is the new.
   link_app
@@ -201,7 +221,7 @@ if [ "${1:-}" = --serve ]; then
     sleep 60
     # A restart's old watcher, from before an update, may have removed this page's record.
     [ -f "$PIDFILE" ] || echo "$pid $port" >"$PIDFILE"
-    if [ "$(connections "$port" "$pid")" -gt 0 ]; then idle=0; else idle=$((idle + 1)); fi
+    if [ "$(connections "$port")" -gt 0 ]; then idle=0; else idle=$((idle + 1)); fi
     if [ "$idle" -ge "$IDLE_MINUTES" ]; then
       date "+--- %Y-%m-%d %H:%M:%S no open tabs for $IDLE_MINUTES minutes: stopping" >>"$LOG"
       kill "$pid" 2>/dev/null
@@ -215,7 +235,7 @@ if [ "${1:-}" = --serve ]; then
 fi
 
 if [ "${1:-}" = --stop ]; then
-  if [ -f "$PIDFILE" ] && read -r pid port <"$PIDFILE" && kill "$pid" 2>/dev/null; then
+  if [ -f "$PIDFILE" ] && read -r pid port <"$PIDFILE" && is_page "$pid" && kill "$pid" 2>/dev/null; then
     echo "Stopped the page on port $port."
   else
     echo "This copy's page isn't running."
@@ -226,9 +246,14 @@ fi
 
 # Start the page on port $1 in the background and wait until it answers.
 start_on() {
+  date "+--- %Y-%m-%d %H:%M:%S starting on port $1" >>"$LOG"
+  nohup /bin/sh "$ROOT/launch.sh" --serve "$1" >>"$LOG" 2>&1 </dev/null &
+  wait_for "$1"
+}
+
+# Wait until the page on port $1 answers, saying so if it takes a while, or fail.
+wait_for() {
   port=$1
-  date "+--- %Y-%m-%d %H:%M:%S starting on port $port" >>"$LOG"
-  nohup /bin/sh "$ROOT/launch.sh" --serve "$port" >>"$LOG" 2>&1 </dev/null &
   waited=0
   while [ "$(probe "$port" 1)" != up ]; do
     sleep 0.5
@@ -250,6 +275,11 @@ All of it is in $LOG"
 retire_phone   # before our_port: a page the old agent kept is taken down, not opened
 if port=$(our_port); then
   link_app   # a page that's starting runs it in --serve
+  open_page "$port"
+  exit 0
+fi
+if port=$(starting_port); then
+  wait_for "$port"
   open_page "$port"
   exit 0
 fi

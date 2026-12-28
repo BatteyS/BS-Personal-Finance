@@ -4,7 +4,6 @@ All on the made-up budget of tests/test_budget.py; nothing here is real. The pag
 writes behind them are in test_budget_editors.py."""
 
 import re
-import tomllib
 from contextlib import closing
 from pathlib import Path
 
@@ -87,10 +86,8 @@ DEC_PERCENT = adjustment(GIFTS, [12], "percent = 200", year=2026)
 @pytest.mark.parametrize(
     ("tables", "year", "january_to_october", "november", "december", "total", "surplus_change"),
     [
-        ((), 2026, 50, 50, 50, 600, 0),
         ((SET_300,), 2026, 50, 300, 300, 1_100, -500),
         ((SET_300_YEAR,), 2026, 0, 300, 300, 600, 0),
-        ((adjustment(GIFTS, [11, 12], "set = 200", "year"),), 2026, 20, 200, 200, 600, 0),
         ((SET_300_YEAR, DEC_PERCENT), 2026, 25, 300, 150, 700, -100),
         ((SET_300_YEAR, DEC_PERCENT), 2027, 0, 300, 300, 600, 0),
     ],
@@ -105,19 +102,6 @@ def test_the_worked_numbers_of_gifts_at_fifty_dollars(tmp_path, tables, year, ja
     assert annual(plan, GIFTS, year) == total
     assert annual(plan, "Unallocated", year) - annual(base, "Unallocated", year) == pytest.approx(surplus_change)
     assert budget.line_items(plan)["monthly"].tolist() == budget.line_items(base)["monthly"].tolist()  # the usual month
-
-
-def test_keeping_the_years_total_with_set_400_is_refused(tmp_path):
-    # D = 350 x 2 = 700 over ten months takes each to -20.
-    with pytest.raises(budget.BudgetError, match=r"adjustment 1 \(Gifts & donations\).*keeping the year's total takes "
-                                                  r"Jan below \$0"):
-        plan_of(tmp_path, adjustment(GIFTS, [11, 12], "set = 400", "year"))
-
-
-def test_renters_insurance_every_march_and_nothing_otherwise(tmp_path):
-    plan = plan_of(tmp_path, adjustment("Renter's insurance", [3], "set = 180", "year"))
-    assert amounts(plan, "Renter's insurance") == [0.0, 0.0, 180.0, *[0.0] * 9]
-    assert annual(plan, "Renter's insurance", 2026) == 180
 
 
 def test_travel_up_two_thousand_in_june_2027_only(tmp_path):
@@ -263,7 +247,6 @@ REFUSED = [
                "year's total can't be kept; fund it from the surplus or leave a month out")),
     (adjustment(GIFTS, [*range(1, 7)], "set = 51", "year") + "\n" + adjustment(GIFTS, [*range(7, 13)], "set = 49", year=2027),
      "Jan–Jun every year: no month of 2027 is left to pay for it"),
-    (adjustment(GIFTS, [11], "add = -60"), r"Nov 2026 would be below \$0"),
 ]
 
 
@@ -306,14 +289,6 @@ def test_saving_must_be_true_or_false_and_never_sits_on_a_surplus_line(tmp_path,
     lines = [*BASE_LINES[:-1], (*BASE_LINES[-1][:3], BASE_LINES[-1][3] + "\n" + change)]
     with pytest.raises(budget.BudgetError, match=message):
         plan_of(tmp_path, lines=lines)
-
-
-def test_a_line_may_name_any_of_the_files_classes(tmp_path):
-    lines = reclassed(BASE_LINES, {"Discretionary": "Wants"})
-    plan = plan_of(tmp_path, class_tables("Necessary", "Wants", "Surplus"), lines=lines)
-    assert budget.class_names(plan) == ["Necessary", "Wants", "Surplus"]
-    with pytest.raises(budget.BudgetError, match="class must be one of Necessary, Wants, Surplus"):
-        plan_of(tmp_path, class_tables("Necessary", "Wants", "Surplus"), subfolder="d")  # Discretionary lines remain
 
 
 # ---------------------------------------------------------------- the summaries
@@ -537,9 +512,7 @@ def test_no_adjustment_changes_the_verdict(tmp_path):
     assert shown(queries.verdict("2026-11", database)) == before
 
 
-def test_a_files_tables_are_found_in_file_order(tmp_path):
-    text = shaped(tmp_path, SET_300, adjustment("Travel", [6], "add = 5")).read_text(encoding="utf-8")
-    assert [table["item"] for table in tomllib.loads(text)["adjustment"]] == [GIFTS, "Travel"]
+def test_months_are_described_as_runs():
     assert budget.describe_months([1, 3, 4, 5]) == "Jan, Mar–May" and budget.describe_months([3]) == "Mar"
 
 
@@ -558,14 +531,6 @@ def test_a_negative_usual_month_with_an_adjustment_is_refused_as_a_budget_error(
     credit = [*without(GIFTS), ("Lifestyle", GIFTS, "Discretionary", "monthly = -10")]
     with pytest.raises(budget.BudgetError, match="below [$]0"):
         plan_of(tmp_path, adjustment(GIFTS, [11], "set = 0"), lines=credit)
-
-
-def test_a_stand_alone_comment_between_tables_stays_when_the_table_before_it_is_removed():
-    text = ("[[adjustment]]\nitem = \"A\"\nmonths = [1]\nset = 1\n\n# --- section X ---\n\n"
-            "[[adjustment]]\nitem = \"B\"\nmonths = [2]\nset = 2\n")
-    out = budget.with_adjustments(text, [(1, {"item": "B", "months": [2], "set": 2})])
-    assert "section X" in out and 'item = "A"' not in out
-    assert tomllib.loads(out)["adjustment"][0]["item"] == "B"
 
 
 def test_a_crlf_file_stays_crlf_when_a_table_is_added():

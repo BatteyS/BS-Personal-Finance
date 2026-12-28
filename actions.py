@@ -67,14 +67,24 @@ FIRST_BUDGET = """# Your budget, started on the page from budget.example.toml, s
 """
 
 
-# Streamlit serves every tab from one process, so this keeps two tabs' saves to rules.csv or
-# categories.toml from reading the same old file and the later one dropping the earlier's change.
+# Streamlit serves every tab from one process, so this keeps two tabs' saves to a file in the data
+# folder from reading the same old file and the later one dropping the earlier's change.
 WRITE_LOCK = threading.RLock()
 
 
 def trial_path(path: Path) -> Path:
     """A trial file beside path that no other writer uses at the same moment."""
     return path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.new")
+
+
+def locked(function):
+    """Run a change to a file in the data folder wholly under WRITE_LOCK, from reading the file to
+    writing it, so two tabs changing it at once both keep their change."""
+    @functools.wraps(function)
+    def run(*args, **kwargs):
+        with WRITE_LOCK:
+            return function(*args, **kwargs)
+    return run
 
 
 def save_upload(name: str, data: bytes, now: datetime | None = None, exports_dir: Path | None = None) -> Path:
@@ -96,9 +106,11 @@ def save_upload(name: str, data: bytes, now: datetime | None = None, exports_dir
             copy += 1
 
 
+@locked
 def rerun_rules() -> Counter[str]:
     """Recategorize every row with the current categories.toml and rules.csv, both read again so a
-    hand edit counts; return the count per category. Raises config.CategoriesError or
+    hand edit counts; return the count per category. One at a time: a run that read splits.csv before
+    another tab saved a split must not write its rows after that tab's. Raises config.CategoriesError or
     categorize.RulesError naming the problem, and then changes nothing."""
     config.reload_categories()
     rules = categorize.read_rules(categorize.ensure_rules_file())
@@ -418,7 +430,7 @@ def add_rule(pattern: str, category: str, match: str = "contains", rules_path: P
                     else (categorize.ensure_rules_file, categorize.read_rules))
     with WRITE_LOCK:
         path = ensure(rules_path)
-        current = path.read_text(encoding="utf-8-sig")
+        current = categorize.read_text(path, categorize.RulesError).read().replace("\r\n", "\n")
         lines = current.splitlines(keepends=True)
         header = next(csv.reader([lines[0]])) if lines else ["pattern", "category", "match"]
         values = {"pattern": pattern.strip(), "category": category, "match": match, "account": account or "",
@@ -505,16 +517,6 @@ def category_name(name: str) -> str:
     return " ".join(name.split()).lower()
 
 
-def locked(function):
-    """Run a change to categories.toml wholly under WRITE_LOCK, from reading the file to writing it,
-    so two tabs changing it at once both keep their change."""
-    @functools.wraps(function)
-    def run(*args, **kwargs):
-        with WRITE_LOCK:
-            return function(*args, **kwargs)
-    return run
-
-
 def kind_of_yours(name: str, yours: dict[str, list[str]]) -> str:
     """Whether one of your categories is spending or income. Raises CategoriesError for a name
     that isn't yours: the built-in categories are the code's, and stay."""
@@ -582,13 +584,16 @@ def add_category(name: str, kind: str) -> str:
     return category_name(name)
 
 
-def rules_naming(name: str, rules_path: Path | None = None) -> int:
-    """How many rules in rules.csv sort rows into a category."""
-    path = rules_path or config.RULES_PATH
+def lines_naming(name: str, path: Path) -> int | None:
+    """How many lines of a CSV file of yours (rules, splits or receipts) name a category, whether or
+    not they are used; None when the file can't be read, since what it uses can't be told."""
     if not path.exists():
         return 0
-    with path.open(newline="", encoding="utf-8-sig") as file:
-        return sum(category_name(row.get("category") or "") == name for row in csv.DictReader(file))
+    try:
+        with categorize.read_text(path, ValueError) as file:
+            return sum(category_name(row.get("category") or "") == name for row in csv.DictReader(file))
+    except (OSError, ValueError, csv.Error):
+        return None
 
 
 def budget_lines_naming(name: str) -> list[str]:
@@ -597,33 +602,10 @@ def budget_lines_naming(name: str) -> list[str]:
     if not config.BUDGET_PATH.exists():
         return []
     try:
-        with config.BUDGET_PATH.open("rb") as file:
-            lines = tomllib.load(file).get("line", [])
-    except tomllib.TOMLDecodeError:
+        lines = config.table_list(config.load_toml(config.BUDGET_PATH, ValueError), "line", config.BUDGET_PATH.name, ValueError)
+    except ValueError:  # not TOML, not UTF-8, or single brackets
         return [f"in {config.BUDGET_PATH.name}, which can't be read right now"]
     return [str(line.get("item", "?")) for line in lines if category_name(str(line.get("category", ""))) == name]
-
-
-def receipt_lines_naming(name: str) -> int:
-    """How many lines of receipts.csv name a category, whether or not their receipt is used."""
-    if not config.RECEIPTS_PATH.exists():
-        return 0
-    try:
-        with config.RECEIPTS_PATH.open(newline="", encoding="utf-8-sig") as file:
-            return sum(category_name(row.get("category") or "") == name for row in csv.DictReader(file))
-    except (OSError, csv.Error, UnicodeDecodeError):
-        return 1  # can't be told: count it as used
-
-
-def split_lines_naming(name: str) -> int:
-    """How many lines of splits.csv name a category, whether or not their split is used."""
-    if not config.SPLITS_PATH.exists():
-        return 0
-    try:
-        with config.SPLITS_PATH.open(newline="", encoding="utf-8-sig") as file:
-            return sum(category_name(row.get("category") or "") == name for row in csv.DictReader(file))
-    except (OSError, csv.Error, UnicodeDecodeError):
-        return 1  # can't be told: count it as used
 
 
 def category_uses(name: str) -> str:
@@ -632,15 +614,19 @@ def category_uses(name: str) -> str:
     removed, so no rule, budget line, split or row is ever left pointing at a name that is gone. A
     parent's subcategories count as uses of it."""
     uses = []
+
+    def count_lines(path: Path, what: str, where: str = "") -> None:
+        found = lines_naming(name, path)
+        if found is None:
+            uses.append(f"{path.name}, which can't be read right now")
+        elif found:
+            uses.append(f"{found} {what}{'s' * (found != 1)}{where}")
+
     children = config.SUBCATEGORIES.get(name, [])
     if children:
         uses.append(f"its subcategor{'ies' if len(children) != 1 else 'y'} {', '.join(children)}")
-    rules = rules_naming(name)
-    if rules:
-        uses.append(f"{rules} rule{'s' * (rules != 1)}")
-    item_rules = rules_naming(name, config.ITEM_RULES_PATH)
-    if item_rules:
-        uses.append(f"{item_rules} item rule{'s' * (item_rules != 1)}")
+    count_lines(config.RULES_PATH, "rule")
+    count_lines(config.ITEM_RULES_PATH, "item rule")
     lines = budget_lines_naming(name)
     if lines:
         uses.append(f"the budget line{'s' * (len(lines) != 1)} {', '.join(lines)}")
@@ -649,12 +635,8 @@ def category_uses(name: str) -> str:
         rows = connection.execute(f"SELECT COUNT(*) FROM transactions WHERE {column} = ?", (name,)).fetchone()[0]
     if rows:
         uses.append(f"{rows} transaction{'s' * (rows != 1)}")
-    split = split_lines_naming(name)
-    if split:
-        uses.append(f"{split} line{'s' * (split != 1)} of splits.csv")
-    typed = receipt_lines_naming(name)
-    if typed:
-        uses.append(f"{typed} line{'s' * (typed != 1)} of receipts.csv")
+    count_lines(config.SPLITS_PATH, "line", " of splits.csv")
+    count_lines(config.RECEIPTS_PATH, "line", " of receipts.csv")
     try:
         mappings = config.read_source_categories(config.CATEGORIES_PATH)
     except config.CategoriesError:  # a hand edit gone wrong: keep the category until the file reads again
@@ -672,7 +654,7 @@ def refuse_if_used(name: str, change: str) -> None:
     uses = category_uses(name)
     if uses:
         raise config.CategoriesError(f"{name} is used by {uses}, so it can't be {change}. Move those to another "
-                                     "category first (rules.csv, item_rules.csv, receipts.csv and budget.toml), then click Re-run rules.")
+                                     "category first (rules.csv, item_rules.csv, splits.csv, receipts.csv and budget.toml), then click Re-run rules.")
 
 
 @locked
@@ -808,9 +790,9 @@ def stop_itemizing(row_id: str, splits_path: Path | None = None) -> None:
     with WRITE_LOCK:
         path = splits_path or config.SPLITS_PATH
         existing = categorize.read_splits(path)
+        receipts.set_typed(row_id, [])  # first: a receipts.csv that can't be read is refused before anything is written
         if existing.pop(row_id, None) is not None:
             write_split_file(existing, path)
-        receipts.set_typed(row_id, [])
     rerun_rules()
 
 
@@ -1014,13 +996,20 @@ def unclaimed_match(label: str) -> str | None:
     return found[0][1] if found else None
 
 
+def your_accounts_text() -> str:
+    """accounts.toml as it stands. It is checked first, so one broken by hand since the page read it
+    is named (config.AccountsError), not parsed."""
+    config.read_accounts(config.ACCOUNTS_PATH)
+    return config.ACCOUNTS_PATH.read_text(encoding="utf-8-sig")
+
+
 def accounts_text(keep: Iterable[str] = ()) -> str:
     """accounts.toml's text or, while there is none, what the page starts one with: the pay
     schedule, and the example's accounts that rows were already filed under (or, in `keep`, are
     about to be), with the example's transfer pairs between them, so nothing imported while the page
     ran on the example is left without its account. None of the example's other accounts come."""
     if config.ACCOUNTS_PATH.exists():
-        return config.ACCOUNTS_PATH.read_text(encoding="utf-8")
+        return your_accounts_text()
     examples, pairs = example_setup()
     kept = (keys_with_data() | set(keep)) & set(examples)
     return (FIRST_ACCOUNTS + "".join(account_block(entry) for key, entry in examples.items() if key in kept)
@@ -1057,6 +1046,7 @@ def replace_checked(path: Path, text: str, check) -> None:
     trial.replace(path)
 
 
+@locked
 def add_account(name: str, kind: str, institution: str, paid_from: str | None = None, payment_hint: str = "") -> str:
     """Add an account to accounts.toml, starting one when there is none yet (accounts_text), and
     for a card, the transfer pair with the account that pays it. Returns the new key; the accounts
@@ -1091,9 +1081,11 @@ def record_balance(account: str, as_of: date, amount: float) -> None:
         connection.execute("DELETE FROM holdings WHERE account = ? AND as_of = ?", (account, as_of.isoformat()))
 
 
+@locked
 def add_to_formats(block: str) -> None:
-    """Append one [[csv]] or [[ofx]] block to formats.toml, checked against the accounts first."""
-    current = config.FORMATS_PATH.read_text(encoding="utf-8").rstrip("\n") + "\n\n" if config.FORMATS_PATH.exists() else ""
+    """Append one [[csv]], [[ofx]] or [[receipt]] block to formats.toml, checked against the accounts first."""
+    formats.read_formats()  # a file broken since the page read it is named, not added to
+    current = config.FORMATS_PATH.read_text(encoding="utf-8-sig").rstrip("\n") + "\n\n" if config.FORMATS_PATH.exists() else ""
     replace_checked(config.FORMATS_PATH, current + block, formats.read_formats)
 
 
@@ -1110,6 +1102,8 @@ def teach_receipt(path: Path, fields: dict, header: list[str]) -> list[dict]:
     load's results. `fields` holds name, hint (what the charge's description contains), order_id, date,
     item, amount and spending_is, and optionally quantity, tax, shipping and total, each a column of
     `header`. The layout is checked before it is written (receipts.check_receipt_layout)."""
+    if fields["name"].strip() in (receipts.AMAZON_SOURCE, "typed"):
+        raise formats.FormatsError(f"{fields['name'].strip()}: give it another name; the page uses that one for its own receipts")
     layout = {"name": fields["name"].strip(), "headers": [formats.header_key(cell) for cell in header if cell.strip()],
               "hint": fields["hint"].strip(), "spending_is": fields["spending_is"]}
     for key in ("order_id", "date", "item", "amount", "quantity", "tax", "shipping", "total"):
@@ -1193,6 +1187,13 @@ def teach_fidelity(path: Path, choices: dict[str, dict], matched: Iterable[str] 
     that pairs_with_fidelity. `matched` is the accounts the files' other rows matched, kept if this
     starts accounts.toml (accounts_text). All of it is one write to accounts.toml, checked before it
     replaces the old."""
+    write_fidelity(choices, matched)
+    return import_files([path, *again])
+
+
+@locked
+def write_fidelity(choices: dict[str, dict], matched: Iterable[str]) -> None:
+    """teach_fidelity's write to accounts.toml."""
     choices = fidelity_choices(choices)
     unclaimed = unclaimed_accounts()
     text = accounts_text(keep=matched)
@@ -1227,7 +1228,6 @@ def teach_fidelity(path: Path, choices: dict[str, dict], matched: Iterable[str] 
                 blocks.append(transfer_block([other, key]))
     replace_checked(config.ACCOUNTS_PATH, text.rstrip("\n") + "\n" + "".join(blocks), config.read_accounts)
     config.reload_accounts()
-    return import_files([path, *again])
 
 
 def example_pairs(key: str, accounts: Iterable[str]) -> list[dict]:
@@ -1251,6 +1251,13 @@ def teach_built_in(path: Path, institution: str, name: str = "", paid_from: str 
     For a card, `paid_from` (one of your accounts) and its `payment_hint` add the pair that pays it,
     as add_account's do. All of it is one write to accounts.toml, checked before it replaces the
     old. An account already there (another form added it) is left as it is."""
+    write_built_in(institution, name, paid_from, payment_hint)
+    return import_files([path, *again])
+
+
+@locked
+def write_built_in(institution: str, name: str, paid_from: str | None, payment_hint: str) -> None:
+    """teach_built_in's write to accounts.toml."""
     key = load.BUILT_IN_ACCOUNTS[institution]
     if key not in config.ACCOUNTS:
         examples, _ = example_setup()
@@ -1270,17 +1277,17 @@ def teach_built_in(path: Path, institution: str, name: str = "", paid_from: str 
                 blocks.append(transfer_block(accounts, hints))
         replace_checked(config.ACCOUNTS_PATH, text.rstrip("\n") + "\n" + "".join(blocks), config.read_accounts)
         config.reload_accounts()
-    return import_files([path, *again])
 
 
 def budget_text() -> str:
     """budget.toml's text, or for a first save, the example's under a header that makes it yours."""
     if config.BUDGET_PATH.exists():
-        return config.BUDGET_PATH.read_text(encoding="utf-8")
+        return config.BUDGET_PATH.read_text(encoding="utf-8-sig")
     _, _, explanation = budget.BUDGET_EXAMPLE.read_text(encoding="utf-8").partition("\n#\n")
     return FIRST_BUDGET + explanation
 
 
+@locked
 def save_budget_inputs(changes: dict[str, dict]) -> bool:
     """Write changed inputs ({section: {key: value}}, from budget.changed_inputs) into budget.toml,
     keeping its comments and layout; a first save starts the file from the example. A budget that
@@ -1294,6 +1301,7 @@ def save_budget_inputs(changes: dict[str, dict]) -> bool:
     return True
 
 
+@locked
 def save_budget(edit: dict, read: dict) -> bool:
     """Write an edit of the budget (from one of budget's edited_* functions: its lines, adjustments and
     classes) into budget.toml in one checked write, keeping comments and layout. `read` is the plan
@@ -1307,7 +1315,7 @@ def save_budget(edit: dict, read: dict) -> bool:
                                  "Look it over and make the change again.")
     text = budget_text()
     budget.check_tables_together(text)
-    text = budget.with_lines(text, edit["line"], gather=True)
+    text = budget.with_lines(text, edit["line"])
     text = budget.with_adjustments(text, edit["adjustment"])
     text = budget.with_classes(text, edit["class"])
 
@@ -1324,29 +1332,35 @@ def save_budget(edit: dict, read: dict) -> bool:
     return True
 
 
-def save_pay_schedule(per_year: dict[str, int], planned: list[str]) -> bool:
+@locked
+def save_pay_schedule(per_year: dict[str, int], planned: list[str],
+                      shown: tuple[dict[str, int], set[str]] | None = None) -> bool:
     """Write the pay schedule (contributions a year toward each cap) and the planned caps into
     accounts.toml, keeping its comments and layout, and reload the accounts in place, so the
-    verdict's pace slack uses them on the next run. Returns whether anything changed."""
-    if per_year == config.CONTRIBUTIONS_PER_YEAR and set(planned) == config.PLANNED_CAPS:
+    verdict's pace slack uses them on the next run. Only what differs from `shown`, the two as the
+    form showed them (or as the page has them now), is written, so a hand edit or another tab's save
+    of the rest stays. Returns whether anything changed."""
+    shown_per_year, shown_planned = shown or (config.CONTRIBUTIONS_PER_YEAR, config.PLANNED_CAPS)
+    changed = {cap: count for cap, count in per_year.items() if count != shown_per_year[cap]}
+    added, removed = set(planned) - shown_planned, shown_planned - set(planned)
+    if not (changed or added or removed):
         return False
     if not your_accounts():
         raise config.AccountsError("The pay schedule is kept with your accounts, and there are none yet: "
                                    "import a bank export and teach it to the page first.")
-    document = tomlkit.parse(config.ACCOUNTS_PATH.read_text(encoding="utf-8"))
-    if "contributions_per_year" not in document:
-        document["contributions_per_year"] = tomlkit.table()
-    for cap, count in per_year.items():
+    document = tomlkit.parse(your_accounts_text())
+    for cap, count in changed.items():
         budget.set_toml_value(document["contributions_per_year"], cap, count)
-    if planned or "planned" in document:
+    if added or removed:
         if "planned" not in document:
             document["planned"] = tomlkit.table()
-        budget.set_toml_value(document["planned"], "caps", sorted(planned))
+        budget.set_toml_value(document["planned"], "caps", sorted((set(document["planned"].get("caps", [])) | added) - removed))
     replace_checked(config.ACCOUNTS_PATH, tomlkit.dumps(document), config.read_accounts)
     config.reload_accounts()
     return True
 
 
+@locked
 def save_net_worth_start(day: date | None) -> bool:
     """Write the day the net worth history starts on into accounts.toml ([net_worth] start), or take
     it out (None, to show everything again), keeping its comments and layout, and reload the accounts
@@ -1359,8 +1373,7 @@ def save_net_worth_start(day: date | None) -> bool:
                                    "export and teach it to the page first.")
     if day and day > date.today():
         raise config.AccountsError("The history can't start after today.")
-    config.read_accounts(config.ACCOUNTS_PATH)  # a file broken since the page read it is named, not parsed
-    text = config.ACCOUNTS_PATH.read_text(encoding="utf-8")
+    text = your_accounts_text()
     document = tomlkit.parse(text)
     if day is None:
         # Only the header and the start line go, as text: tomlkit would drop the comments after them too.

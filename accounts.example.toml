@@ -6,7 +6,8 @@
 #                   Bank of America's is bofa_checking and Amex's amex, as below: their exports
 #                   never say which account they're for, so every row goes to that key
 #   name            what the page calls it
-#   institution     fidelity, bofa or amex: which export it comes from
+#   institution     fidelity, bofa, amex, or any other short lowercase name, such as chase: which
+#                   export it comes from
 #   kind            cash, brokerage, retirement, hsa, credit or loan. A loan exports nothing: its
 #                   balance is typed on the Net worth tab, where every account's balance shows
 #   cap             401k, roth or hsa for an account whose contributions count toward that IRS limit

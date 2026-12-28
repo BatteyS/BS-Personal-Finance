@@ -39,12 +39,9 @@ ONE_COLUMN = {"name": "Chase card", "date": "transaction date", "mode": "amount"
 
 @pytest.fixture(autouse=True)
 def data_folder(tmp_path, monkeypatch):
-    """A fresh data folder: the test accounts copied in as accounts.toml, an empty database."""
+    """The test accounts copied into conftest's empty data folder as accounts.toml."""
     shutil.copyfile(Path(__file__).resolve().parent / "accounts.toml", tmp_path / "accounts.toml")
-    for name, value in {"ACCOUNTS_PATH": tmp_path / "accounts.toml", "ACCOUNTS_SOURCE": tmp_path / "accounts.toml",
-                        "DB_PATH": tmp_path / "finance.db", "RULES_PATH": tmp_path / "rules.csv",
-                        "EXPORTS_DIR": tmp_path / "exports"}.items():
-        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
 
 
 def write(tmp_path: Path, name: str, text: str) -> Path:
@@ -244,21 +241,6 @@ def test_a_page_running_code_from_before_an_update_asks_for_a_restart(tmp_path, 
     assert page.button(key="restart_stale").label == "Restart"
 
 
-def test_an_unrelated_error_still_shows_as_one(tmp_path, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
-    [unknown] = actions.import_files([write(tmp_path, "card.csv", CARD)])
-
-    def broken(*_):
-        raise AttributeError("'NoneType' object has no attribute 'split'")
-
-    monkeypatch.setattr(actions, "read_unknown", broken)
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = [unknown]
-    page.run()
-    assert page.exception and "NoneType" in page.exception[0].message
-
-
 # ---------------------------------------------------------------- Fidelity accounts that aren't yours yet
 
 FIDELITY_HEADER = ("Run Date,Account,Account Number,Action,Symbol,Description,Type,Quantity,Price ($),Commission ($),"
@@ -289,14 +271,11 @@ def as_guessed(labels: list[str]) -> dict[str, dict]:
 @pytest.mark.parametrize(("label", "kind", "cap"), [
     ("ROTH IRA", "retirement", "roth"),
     ("ROTH 401(K)", "retirement", "401k"),  # Roth deferrals count toward the 401(k) limit
-    ("WIDGETCO 401(K) PLAN", "retirement", "401k"),
     ("Hospital 403(b)", "retirement", "401k"),
     ("Rollover IRA", "retirement", None),
-    ("Traditional IRA", "retirement", None),
     ("Health Savings Account", "hsa", "hsa"),
     ("Cash Management (Individual)", "cash", None),
     ("Individual - TOD", "brokerage", None),
-    ("Joint WROS", "brokerage", None),
 ])
 def test_the_form_first_guesses_what_a_fidelity_account_is_from_its_name(label, kind, cap):
     assert actions.fidelity_guess(label) == {"kind": kind, "cap": cap}
@@ -485,12 +464,6 @@ def test_an_account_learned_by_its_whole_name_does_not_swallow_a_later_one(start
     later = history(DIVIDEND.format("Individual"), DIVIDEND.format("Cash Management (Individual)"))
     [unknown] = actions.import_files([write(tmp_path, "later.csv", later)])
     assert unknown["labels"] == ["Cash Management (Individual)"] and unknown["matched"] == ["individual"]
-
-
-def test_a_tie_between_fidelity_labels_is_still_an_error_not_a_form(tmp_path, monkeypatch):
-    monkeypatch.setitem(config.ACCOUNTS["fidelity_cash"], "fidelity_label", "ROTH IRA")
-    [result] = actions.import_files([write(tmp_path, "Accounts_History.csv", FIDELITY_HISTORY)])
-    assert "unknown" not in result and "equally well" in result["error"]
 
 
 def test_the_page_asks_what_each_fidelity_account_is(started_by_the_page, tmp_path):

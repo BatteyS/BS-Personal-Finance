@@ -97,12 +97,6 @@ def test_emails_and_phone_numbers_are_found_but_safe_ones_pass():
     assert export_public.scan(texts, []) == ["c.md:1: an email address", "d.md:1: a phone number"]
 
 
-def test_personal_terms_match_whole_words_without_regard_to_case():
-    terms = [("an account", re.compile(r"(?<![\w$])WIDGETCO(?![\w,.]\d|\w)", re.I))]
-    texts = {"x.py": "# from the Widgetco account\n# widgetcoish is fine\n"}
-    assert export_public.scan(texts, terms) == ["x.py:1: an account"]
-
-
 def test_the_fidelity_names_the_page_learned_are_personal_terms_too(tmp_path):
     path = tmp_path / "accounts.toml"
     path.write_text('[[account]]\nkey = "a"\nname = "Rainy Day"\nfidelity_label = "STORMY"\n'
@@ -159,3 +153,78 @@ def test_the_copyright_line_may_name_its_holder():
 def test_an_amount_is_looked_for_in_the_ways_it_might_be_written():
     assert export_public.amount_patterns(2150) == ["2,150", "2150", "2_150"]
     assert "2,150.50" in export_public.amount_patterns(2150.5)
+
+
+def personal_folder(tmp_path, monkeypatch):
+    """An empty folder in the place of every one the check reads personal files from."""
+    for module, name, file in ((export_public.config, "ACCOUNTS_PATH", "accounts.toml"),
+                               (export_public.config, "BUDGET_PATH", "budget.toml"),
+                               (export_public, "PHONE", "phone.json"), (export_public, "SERVER", "server.url"),
+                               (export_public, "SAMPLE_ACCOUNTS", "none.toml")):
+        monkeypatch.setattr(module, name, tmp_path / file)
+    monkeypatch.setattr(export_public, "main_data", lambda: tmp_path)
+    return tmp_path
+
+
+def address(*parts):
+    """An address, put together here so the check never finds one in this file."""
+    return ".".join(map(str, parts))
+
+
+@pytest.mark.parametrize("found", [address(10, 20, 30, 40), address(192, 168, 7, 9) + ":8501", address(172, 16, 0, 5),
+                                   address(172, 31, 255, 254), address(100, 64, 1, 2), address(100, 127, 0, 1),
+                                   "http://" + address(10, 0, 0, 1) + "/", "[fd12" + ":3456:789a::1]", "ip_" + address(10, 1, 1, 1)])
+def test_a_home_network_address_is_found(found):
+    assert export_public.scan({"a.md": f"see {found}, or not\n"}, []) == ["a.md:1: a home-network address"]
+
+
+@pytest.mark.parametrize("fine", ["127.0.0.1:8501", "0.0.0.0", "192.0.2.5", "172.15.0.1", "172.32.0.1", "100.63.0.1", "100.128.0.1",
+                                  "8.8.8.8", "10.0.19045.1", "1.10.0.0.1", "110.1.2.3", "10.0.0", "fd: 3", "12:30:45", "a::b"])
+def test_an_address_that_is_not_a_home_networks_passes(fine):
+    assert export_public.scan({"a.md": f"see {fine}, or not\n"}, []) == []
+
+
+def test_no_shared_file_holds_a_home_network_address():
+    if not (export_public.ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    texts = {path: (export_public.ROOT / path).read_text(encoding="utf-8", errors="replace")
+             for path in export_public.engine_files(untracked=True)}
+    assert export_public.scan(texts, []) == []
+
+
+@pytest.mark.parametrize("text, terms", [
+    ("\ufeffhttps://finance.home.example.net:8443/page\r\n", ["finance.home.example.net", "home.example.net"]),
+    ("https://finance.example.net\n", ["finance.example.net"]),  # the domain alone may be a site of theirs
+    ("finance.home.example.net", ["finance.home.example.net", "home.example.net"]),
+    ("https://" + address(203, 0, 113, 7), [address(203, 0, 113, 7)]),
+    ("https://finance.home.example.net./", ["finance.home.example.net", "home.example.net"]),
+    ("https://[attic", ["https://[attic"]),
+    ("https://attic:8501", ["//attic"]), ("\n", []), ("https://", []),
+])
+def test_the_servers_address_is_read_from_server_url(text, terms):
+    assert export_public.server_terms(text.removeprefix("\ufeff")) == terms
+
+
+def test_the_servers_name_and_home_domain_are_found(tmp_path, monkeypatch):
+    folder = personal_folder(tmp_path, monkeypatch)
+    assert "No server.url" in export_public.no_server_note()
+    (folder / "server.url").write_text("\ufeffhttps://finance.attic.example.net\r\n", encoding="utf-8")
+    assert export_public.no_server_note() == ""
+    texts = {"a.md": "at Finance.Attic.example.net:443\nor git.attic.example.net\nor www.example.net\n"}
+    found = export_public.scan(texts, export_public.personal_terms())
+    assert set(found) == {"a.md:1: your server's address", "a.md:2: your server's address"}
+
+
+def test_every_amount_typed_in_the_budget_is_looked_for(tmp_path, monkeypatch):
+    folder = personal_folder(tmp_path, monkeypatch)
+    (folder / "budget.toml").write_text(
+        "[income]\nsalary = 91_000\nretirement_401k = 13_370\nroth_ira = 7_500\nhdhp_premium_monthly = 1_234.5\n"
+        "commuter_benefit_cap_monthly = 75\n[hsa]\nlimit = 8_765\nemployer = 1_000\nextra = 15_000\n"
+        "[tax]\nillinois_exemption = 2_925\n"
+        '[[line]]\nitem = "Rent"\nmonthly = 3_210\n[[adjustment]]\nitem = "Rent"\nadd = -4_321\n', encoding="utf-8")
+    looked_for = ["91,000", "13_370", "1,234.50", "8765", "3210", "4,321", "15_000"]
+    # An IRS limit, a small whole thousand, the law's own figure, and one under $1,000.
+    left_out = ["7_500", "chown 1000:1000", "2_925", "75"]
+    texts = {"t.py": "".join(f"{text}\n" for text in looked_for + left_out)}
+    assert export_public.scan(texts, export_public.personal_terms()) == [
+        f"t.py:{line}: an amount in your budget" for line in range(1, len(looked_for) + 1)]

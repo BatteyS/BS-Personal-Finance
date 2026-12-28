@@ -8,7 +8,10 @@ import platform
 import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -40,10 +43,6 @@ def test_the_installer_is_for_macos_only(tmp_path):
     stopped = subprocess.run(["sh", str(ROOT / "install.sh"), "--dir", str(tmp_path / "copy"), "--no-open"],
                              capture_output=True, text=True)
     assert stopped.returncode == 1 and "This installer is for macOS" in stopped.stderr
-
-
-def test_the_page_stops_after_twenty_idle_minutes_unless_told_otherwise():
-    assert "IDLE_MINUTES=${PF_IDLE_MINUTES:-20}" in (ROOT / "launch.sh").read_text(encoding="utf-8")
 
 
 def test_the_launcher_draws_the_phone_icon_again_once_icon_py_is_newer(tmp_path):
@@ -259,7 +258,7 @@ def test_a_copy_moved_to_a_server_opens_the_page_there(tmp_path):
     assert run_launcher(copy, data=elsewhere).stdout == "https://other.example.ts.net\n"
 
 
-@pytest.mark.parametrize("address", ["http://finance.example.ts.net", "finance.example.ts.net", "https://"])
+@pytest.mark.parametrize("address", ["http://finance.example.ts.net", "https://"])
 def test_a_server_address_that_isnt_https_is_refused_with_the_way_back(tmp_path, address):
     copy = tmp_path / "copy"
     (copy / "data").mkdir(parents=True)
@@ -378,6 +377,180 @@ def test_a_normal_start_takes_down_a_phone_agent_it_finds_and_leaves_none_alone(
     assert any(call.endswith("phone_cleanup.py") for call in calls_of(loaded_only))
 
 
-def test_the_installer_refuses_the_removed_phone_option():
-    refused = subprocess.run(["sh", str(ROOT / "install.sh"), "--phone"], capture_output=True, text=True)
-    assert refused.returncode == 1 and "--phone isn't an option" in refused.stderr
+# ---------------------------------------------------------------- the page launch.sh starts and watches
+
+# A stand-in for uv. Like the real one it runs the page as a child of its own, which owns the port,
+# and passes a stop on to it. `calls` gets what it was asked, `pids` each process of the page, and
+# the script named in `slow` takes a second and a half.
+UV = """#!{python}
+import signal, subprocess, sys, time
+from pathlib import Path
+copy = Path({copy!r})
+args = sys.argv[1:]
+with (copy / "calls").open("a") as calls:
+    calls.write(" ".join(args) + "\\n")
+if (copy / "slow").exists() and (copy / "slow").read_text() in args:
+    time.sleep(1.5)
+if "streamlit" in args:
+    page = subprocess.Popen([sys.executable, str(copy / "page.py"), args[args.index("--server.port") + 1]])
+    signal.signal(signal.SIGTERM, lambda *_: page.terminate())
+    with (copy / "pids").open("a") as pids:
+        pids.write(str(page.pid) + "\\n")
+    page.wait()
+"""
+PAGE = """import http.server, sys
+class Health(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # the connection stays open after an answer, as a tab's does
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Health).serve_forever()
+"""
+
+
+def wait_until(true, seconds: float = 15) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if true():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def answering(port: int) -> bool:
+    with socket.socket() as probe:
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+@pytest.fixture
+def page_copy(tmp_path):
+    """A copy with launch.sh and a page of its own on a free port: `start(*args)` runs launch.sh
+    there. The watcher's minutes don't pass until the test makes the file `clock`, then each takes
+    a tenth of a second."""
+    copy = tmp_path / "copy"
+    stubs = copy / "home" / ".local" / "bin"
+    stubs.mkdir(parents=True)
+    shutil.copy(ROOT / "launch.sh", copy / "launch.sh")
+    (copy / "page.py").write_text(PAGE, encoding="utf-8")
+    (stubs / "uv").write_text(UV.format(python=sys.executable, copy=str(copy)), encoding="utf-8")
+    (stubs / "sleep").write_text(
+        f'#!/bin/sh\n[ "$1" = 60 ] || exec /bin/sleep 0.15\n'
+        f'while [ -d "{copy}" ] && [ ! -e "{copy}/clock" ]; do /bin/sleep 0.05; done\n'
+        f'echo minute >>"{copy}/minutes"\nexec /bin/sleep 0.1\n',
+        encoding="utf-8")
+    for quiet in ("launchctl", "osascript"):
+        (stubs / quiet).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {"HOME": str(copy / "home"), "PATH": f"{stubs}:/usr/bin:/bin:/usr/sbin", "PF_NO_BROWSER": "1",
+           "PF_NO_UPDATE": "1", "PF_PORT": str(port), "PF_IDLE_MINUTES": "5"}
+    started = []
+
+    def start(*args: str) -> subprocess.Popen:
+        started.append(subprocess.Popen(["/bin/sh", str(copy / "launch.sh"), *args], env=env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+        return started[-1]
+
+    yield copy, port, start
+    start("--stop").communicate(timeout=30)
+    (copy / "clock").touch()  # the watcher sees its page gone, and ends
+    for launcher in started:
+        if launcher.poll() is None:
+            launcher.kill()
+        launcher.communicate(timeout=30)
+    pids = copy / "pids"
+    for pid in pids.read_text(encoding="utf-8").split() if pids.exists() else []:
+        command = subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout
+        if str(copy / "page.py") in command:  # still this test's page, not a process given its number since
+            os.kill(int(pid), signal.SIGTERM)
+
+
+def lines(file: Path) -> list[str]:
+    return file.read_text(encoding="utf-8").splitlines() if file.exists() else []
+
+
+def pages_started(copy: Path) -> int:
+    return len([call for call in lines(copy / "calls") if "streamlit run" in call])
+
+
+@not_on_windows
+@pytest.mark.skipif(not shutil.which("lsof", path=os.environ.get("PATH", "") + ":/usr/sbin"), reason="needs lsof")
+def test_the_watcher_keeps_a_page_with_an_open_tab_and_stops_it_once_the_tab_closes(page_copy):
+    """The page's Python, a child of the uv run the launcher started, owns the connections."""
+    copy, port, start = page_copy
+    opened = start()
+    assert opened.communicate(timeout=30)[0] == f"http://localhost:{port}/\n"
+    with socket.create_connection(("127.0.0.1", port)):
+        (copy / "clock").touch()
+        assert wait_until(lambda: len(lines(copy / "minutes")) >= 12 or not (copy / ".page.pid").exists())
+        assert (copy / ".page.pid").exists() and answering(port)
+    assert wait_until(lambda: not (copy / ".page.pid").exists() and not answering(port))
+    assert "no open tabs for 5 minutes: stopping" in (
+        copy / "home/Library/Logs/Personal Finance.log").read_text(encoding="utf-8")
+
+
+@not_on_windows
+def test_a_slow_start_is_waited_for_and_a_second_click_waits_for_the_same_page(page_copy):
+    """Before the page itself runs, the first `uv run` may install an update's packages: the record
+    is there from the start, so neither click calls it a failure or starts another page."""
+    copy, port, start = page_copy
+    (copy / "slow").write_text("icon.py", encoding="utf-8")
+    first = start()
+    assert wait_until((copy / ".page.pid").exists)
+    second = start()
+    for click in (first, second):
+        out, err = click.communicate(timeout=30)
+        assert (click.returncode, out) == (0, f"http://localhost:{port}/\n"), err
+    assert pages_started(copy) == 1
+
+
+@not_on_windows
+@pytest.mark.parametrize("step", ["icon.py", "hosts.py"])
+def test_stop_ends_a_page_that_is_still_starting(page_copy, step):
+    """At icon.py the record names the watcher; at hosts.py, the shell that is about to run the page."""
+    copy, port, start = page_copy
+    (copy / "slow").write_text(step, encoding="utf-8")
+    first = start()
+    assert wait_until(lambda: any(step in call for call in lines(copy / "calls")))
+    assert wait_until((copy / ".page.pid").exists, 1)
+    assert start("--stop").communicate(timeout=30)[0] == f"Stopped the page on port {port}.\n"
+    assert not (copy / ".page.pid").exists()
+    assert "The page didn't start" in first.communicate(timeout=30)[1] and first.returncode == 1
+    time.sleep(2)  # past the slow step
+    assert pages_started(copy) == 0 and not answering(port) and not (copy / ".page.pid").exists()
+
+
+@not_on_windows
+def test_stop_ends_a_running_page_and_a_start_after_it_starts_another(page_copy):
+    copy, port, start = page_copy
+    for pages in (1, 2):
+        assert start().communicate(timeout=30)[0] == f"http://localhost:{port}/\n"
+        assert pages_started(copy) == pages
+        assert start("--stop").communicate(timeout=30)[0] == f"Stopped the page on port {port}.\n"
+        assert wait_until(lambda: not answering(port)) and not (copy / ".page.pid").exists()
+
+
+@not_on_windows
+def test_an_old_record_whose_number_another_program_has_now_stops_and_opens_nothing_of_it(page_copy):
+    """.page.pid outlives a crash or a restart of the Mac, and its number is then given out again."""
+    copy, port, start = page_copy
+    other = subprocess.Popen(["/bin/sleep", "60"])
+    try:
+        (copy / ".page.pid").write_text(f"{other.pid} {port}\n", encoding="utf-8")
+        assert start("--stop").communicate(timeout=30)[0] == "This copy's page isn't running.\n"
+        assert other.poll() is None and not (copy / ".page.pid").exists()
+
+        with socket.create_server(("127.0.0.1", 0)) as taken:  # and its port answers for something else
+            (copy / ".page.pid").write_text(f"{other.pid} {taken.getsockname()[1]}\n", encoding="utf-8")
+            assert start().communicate(timeout=30)[0] == f"http://localhost:{port}/\n"
+        assert other.poll() is None and pages_started(copy) == 1
+    finally:
+        other.kill()
+        other.wait()

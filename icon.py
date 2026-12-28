@@ -46,7 +46,9 @@ import argparse
 import hashlib
 import importlib.util
 import math
+import os
 import re
+import shutil
 import struct
 import sys
 import zlib
@@ -159,6 +161,19 @@ def version() -> str:
     return hashlib.sha256(draw(FAVICON_SIZE, square=True)).hexdigest()[:12]
 
 
+def replace_file(file: Path, data: bytes) -> None:
+    """Write a file as a new one put in the old one's place, never into the old one: uv hard-links a
+    package's files from its cache, so writing into one would change it in every environment here."""
+    new = file.with_name(f"{file.name}.{os.getpid()}.new")
+    try:
+        new.write_bytes(data)
+        if file.exists():
+            shutil.copymode(file, new)
+        os.replace(new, file)
+    finally:
+        new.unlink(missing_ok=True)
+
+
 def install_favicon(static: Path | None = None) -> bool:
     """Make the browser tab and Safari's Favorites show the app's icon: write it over favicon.png in
     Streamlit's own static folder (or `static`), and the home-screen icon beside it as
@@ -174,7 +189,7 @@ def install_favicon(static: Path | None = None) -> bool:
         image = draw(size, square=True)
         file = static / name
         if not file.exists() or file.read_bytes() != image:
-            file.write_bytes(image)
+            replace_file(file, image)
             changed = True
     page = static / "index.html"
     if page.exists():
@@ -183,7 +198,7 @@ def install_favicon(static: Path | None = None) -> bool:
                  f'<link rel="apple-touch-icon" href="./apple-touch-icon.png?v={version()}" />')
         linked = FAVICON_LINK.sub(lambda found: links, html)
         if linked != html:
-            page.write_text(linked, encoding="utf-8")
+            replace_file(page, linked.encode("utf-8"))
             changed = True
     return changed
 
@@ -191,8 +206,7 @@ def install_favicon(static: Path | None = None) -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Draw the app's icon.")
     parser.add_argument("path", nargs="?", type=Path,
-                        help="a home-screen PNG to write, filled to the edge, 180 px unless --size says")
-    parser.add_argument("--size", type=int, default=180)
+                        help="a home-screen PNG to write, filled to the edge, 180 px")
     parser.add_argument("--iconset", type=Path, help="a folder to fill with the sizes macOS wants")
     parser.add_argument("--ico", type=Path, help="a .ico to write, with the sizes Windows wants")
     parser.add_argument("--favicon", action="store_true",
@@ -208,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         args.ico.write_bytes(ico())
     if args.path:
         args.path.parent.mkdir(parents=True, exist_ok=True)
-        args.path.write_bytes(draw(args.size, square=True))
+        args.path.write_bytes(draw(TOUCH_SIZE, square=True))
     if not (args.iconset or args.ico or args.path or args.favicon):
         parser.error("give a PNG to write, --iconset FOLDER, --ico FILE or --favicon")
     return 0

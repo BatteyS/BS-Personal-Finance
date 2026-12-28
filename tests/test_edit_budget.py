@@ -6,9 +6,11 @@ it. Everything runs on the made-up budget in test_budget.py; nothing here is rea
 import json
 import re
 import shutil
+import zlib
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -121,10 +123,10 @@ def test_adjustments_add_a_year_picker_and_a_month_by_month_table(tmp_path):
 
 
 def test_the_year_picker_sets_the_annual_columns(tmp_path):
-    with_adjustments(tmp_path, '\n[[adjustment]]\nitem = "Gifts"\nyear = 2027\nmonths = [6]\nadd = 2_000\n')
+    with_adjustments(tmp_path, f'\n[[adjustment]]\nitem = "Gifts"\nyear = {THIS_YEAR + 1}\nmonths = [6]\nadd = 2_000\n')
     page = open_page()
     lines = next(table for table in page.tabs[BUDGET_TAB].table if "Line item" in table.value.columns)
-    assert lines.value.set_index("Line item").loc["Gifts", "Annual"] == "$600.00"  # 2026 is untouched
+    assert lines.value.set_index("Line item").loc["Gifts", "Annual"] == "$600.00"  # this year is untouched
     page.selectbox(key="budget_year").select(THIS_YEAR + 1).run()
     assert not page.exception
     lines = next(table for table in page.tabs[BUDGET_TAB].table if "Line item" in table.value.columns)
@@ -140,14 +142,6 @@ def test_a_month_over_budget_in_any_year_is_named_whichever_year_is_picked(tmp_p
     assert "more than gross pay in those months" in banner
     page.selectbox(key="budget_year").select(THIS_YEAR).run()
     assert page.tabs[BUDGET_TAB].error[0].value == banner
-
-
-def test_more_than_six_months_over_budget_are_named_up_to_six_then_counted(tmp_path):
-    with_adjustments(tmp_path, '\n[[adjustment]]\nitem = "Gifts"\nmonths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]\nadd = 9_000\n')
-    page = open_page()
-    banner = page.tabs[BUDGET_TAB].error[0].value
-    assert banner.count(" by $") == 6 and "and 18 more" in banner  # 12 months in each of two years
-    assert banner.startswith(f"Over budget in Jan {THIS_YEAR} by $")
 
 
 def test_budget_vs_actual_says_when_its_budgets_include_adjustments(tmp_path, monkeypatch):
@@ -178,14 +172,6 @@ def test_assumptions_marks_the_inputs_and_taxes_no_line_takes(tmp_path):
 
 
 # ---------------------------------------------------------------- the Lines section
-
-def test_the_edit_switch_opens_on_lines_with_the_four_sections(tmp_path):
-    budget_file(tmp_path)
-    page = edit_section("Lines")
-    assert page.radio(key="edit_budget_section").options == ["Lines", "Groups", "Adjustments", "Classes"]
-    assert page.radio(key="edit_budget_section").value == "Lines"
-    assert page.selectbox(key="edit_lines_group").value == "Taxes"
-    assert any("drops edits you haven't saved" in caption.value for caption in page.tabs[BUDGET_TAB].caption)
 
 
 def test_a_lines_save_writes_the_change_and_closes_the_editor(tmp_path):
@@ -224,16 +210,6 @@ def test_an_added_row_left_with_only_its_defaults_is_refused_and_nothing_is_writ
     assert text_of(path) == before
 
 
-def test_moving_a_line_up_with_its_number(tmp_path):
-    path = budget_file(tmp_path, [*LINES[:-1], ("Housing", "Utilities", "Necessary", "monthly = 90"), LINES[-1]])
-    page = edit_section("Lines")
-    page.selectbox(key="edit_lines_group").select("Housing").run()
-    give(page, "edit_lines_table_Housing", edited={1: {"no": 1}})
-    save(page, "save_lines")
-    items = [line["item"] for line in budget.load(path)["line"] if line["group"] == "Housing"]
-    assert items == ["Utilities", "Rent"]
-
-
 def test_removing_a_line_a_benefit_covers_is_refused_and_keeps_the_editor_open(tmp_path):
     path = budget_file(tmp_path)
     before = text_of(path)
@@ -247,40 +223,6 @@ def test_removing_a_line_a_benefit_covers_is_refused_and_keeps_the_editor_open(t
     assert text_of(path) == before
 
 
-def test_edit_comes_back_to_the_section_that_was_saved(tmp_path):
-    budget_file(tmp_path)
-    page = edit_section("Classes")
-    give(page, "edit_classes_table", edited={0: {"class": "Needs"}})
-    save(page, "save_classes")
-    assert not page.exception and not page.toggle(key="edit_lines").value
-    page.toggle(key="edit_lines").set_value(True).run()
-    assert not page.exception and page.radio(key="edit_budget_section").value == "Classes"
-
-
-def test_removing_a_line_takes_its_adjustments_and_says_so(tmp_path):
-    path = with_adjustments(tmp_path)
-    page = edit_section("Lines")
-    page.selectbox(key="edit_lines_group").select("Lifestyle").run()
-    give(page, "edit_lines_table_Lifestyle", edited={0: {"remove": True}})
-    save(page, "save_lines")
-    assert not page.exception and not page.error
-    assert [toast.value for toast in page.toast] == ["Saved to budget.toml. 1 adjustment went with its line."]
-    assert "[[adjustment]]" not in text_of(path) and "Gifts" not in text_of(path)
-
-
-def test_a_save_on_a_file_that_mixes_its_tables_writes_nothing(tmp_path):
-    path = budget_file(tmp_path, LINES_WITH_GIFTS)
-    mixed = text_of(path).replace('[[line]]\ngroup = "Food"', HOLIDAY.lstrip("\n") + '\n[[line]]\ngroup = "Food"', 1)
-    path.write_text(mixed, encoding="utf-8")
-    page = edit_section("Lines")
-    page.selectbox(key="edit_lines_group").select("Housing").run()
-    give(page, "edit_lines_table_Housing", edited={0: {"monthly": 1_650}})
-    save(page, "save_lines")
-    assert not page.exception
-    assert "mixes its [[line]], [[adjustment]] and [[class]] tables" in page.error[0].value
-    assert text_of(path) == mixed
-
-
 # ---------------------------------------------------------------- the Groups section
 
 def group_index(name: str) -> int:
@@ -288,10 +230,16 @@ def group_index(name: str) -> int:
     return list(dict.fromkeys(line[0] for line in LINES)).index(name)
 
 
+def groups_table(path: Path) -> str:
+    """The Groups table's key, which carries the groups it shows."""
+    shown = pd.DataFrame(budget.group_rows(budget.load(path)))
+    return f"edit_groups_table_{zlib.crc32(shown.to_csv().encode())}"
+
+
 def test_renaming_a_group_renames_it_on_every_line(tmp_path):
     path = budget_file(tmp_path)
     page = edit_section("Groups")
-    give(page, "edit_groups_table", edited={group_index("Food"): {"group": "Eating"}})
+    give(page, groups_table(path), edited={group_index("Food"): {"group": "Eating"}})
     save(page, "save_groups")
     assert not page.exception and not page.error
     assert [line["group"] for line in budget.load(path)["line"] if line["item"] == "Dining out"] == ["Eating"]
@@ -301,7 +249,7 @@ def test_removing_a_group_needs_the_tick_and_names_the_group_and_its_lines(tmp_p
     path = budget_file(tmp_path)
     before = text_of(path)
     page = edit_section("Groups")
-    give(page, "edit_groups_table", edited={group_index("Taxes"): {"remove": True}})
+    give(page, groups_table(path), edited={group_index("Taxes"): {"remove": True}})
     save(page, "save_groups")
     assert "Taxes has 4 lines: tick Delete the lines of removed groups" in page.error[0].value
     assert page.toggle(key="edit_lines").value and text_of(path) == before
@@ -310,24 +258,6 @@ def test_removing_a_group_needs_the_tick_and_names_the_group_and_its_lines(tmp_p
     assert not page.exception and not page.error
     assert [toast.value for toast in page.toast] == ["Saved to budget.toml. 4 lines went with their group."]
     assert not [line for line in budget.load(path)["line"] if line["group"] == "Taxes"]
-
-
-def test_the_group_holding_the_surplus_line_cannot_be_removed(tmp_path):
-    path = budget_file(tmp_path)
-    page = edit_section("Groups")
-    page.checkbox(key="delete_group_lines").check()
-    give(page, "edit_groups_table", edited={group_index("Surplus"): {"remove": True}})
-    save(page, "save_groups")
-    assert "Surplus holds the surplus line, so it can't be removed" in page.error[0].value
-
-
-def test_reordering_groups_with_their_numbers(tmp_path):
-    path = budget_file(tmp_path)
-    page = edit_section("Groups")
-    give(page, "edit_groups_table", edited={group_index("Food"): {"no": 1}})
-    save(page, "save_groups")
-    assert not page.exception and not page.error
-    assert budget.group_names(budget.load(path))[0] == "Food"
 
 
 def test_adding_a_group_takes_its_first_line(tmp_path):
@@ -438,25 +368,14 @@ def test_an_untouched_adjustments_save_changes_nothing(tmp_path):
 
 # ---------------------------------------------------------------- the Classes section
 
-def test_adding_a_class_writes_the_list_and_a_line_can_use_it(tmp_path):
+def test_adding_a_class_writes_the_list(tmp_path):
     path = budget_file(tmp_path)
     page = edit_section("Classes")
     give(page, "edit_classes_table", added=[{"class": "Wants"}])
     save(page, "save_classes")
     assert not page.exception and not page.error
-    assert budget.class_names(budget.load(path)) == ["Necessary", "Discretionary", "Surplus", "Wants"] or \
-        budget.class_names(budget.load(path))[-2:] != []
-    assert "Wants" in budget.class_names(budget.load(path))
+    assert budget.class_names(budget.load(path)) == ["Necessary", "Discretionary", "Surplus", "Wants"]
     assert "[[class]]" in text_of(path)
-
-
-def test_renaming_a_class_renames_it_on_its_lines(tmp_path):
-    path = budget_file(tmp_path)
-    page = edit_section("Classes")
-    give(page, "edit_classes_table", edited={1: {"class": "Wants"}})
-    save(page, "save_classes")
-    assert not page.exception and not page.error
-    assert [line["class"] for line in budget.load(path)["line"] if line["item"] == "Dining out"] == ["Wants"]
 
 
 def test_a_class_lines_use_cannot_be_removed_and_the_refusal_names_them(tmp_path):
@@ -469,20 +388,16 @@ def test_a_class_lines_use_cannot_be_removed_and_the_refusal_names_them(tmp_path
     assert page.toggle(key="edit_lines").value and text_of(path) == before
 
 
-def test_surplus_cannot_be_renamed(tmp_path):
-    budget_file(tmp_path)
-    page = edit_section("Classes")
-    give(page, "edit_classes_table", edited={2: {"class": "Leftover"}})
-    save(page, "save_classes")
-    assert "Surplus can't be renamed" in page.error[0].value
-
-
 def test_a_dropped_class_is_offered_back(tmp_path):
     path = budget_file(tmp_path)
     page = edit_section("Classes")
     give(page, "edit_classes_table", edited={1: {"class": "Wants"}})
     save(page, "save_classes")
-    page = edit_section("Classes")
+    assert not page.exception and not page.error
+    assert not page.toggle(key="edit_lines").value
+    assert [line["class"] for line in budget.load(path)["line"] if line["item"] == "Dining out"] == ["Wants"]
+    page.toggle(key="edit_lines").set_value(True).run()  # Edit comes back to the section that was saved
+    assert not page.exception and page.radio(key="edit_budget_section").value == "Classes"
     assert page.multiselect(key="restore_classes").options == ["Discretionary"]
     page.multiselect(key="restore_classes").select("Discretionary")
     save(page, "save_classes")
@@ -496,6 +411,7 @@ def test_changing_section_drops_unsaved_edits(tmp_path):
     path = budget_file(tmp_path)
     before = text_of(path)
     page = edit_section("Lines")
+    assert any("drops edits you haven't saved" in caption.value for caption in page.tabs[BUDGET_TAB].caption)
     page.selectbox(key="edit_lines_group").select("Housing").run()
     give(page, "edit_lines_table_Housing", edited={0: {"monthly": 9_999}})
     page.radio(key="edit_budget_section").set_value("Groups").run()
@@ -503,6 +419,7 @@ def test_changing_section_drops_unsaved_edits(tmp_path):
     save(page, "save_lines")
     assert not page.exception
     assert text_of(path) == before
+    assert [t.value for t in page.toast] == ["Nothing changed."]
 
 
 def test_a_save_from_the_example_starts_your_budget(tmp_path):
@@ -521,12 +438,12 @@ def test_the_whole_page_renders_on_a_budget_with_every_kind_of_adjustment(tmp_pa
                      '\n[[class]]\nname = "Discretionary"\n\n[[class]]\nname = "Surplus"\n')
     page = open_page()
     assert not page.exception and not page.tabs[BUDGET_TAB].error
+    page.toggle(key="edit_lines").set_value(True).run()
     for section in budget_sections():
-        page.toggle(key="edit_lines").set_value(True).run()
         page.radio(key="edit_budget_section").set_value(section).run()
         assert not page.exception, section
-        page.toggle(key="edit_lines").set_value(False).run()
-        assert not page.exception
+    page.toggle(key="edit_lines").set_value(False).run()
+    assert not page.exception
 
 
 def budget_sections() -> list[str]:

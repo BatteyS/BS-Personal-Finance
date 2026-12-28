@@ -3,7 +3,9 @@ with_lines, the actions that save them, and the Edit switches on the Budget and 
 tabs. Everything runs on the made-up budget in test_budget.py and tests/accounts.toml; nothing here
 is real."""
 
+import codecs
 import shutil
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -32,11 +34,6 @@ def changed_lines(before: str, after: str) -> list[tuple[str, str]]:
     old, new = before.splitlines(), after.splitlines()
     assert len(old) == len(new)
     return [(a, b) for a, b in zip(old, new) if a != b]
-
-
-def rows_of(plan: dict) -> list[dict]:
-    """The line editor's rows, untouched, each with the position it shows."""
-    return [{**row, "at": at} for at, row in enumerate(budget.line_rows(plan))]
 
 
 # ---------------------------------------------------------------- the inputs
@@ -95,68 +92,16 @@ def test_only_the_inputs_that_changed_are_kept(tmp_path):
 
 # ---------------------------------------------------------------- the lines
 
-def test_an_untouched_line_editor_gives_back_the_file_unchanged():
-    plan = budget.load(budget.BUDGET_EXAMPLE)
-    blank = {"group": None, "item": None, "class": "Discretionary", "monthly": float("nan"), "category": None,
-             "note": None}  # a row added by mistake and left as it came
-    lines = budget.edited_lines(plan["line"], [*rows_of(plan), blank])
-    assert [line for _, line in lines] == plan["line"]
-    assert budget.with_lines(EXAMPLE, lines) == EXAMPLE
-
-
-def test_edited_lines_are_written_in_place_and_new_ones_go_before_the_surplus(tmp_path):
-    path = budget_file(tmp_path)
-    plan = budget.load(path)
-    rows = rows_of(plan)
-    by_item = {row["item"]: row for row in rows}
-    by_item["Rent"]["monthly"] = 1_650.0
-    by_item["CTA 30-day pass"]["item"] = "Ventra pass"  # the commuter benefit covers it by name
-    by_item["Dining out"]["category"] = "dining"
-    rows.remove(by_item["Social Security"])
-    rows.append({"group": "Lifestyle", "item": "Pet care", "class": "Discretionary", "monthly": 60.0,
-                 "calculated": None, "category": None, "note": "New"})
-    path.write_text(budget.with_lines(path.read_text(encoding="utf-8"), budget.edited_lines(plan["line"], rows)), encoding="utf-8")
-    saved = {line["item"]: line for line in budget.load(path)["line"]}
-    assert list(saved)[-2:] == ["Pet care", "Unallocated"]
-    assert saved["Pet care"] == {"group": "Lifestyle", "item": "Pet care", "class": "Discretionary", "monthly": 60,
-                                 "note": "New"}  # no category by its name, and none chosen: not compared
-    assert saved["Rent"]["monthly"] == 1_650 and "category" not in saved["Rent"]  # housing, by its name
-    assert saved["Ventra pass"]["category"] == "transit"  # the renamed pass keeps the category it had by name
-    assert saved["Employer commuter benefit"]["covers"] == "Ventra pass"
-    assert saved["Dining out"]["category"] == "dining"
-    assert "Social Security" not in saved
-    totals = budget.line_items(budget.load(path)).set_index("item")["monthly"]
-    assert totals.sum() == pytest.approx(5_000.0)  # the surplus still takes the rest
-
-
 def test_a_table_keeps_its_comments_and_keys_this_code_does_not_know(tmp_path):
     text = budget_file(tmp_path).read_text(encoding="utf-8").replace(
         'item = "Rent"\n', 'item = "Rent"\n# the landlord raises it in June\nlandlord = "Acme"\n')
     path = tmp_path / "budget.toml"
     path.write_text(text, encoding="utf-8")
     plan = budget.load(path)
-    rows = rows_of(plan)
-    next(row for row in rows if row["item"] == "Rent")["monthly"] = 1_650.0
-    edited = budget.with_lines(text, budget.edited_lines(plan["line"], rows))
+    rows = budget.line_editor_rows(plan, "Housing")
+    rows[0]["monthly"] = 1_650.0
+    edited = budget.with_lines(text, budget.edited_group_lines(plan, "Housing", rows)["line"])
     assert changed_lines(text, edited) == [("monthly = 1_500", "monthly = 1_650")]
-
-
-@pytest.mark.parametrize(("change", "message"), [
-    (lambda rows: rows[0].update(monthly=400.0), "Federal income tax is calculated"),
-    (lambda rows: rows[8].update(monthly=None), "Rent: type its monthly amount"),
-    (lambda rows: rows[8].update(monthly=-5.0), "zero or more"),
-    (lambda rows: rows[8].update(item="  "), "Row 9: each line needs a group and a line item"),
-    (lambda rows: rows.append({"group": "Food", "item": "Snacks", "class": None, "monthly": 5.0}), "class must be"),
-    (lambda rows: rows.append({"group": "Lifestyle", "item": None, "class": "Discretionary", "monthly": 60.0}),
-     "Row 14: each line needs a group and a line item"),
-    (lambda rows: rows.pop(), "surplus line can't be removed"),
-])
-def test_rows_that_cannot_be_lines_are_named(tmp_path, change, message):
-    plan = budget.load(budget_file(tmp_path))
-    rows = rows_of(plan)
-    change(rows)
-    with pytest.raises(budget.BudgetError, match=message):
-        budget.edited_lines(plan["line"], rows)
 
 
 # ---------------------------------------------------------------- saving to the data folder
@@ -172,7 +117,7 @@ def test_a_first_save_starts_your_budget_from_the_example():
 def test_nothing_changed_writes_nothing():
     assert not actions.save_budget_inputs({})
     plan = budget.load(budget.BUDGET_EXAMPLE)
-    assert not actions.save_budget(budget.build_edit(plan, budget.edited_lines(plan["line"], rows_of(plan))), plan)
+    assert not actions.save_budget(budget.edited_groups(plan, budget.group_rows(plan)), plan)
     assert not config.BUDGET_PATH.exists()
 
 
@@ -188,10 +133,10 @@ def test_lines_changed_by_hand_since_the_page_showed_them_are_not_overwritten(tm
     path = budget_file(tmp_path)
     plan = budget.load(path)
     path.write_text(path.read_text(encoding="utf-8").replace("monthly = 200", "monthly = 250"), encoding="utf-8")  # edited by hand meanwhile
-    rows = rows_of(plan)
-    rows[8]["monthly"] = 1_650.0
+    rows = budget.line_editor_rows(plan, "Housing")
+    rows[0]["monthly"] = 1_650.0
     with pytest.raises(budget.BudgetError, match="changed after the page showed it"):
-        actions.save_budget(budget.build_edit(plan, budget.edited_lines(plan["line"], rows)), plan)
+        actions.save_budget(budget.edited_group_lines(plan, "Housing", rows), plan)
     assert "monthly = 250" in path.read_text(encoding="utf-8") and "1_650" not in path.read_text(encoding="utf-8")
 
 
@@ -210,6 +155,28 @@ def test_on_the_example_accounts_there_is_no_pay_schedule_of_yours_to_save(monke
     monkeypatch.setattr(config, "ACCOUNTS_SOURCE", config.ACCOUNTS_EXAMPLE)
     with pytest.raises(config.AccountsError, match="kept with your accounts"):
         actions.save_pay_schedule({"401k": 24, "hsa": 24, "roth": 12}, [])
+
+
+def test_accounts_broken_by_hand_since_the_page_read_them_are_named_and_left_alone():
+    broken = config.ACCOUNTS_PATH.read_text(encoding="utf-8") + "\n[[account\n"
+    config.ACCOUNTS_PATH.write_text(broken, encoding="utf-8")
+    for save in (lambda: actions.save_pay_schedule({"401k": 24, "hsa": 24, "roth": 12}, ["hsa"]),
+                 lambda: actions.save_net_worth_start(date(2026, 9, 1)),
+                 lambda: actions.add_account("Corner bank", "cash", "corner"),
+                 lambda: actions.teach_fidelity(Path("none.csv"), {"NEW ONE": {"name": "New", "kind": "cash"}})):
+        with pytest.raises(config.AccountsError, match="^accounts.toml isn't valid TOML"):
+            save()
+    assert config.ACCOUNTS_PATH.read_text(encoding="utf-8") == broken
+
+
+def test_a_byte_order_mark_does_not_stop_a_save(tmp_path):
+    path = budget_file(tmp_path)
+    for file in (path, config.ACCOUNTS_PATH):
+        file.write_bytes(codecs.BOM_UTF8 + file.read_bytes())
+    assert actions.save_budget_inputs({"income": {"salary": 72_000}})
+    assert actions.save_pay_schedule({"401k": 24, "hsa": 24, "roth": 12}, ["hsa"])
+    assert budget.load(path)["income"]["salary"] == 72_000
+    assert config.read_accounts(config.ACCOUNTS_PATH)["contributions_per_year"]["401k"] == 24
 
 
 # ---------------------------------------------------------------- on the page
@@ -263,9 +230,6 @@ def test_a_save_with_nothing_changed_says_so(tmp_path):
     page = open_page()
     page.toggle(key="edit_assumptions").set_value(True).run()
     page.button(key="save_assumptions").click().run()
-    page.toggle(key="edit_lines").set_value(True).run()
-    assert not page.exception
-    page.button(key="save_lines").click().run()
     assert not page.exception and not page.error
     assert [toast.value for toast in page.toast] == ["Nothing changed."]
     assert path.read_text(encoding="utf-8") == before

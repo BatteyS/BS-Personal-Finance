@@ -15,9 +15,6 @@ positions download gives every Fidelity account's value on the day it was downlo
 transactions at all. A positions download, and an OFX/QFX investment statement that lists its
 positions, also say what each account holds: those holdings go in the holdings table, and the
 account's reading is their sum, so the two always agree.
-
-The parsers were written against the layouts documented in the spec, before any samples existed.
-The scrubbed samples are the truth: check each parser against them.
 """
 
 from __future__ import annotations
@@ -98,12 +95,6 @@ def read_text(path: Path) -> str:
     return raw.decode("latin-1")
 
 
-def header_name(cell: str) -> str:
-    """A header cell in lowercase, without a "($)" suffix: "Amount ($)" becomes "amount"."""
-    name = " ".join(cell.lower().split())
-    return name.removesuffix("($)").strip()
-
-
 def detect_institution(names: set[str]) -> str | None:
     """Which institution a header row belongs to, judged by the columns it names."""
     if {"run date", "account", "action", "amount"} <= names:
@@ -121,7 +112,7 @@ def find_header(rows: list[list[str]], text: str, layouts: list[dict] | None = N
     """The header row's index, its institution, and the taught layout it matches (None for a
     built-in one). Raises UnknownLayout quoting the file's first three lines."""
     for index, row in enumerate(rows):
-        institution = detect_institution({header_name(cell) for cell in row} - {""})
+        institution = detect_institution({formats.header_key(cell) for cell in row} - {""})
         if institution:
             return index, institution, None
         layout = formats.match_layout(row, layouts or [])
@@ -135,7 +126,7 @@ def column_positions(header: list[str]) -> dict[str, int]:
     """Each column's position by header name (the first one, if a name repeats)."""
     positions: dict[str, int] = {}
     for index, cell in enumerate(header):
-        positions.setdefault(header_name(cell), index)
+        positions.setdefault(formats.header_key(cell), index)
     return positions
 
 
@@ -441,7 +432,9 @@ def parse_layout(rows: list[list[str]], header_index: int, layout: dict) -> list
     for number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
         date_text = cell(row, columns[layout["date"]])
         if parse_date(date_text) is None:
-            undated = undated or not_a_date(number, date_text, cell(row, columns[layout["amount" if layout["amount"] else "debit"]]))
+            amount_text = cell(row, columns[layout["amount"]]) if layout["amount"] else (
+                cell(row, columns[layout["debit"]]).strip() or cell(row, columns[layout["credit"]]))
+            undated = undated or not_a_date(number, date_text, amount_text)
             continue
         found = True
         if layout["amount"]:
@@ -654,7 +647,7 @@ def load_files(paths: list[Path], db_path: Path | None = None, imported_at: str 
     try:
         known = formats.read_formats()
     except formats.FormatsError as error:
-        return [{"file": path.name, "error": f"formats.toml: {error}"} for path in paths]
+        return [{"file": path.name, "error": str(error)} for path in paths]
     connection = db.connect(db_path)
     results: list[dict] = []
     try:
@@ -673,11 +666,11 @@ def load_files(paths: list[Path], db_path: Path | None = None, imported_at: str 
 
 
 def csv_files(paths: list[Path]) -> list[Path]:
-    """The files named, plus the CSV files inside any folders named, in a stable order."""
+    """The files named, plus the CSV, OFX, QFX and ZIP files inside any folders named, in a stable order."""
     files: list[Path] = []
     for path in paths:
         if path.is_dir():
-            files.extend(sorted(child for child in path.iterdir() if child.suffix.lower() in (".csv", ".zip")))
+            files.extend(sorted(child for child in path.iterdir() if child.suffix.lower() in (".csv", ".ofx", ".qfx", ".zip")))
         else:
             files.append(path)
     return files
@@ -690,7 +683,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     files = csv_files(args.paths)
     if not files:
-        print("no CSV files found", file=sys.stderr)
+        print("no export files found", file=sys.stderr)
         return 1
     results = load_files(files)
     for result in results:

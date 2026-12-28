@@ -28,7 +28,6 @@ layout's headers. Only the last four digits of an account number are kept, never
 
 from __future__ import annotations
 
-import tomllib
 from pathlib import Path
 
 import config
@@ -49,15 +48,11 @@ def read_formats(path: Path | None = None) -> dict[str, list[dict]]:
     path = path or config.FORMATS_PATH
     if not path.exists():
         return {"csv": [], "ofx": [], "receipt": []}
-    try:
-        with path.open("rb") as file:
-            raw = tomllib.load(file)
-    except tomllib.TOMLDecodeError as error:
-        raise FormatsError(f"{path.name} isn't valid TOML: {error}") from None
+    raw = config.load_toml(path, FormatsError)
     layouts = [check_layout(entry, f"{path.name}, csv layout {number}")
-               for number, entry in enumerate(raw.get("csv", []), start=1)]
+               for number, entry in enumerate(config.table_list(raw, "csv", path.name, FormatsError), start=1)]
     matches = []
-    for number, entry in enumerate(raw.get("ofx", []), start=1):
+    for number, entry in enumerate(config.table_list(raw, "ofx", path.name, FormatsError), start=1):
         where = f"{path.name}, ofx account {number}"
         ends = str(entry.get("account_ends", ""))
         if not (ends.isdigit() and len(ends) == 4):
@@ -66,7 +61,7 @@ def read_formats(path: Path | None = None) -> dict[str, list[dict]]:
             raise FormatsError(f"{where}: account must be a key in accounts.toml")
         matches.append({"account_ends": ends, "account": entry["account"]})
     stores = [receipts.check_receipt_layout(entry, f"{path.name}, receipt layout {number}")
-              for number, entry in enumerate(raw.get("receipt", []), start=1)]
+              for number, entry in enumerate(config.table_list(raw, "receipt", path.name, FormatsError), start=1)]
     return {"csv": layouts, "ofx": matches, "receipt": stores}
 
 

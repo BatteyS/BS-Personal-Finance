@@ -5,8 +5,8 @@
 Phone access kept the page running under a LaunchAgent and pointed the Mac's Tailscale address at it.
 Where either is still there, this removes them: the Tailscale address (when it forwards to the
 page's own port, or to a port nothing listens on), the old service worker, the LaunchAgent's file,
-and last the LaunchAgent itself, which stops its page. Where neither is there it does nothing and prints nothing. The launchers and
-install.sh run it as a copy updates (launch.sh, install.sh), so it also runs on its own.
+and last the LaunchAgent itself, which stops its page. Where neither is there it does nothing and prints nothing. launch.sh and
+install.sh run it as a copy updates, so it also runs on its own.
 
 data/phone.json is left alone: nothing reads it now, but export_public.py keeps checking an export
 for what it holds, and it can be deleted by hand.

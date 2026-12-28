@@ -53,6 +53,38 @@ DEBT_KINDS = {"credit", "loan"}  # what is owed: their balances are negative
 CAP_KEYS = {"401k", "roth", "hsa"}
 
 
+# The headers that take two brackets, a table for each, in the data folder's files.
+SINGLE_BRACKETS = re.compile(r"(?m)^[ \t]*\[[ \t]*(account|transfer|csv|ofx|receipt|line|adjustment|class)[ \t]*\][ \t]*(?:#.*)?\r?$")
+
+
+def two_brackets(kind: str) -> str:
+    """How to write the header of one of a file's lists of tables."""
+    return f"write each {kind} under its own [[{kind}]] header, with two brackets on each side"
+
+
+def load_toml(path: Path, error: type[Exception]) -> dict:
+    """A TOML file of yours, read as UTF-8 with or without the byte-order mark Windows editors add.
+    Raises `error`, naming the file and what is wrong with it, when it can't be read. TOML's own
+    words for single brackets, such as "Cannot declare ('account',) twice", get the remedy added."""
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+        return tomllib.loads(text)
+    except UnicodeDecodeError:
+        raise error(f"{path.name} isn't saved as UTF-8 text: save it again with the encoding UTF-8") from None
+    except tomllib.TOMLDecodeError as problem:
+        single = SINGLE_BRACKETS.search(text)
+        raise error(f"{path.name} isn't valid TOML: {problem}" + (f"; {two_brackets(single[1])}" if single else "")) from None
+
+
+def table_list(raw: dict, kind: str, name: str, error: type[Exception]) -> list[dict]:
+    """The [[kind]] tables of a file read by load_toml, [] when it has none. Raises `error`, saying
+    how to write the header, for single brackets or a plain value."""
+    tables = raw.get(kind, [])
+    if not isinstance(tables, list) or not all(isinstance(table, dict) for table in tables):
+        raise error(f"{name}: {two_brackets(kind)}")
+    return tables
+
+
 class AccountsError(Exception):
     """accounts.toml can't be used. The message names the problem."""
 
@@ -63,14 +95,14 @@ def read_accounts(path: Path) -> dict:
     contributions_per_year and net_worth_start (a date, or None), in the shapes the rest of the code reads. Raises AccountsError
     naming the first problem, such as two accounts sharing a label or name, which would tie on
     every row that matches it."""
-    try:
-        with path.open("rb") as file:
-            raw = tomllib.load(file)
-    except tomllib.TOMLDecodeError as error:
-        raise AccountsError(f"{path.name} isn't valid TOML: {error}") from None
+    raw = load_toml(path, AccountsError)
+    for section in ("planned", "contributions_per_year"):
+        if not isinstance(raw.get(section, {}), dict):
+            raise AccountsError(f"{path.name}: write {section} as one [{section}] table, "
+                                "with its values on the lines under that header")
     accounts: dict[str, dict] = {}
     labels: dict[str, str] = {}  # each fidelity_label and fidelity_name, uppercased with spaces collapsed: its account
-    for number, entry in enumerate(raw.get("account", []), start=1):
+    for number, entry in enumerate(table_list(raw, "account", path.name, AccountsError), start=1):
         key = entry.get("key", "")
         where = f"{path.name}, account {number} ({key or 'no key'})"
         if not key or key in accounts:
@@ -102,7 +134,7 @@ def read_accounts(path: Path) -> dict:
     if not accounts:
         raise AccountsError(f"{path.name} lists no [[account]]")
     pairs = []
-    for number, entry in enumerate(raw.get("transfer", []), start=1):
+    for number, entry in enumerate(table_list(raw, "transfer", path.name, AccountsError), start=1):
         pair, hints = entry.get("accounts", []), entry.get("hints", {})
         if len(pair) != 2 or pair[0] == pair[1] or any(key not in accounts for key in pair):
             raise AccountsError(f"{path.name}, transfer {number}: accounts must name two different accounts above")
@@ -206,11 +238,7 @@ def read_categories(path: Path) -> dict[str, list[str]]:
     rules.csv's are. Raises CategoriesError naming the first problem."""
     if not path.exists():
         return {kind: [] for kind in CATEGORY_KINDS}
-    try:
-        with path.open("rb") as file:
-            raw = tomllib.load(file)
-    except tomllib.TOMLDecodeError as error:
-        raise CategoriesError(f"{path.name} isn't valid TOML: {error}") from None
+    raw = load_toml(path, CategoriesError)
     taken = set(BUILT_IN_SPENDING) | set(OTHER_CATEGORIES) | RESERVED_CATEGORIES
     yours: dict[str, list[str]] = {}
     for kind in CATEGORY_KINDS:
@@ -222,7 +250,7 @@ def read_categories(path: Path) -> dict[str, list[str]]:
             if not CATEGORY_NAME.match(name) or len(name) > 30:
                 raise CategoriesError(f"{path.name}: {name!r} can't be a category name: up to 30 letters, digits, "
                                       "spaces and & ' -, starting with a letter" + (
-                                          f" (a slash makes a subcategory: add it under [sub] instead)" if SUB in name else ""))
+                                          " (a slash makes a subcategory: add it under [sub] instead)" if SUB in name else ""))
             if name in taken:
                 raise CategoriesError(f"{path.name}: {name!r} is already a category")
             taken.add(name)
@@ -237,11 +265,7 @@ def read_source_categories(path: Path) -> dict[str, dict[str, str]]:
     must be a category a rule can name. Raises CategoriesError naming the first problem."""
     if not path.exists():
         return {}
-    try:
-        with path.open("rb") as file:
-            raw = tomllib.load(file).get("source_categories", {})
-    except tomllib.TOMLDecodeError as error:
-        raise CategoriesError(f"{path.name} isn't valid TOML: {error}") from None
+    raw = load_toml(path, CategoriesError).get("source_categories", {})
     if not isinstance(raw, dict):
         raise CategoriesError(f"{path.name}: source_categories must be tables, like [source_categories.amex]")
     yours = read_categories(path)
@@ -268,11 +292,7 @@ def read_subcategories(path: Path, yours: dict[str, list[str]] | None = None) ->
     CategoriesError naming the first problem."""
     if not path.exists():
         return {}
-    try:
-        with path.open("rb") as file:
-            raw = tomllib.load(file).get("sub", {})
-    except tomllib.TOMLDecodeError as error:
-        raise CategoriesError(f"{path.name} isn't valid TOML: {error}") from None
+    raw = load_toml(path, CategoriesError).get("sub", {})
     if not isinstance(raw, dict):
         raise CategoriesError(f"{path.name}: sub must be a table, like [sub] then utilities = [\"electric\"]")
     spending, income = with_yours(yours if yours is not None else read_categories(path))

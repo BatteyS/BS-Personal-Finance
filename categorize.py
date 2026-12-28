@@ -1,4 +1,4 @@
-"""Recompute every transaction's category and transfer_id, in three passes.
+"""Recompute every transaction's category and transfer_id, in five passes.
 
     uv run categorize.py                              # recategorize every row
     uv run categorize.py --report                     # then list uncategorized merchants
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import re
 import shutil
 import sqlite3
@@ -30,7 +31,6 @@ import db
 from load import normalize
 
 RULES_EXAMPLE = Path(__file__).resolve().parent / "rules.example.csv"
-INVESTMENT_KINDS = {"brokerage", "retirement", "hsa"}
 # A transfer between two of these is a rollover, never a contribution.
 ROLLOVER_KINDS = {"retirement", "hsa"}
 
@@ -41,6 +41,14 @@ class RulesError(Exception):
 
 # The columns rules.csv may have beyond pattern, category and match: conditions a row must meet.
 CONDITIONS = ["account", "min", "max"]
+
+
+def read_text(path: Path, error: type[Exception]) -> io.StringIO:
+    """A CSV file of yours as text for the csv module. Raises `error` when it isn't UTF-8."""
+    try:
+        return io.StringIO(path.read_bytes().decode("utf-8-sig"), newline="")
+    except UnicodeDecodeError:
+        raise error(f"{path.name} isn't saved as UTF-8 (in Excel, save it as CSV UTF-8)") from None
 
 
 def condition_amount(text: str | None, where: str, name: str) -> float | None:
@@ -58,12 +66,12 @@ def condition_amount(text: str | None, where: str, name: str) -> float | None:
 
 
 def read_rules(path: Path) -> list[dict]:
-    """The rules in file order. Raises RulesError on a line with an empty pattern, an unknown
-    category or match type, a regex that doesn't compile, an account that isn't one of yours, or a
-    min or max that isn't an amount (or a min above the max). account, min and max are optional
-    columns; a rule applies only where each one it fills in holds."""
+    """The rules in file order. Raises RulesError on a file that isn't UTF-8 and on a line with an
+    empty pattern, an unknown category or match type, a regex that doesn't compile, an account that
+    isn't one of yours, or a min or max that isn't an amount (or a min above the max). account, min
+    and max are optional columns; a rule applies only where each one it fills in holds."""
     rules = []
-    with path.open(newline="", encoding="utf-8-sig") as file:
+    with read_text(path, RulesError) as file:
         reader = csv.DictReader(file)
         if not {"pattern", "category", "match"} <= set(reader.fieldnames or []):
             raise RulesError(f"{path.name}: the first line must name the columns pattern, category, match")
@@ -131,7 +139,7 @@ def suggested_pattern(descriptions: list[str]) -> str:
     """A contains pattern that every one of a merchant's descriptions matches: their shared leading
     words, stopping at the first later word with a digit in it (a store or phone number).
     "COSTCO WHSE #0123 CHICAGO IL" becomes "COSTCO WHSE"; "7-ELEVEN 00036 CHICAGO IL" becomes "7-ELEVEN".
-    """
+    With no shared words to go on, it is the first description, which may match that one alone."""
     shared: list[str] = []
     for words in zip(*(normalize(description).split() for description in descriptions)):
         if len(set(words)) > 1 or (shared and re.search(r"\d", words[0])):
@@ -141,16 +149,19 @@ def suggested_pattern(descriptions: list[str]) -> str:
         shared.pop()  # a trailing "-" or "#" says nothing
     if shared:
         return " ".join(shared)
-    # No leading word in common. Each merchant-key word is a piece of every description, so the
-    # longest one still matches them all.
-    return max(merchant_key(descriptions[0]).split() or [normalize(descriptions[0])], key=len)
+    # No leading word in common. The longest merchant-key word is a piece of every description, unless
+    # digits sat inside it.
+    longest = max(merchant_key(descriptions[0]).split(), key=len, default="")
+    if longest and all(longest in normalize(description) for description in descriptions):
+        return longest
+    return normalize(descriptions[0])
 
 
 def takes_pass_1(row: dict) -> bool:
     """Whether a row goes through pass 1: rows on investment accounts, and every Fidelity row,
     since Fidelity's cash accounts also sweep into a money market that pays dividends."""
     account = config.ACCOUNTS.get(row["account"], {})
-    return account.get("kind") in INVESTMENT_KINDS or account.get("institution") == "fidelity"
+    return account.get("kind") in config.INVESTMENT_KINDS or account.get("institution") == "fidelity"
 
 
 def mentions(text: str, pattern: str) -> bool:
@@ -182,7 +193,7 @@ def days_apart(first: dict, second: dict) -> int:
 
 
 def kind_of(row: dict) -> str:
-    """The kind of the account a row is on: cash, brokerage, retirement, hsa or credit."""
+    """The kind of the account a row is on: cash, brokerage, retirement, hsa, credit or loan."""
     return config.ACCOUNTS.get(row["account"], {}).get("kind", "")
 
 
@@ -251,7 +262,7 @@ def read_splits(path: Path | None = None) -> dict[str, list[dict]]:
     if not path.exists():
         return {}
     splits: dict[str, list[dict]] = {}
-    with path.open(newline="", encoding="utf-8-sig") as file:
+    with read_text(path, SplitsError) as file:
         reader = csv.DictReader(file)
         if not set(SPLIT_COLUMNS[:4]) <= set(reader.fieldnames or []):
             raise SplitsError(f"{path.name}: the first line must name the columns {', '.join(SPLIT_COLUMNS)}")
@@ -394,9 +405,9 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
     receipt_rows: list[tuple] = []
     item_rows: list[tuple] = []
 
-    def item_row(receipt_id: str, number: int, line: dict, subtotal: int, sign: int, category: str, ruled: bool) -> tuple:
+    def item_row(receipt_id: str, number: int, line: dict, subtotal: int, category: str, ruled: bool) -> tuple:
         return (receipt_id, number, line["name"], line["quantity"] or 1, round(subtotal / 100, 2),
-                round(sign * line["cents"] / 100, 2), category, config.parent(category), line["memo"], int(ruled))
+                round(-line["cents"] / 100, 2), category, config.parent(category), line["memo"], int(ruled))
 
     # Typed receipts first: they take a row before an imported one can.
     taken = set(usable_splits)
@@ -430,7 +441,6 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
                     f"{receipts.format_cents(cents_of(row['amount']))}", row)
             continue
         taken.add(row_id)
-        sign = -1 if row["amount"] < 0 else 1
         typed_items = [entry for entry in saved if entry["kind"] == "item"]
         attachment = next((entry["attachment"] for entry in saved if entry["attachment"]
                            and receipts.safe_attachment_name(entry["attachment"])), "")
@@ -446,7 +456,7 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
                             "any more, so it took the row's", row)
                 category, ruled = receipts.item_category({"name": line["name"], "cents": line["cents"],
                                                           "account": row["account"]}, item_rules, fallback(row_id))
-            item_rows.append(item_row(receipt_id, number, line, entry["cents"], sign, category, ruled))
+            item_rows.append(item_row(receipt_id, number, line, entry["cents"], category, ruled))
 
     # Imported receipt files.
     try:
@@ -455,9 +465,11 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
         layouts = []
         problem("file", config.FORMATS_PATH.name, str(error))
     per_file: list[list[dict]] = []
+    orders: list[set[tuple[str, str]]] = []  # each file's orders, cancelled ones included
     for path, source, layout in receipts.receipt_files(config.EXPORTS_DIR, layouts):
         try:
-            groups = receipts.charge_groups(receipts.read_receipt_file(path, layout), source)
+            items = receipts.read_receipt_file(path, layout)
+            groups = receipts.charge_groups(items, source)
         except receipts.ReceiptError as error:
             problem("file", path.name, str(error))
             continue
@@ -467,7 +479,8 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
         for group in groups:
             group["file"] = path.name
         per_file.append(groups)
-    groups = receipts.dedupe_groups(per_file)
+        orders.append({(source, item["order_id"]) for item in items})
+    groups = receipts.dedupe_groups(per_file, orders)
     hints = {receipts.AMAZON_SOURCE: receipts.AMAZON_HINTS, **{layout["name"]: (layout["hint"],) for layout in layouts}}
     used: set[str] = set()
     for source in sorted({group["source"] for group in groups}, key=lambda name: (name != receipts.AMAZON_SOURCE, name)):
@@ -498,7 +511,7 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
             for number, line in enumerate(lines, start=1):
                 category, ruled = receipts.item_category(
                     {"name": line["name"], "cents": line["cents"], "account": row["account"]}, item_rules, fallback(row_id))
-                item_rows.append(item_row(key, number, line, line["item"]["subtotal"], -1, category, ruled))
+                item_rows.append(item_row(key, number, line, line["item"]["subtotal"], category, ruled))
         for key in unmatched:
             if key in found.groups:
                 record(key, None, False)

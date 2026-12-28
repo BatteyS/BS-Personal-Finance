@@ -16,6 +16,7 @@ from __future__ import annotations
 import html
 import math
 import re
+from datetime import date
 
 STATEMENT = re.compile(r"<(STMTRS|CCSTMTRS|INVSTMTRS)>(.*?)</\1>", re.S | re.I)
 TRANSACTION = re.compile(r"<STMTTRN>(.*?)</STMTTRN>", re.S | re.I)
@@ -26,6 +27,7 @@ POSITION = re.compile(r"<INVPOS>(.*?)</INVPOS>", re.S | re.I)
 BALANCE = re.compile(r"<INVBAL>(.*?)</INVBAL>", re.S | re.I)
 SECURITY = re.compile(r"<SECINFO>(.*?)</SECINFO>", re.S | re.I)
 SECURITY_ID = re.compile(r"<SECID>.*?<UNIQUEID>\s*([^<\r\n]+)", re.S | re.I)
+WHOLE_THOUSANDS = re.compile(r"[-+]?[1-9]\d{0,2},\d{3}")  # "-1,234": its comma is no decimal point, since cents are two digits
 
 
 class OfxError(ValueError):
@@ -49,7 +51,10 @@ def ofx_date(text: str) -> str | None:
     digits = text[:8]
     if len(digits) != 8 or not digits.isdigit():
         return None
-    return f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
+    try:
+        return date(int(digits[:4]), int(digits[4:6]), int(digits[6:])).isoformat()
+    except ValueError:  # "20260231", "00000000"
+        return None
 
 
 def ofx_number(text: str) -> float | None:
@@ -73,7 +78,7 @@ def is_unusable_number(text: str) -> bool:
 
 def ofx_amount(text: str) -> float | None:
     """A TRNAMT or MKTVAL, rounded to cents."""
-    number = ofx_number(text)
+    number = ofx_number(text.replace(",", "") if WHOLE_THOUSANDS.fullmatch(text.strip()) else text)
     return None if number is None else round(number, 2) + 0.0
 
 
@@ -83,7 +88,8 @@ def securities(text: str) -> dict[str, dict]:
     for block in SECURITY.findall(text):
         unique_id = SECURITY_ID.search(block)
         if unique_id:
-            found[unique_id.group(1).strip()] = {"ticker": field(block, "TICKER"), "name": field(block, "SECNAME")}
+            found[unique_id.group(1).strip()] = {"ticker": html.unescape(field(block, "TICKER")),
+                                                 "name": html.unescape(field(block, "SECNAME"))}
     return found
 
 

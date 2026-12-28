@@ -17,16 +17,22 @@ Before anything is written, every file that would be shared is checked for:
 
   * email addresses, apart from example.com ones and GitHub's noreply ones;
   * US phone numbers, apart from 555 ones;
+  * home-network addresses: the private IPv4 and IPv6 ranges, and the ones Tailscale gives out;
   * your name and email as git knows them;
   * your own accounts' names and Fidelity labels and names, from data/accounts.toml and from the
     private tests/accounts.samples.toml, apart from ones the example files use too and Fidelity's
     own names for its kinds of account (FIDELITY_STOCK_NAMES);
-  * your salary and the typed amounts in data/budget.toml, from $1,000 up;
+  * your salary, the other amounts you typed under [income] and [hsa], and those of your lines and
+    adjustments, in data/budget.toml, from $1,000 up. Left out: the [tax] figures, which are the
+    law's, and under [income] and [hsa] an IRS limit (config.CAPS) or a whole thousand up to
+    $10,000, which any code holds;
+  * your server's address, from data/server.url, and the domain it is in;
   * this Mac's tailnet address and names, from data/phone.json, if the data folder still has one
     from phone access (removed 18 Dec 2026), so an old one can never ship.
 
 Those data files are read in two places: the main checkout's data folder, also from a worktree and
 whatever FINANCE_DATA_DIR says, and the folder FINANCE_DATA_DIR names when that is another one.
+With no server.url the check says that it looked for no server's address, and goes on.
 When neither has accounts.toml or budget.toml, as in CI or a fresh copy of the public repo, the
 check still passes (there is nothing personal there to read) but says what it didn't look for. An
 export stops then and writes nothing.
@@ -39,12 +45,13 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import ipaddress
 import json
 import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import config
 import updates
@@ -79,6 +86,7 @@ FIDELITY_STOCK_NAMES = {
 }
 SAMPLE_ACCOUNTS = ROOT / "tests" / "accounts.samples.toml"
 PHONE = config.DATA_DIR / "phone.json"
+SERVER = config.DATA_DIR / "server.url"
 
 # A line that may name a person: the copyright holder.
 ALLOWED_LINES = {"LICENSE": re.compile(r"^Copyright \(c\) ")}
@@ -90,6 +98,11 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 SAFE_EMAIL = re.compile(r"@example\.(com|org|net)$|^git@github\.com$|@users\.noreply\.github\.com$|"
                         r"^noreply@anthropic\.com$|@\dx\.png$", re.I)
 PHONE_NUMBER = re.compile(r"(?<![\d.])\(?(\d{3})\)?[ .-](\d{3})[ .-]\d{4}(?![\d.])")
+# An address on a home network: 10.*, 172.16-31.*, 192.168.*, Tailscale's 100.64-127.*, and IPv6's fc and fd.
+OCTET = r"\.(?:25[0-5]|2[0-4]\d|1\d\d|\d\d?)"
+HOME_ADDRESS = re.compile(
+    rf"(?<![A-Za-z0-9.])(?:10{OCTET}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
+    rf"{OCTET}{OCTET}(?![A-Za-z0-9]|\.\d)|(?<![\w:])f[cd][0-9a-f]{{2}}(?::[0-9a-f]{{0,4}}){{2,7}}(?!\w)", re.I)
 
 
 def is_engine(path: str) -> bool:
@@ -125,8 +138,7 @@ def account_terms(path: Path) -> list[str]:
     """Account names, Fidelity labels and the Fidelity names the page learned, in one accounts file."""
     if not path.exists():
         return []
-    with path.open("rb") as file:
-        raw = tomllib.load(file)
+    raw = config.load_toml(path, ValueError)
     return [str(text) for entry in raw.get("account", [])
             for text in [entry.get("name"), entry.get("fidelity_label"), *entry.get("fidelity_names", [])] if text]
 
@@ -149,6 +161,50 @@ def data_files(path: Path, main: Path) -> list[Path]:
     """Where one personal file is: `path` (in the folder FINANCE_DATA_DIR names, else this checkout's
     data/) and the file of that name in `main`, whichever exist, each once."""
     return list({found.resolve(): found for found in (main / path.name, path) if found.exists()}.values())
+
+
+ROUND_FIGURES = range(1_000, 10_001, 1_000)  # in any code: the Dockerfile's user is 1000
+
+
+def budget_amounts(plan: dict) -> list[float]:
+    """Every amount in a budget that says something about its owner, whatever its size."""
+    typed = [value for section in ("income", "hsa") for key, value in plan.get(section, {}).items()
+             if (section, key) != ("income", "salary")]
+    limits = {limit for caps in config.CAPS.values() for limit in caps.values()}
+    amounts = [plan.get("income", {}).get("salary", 0)]
+    amounts += [value for value in typed if is_amount(value) and value not in limits and value not in ROUND_FIGURES]
+    amounts += [line.get("monthly", 0) for line in plan.get("line", [])]
+    amounts += [adjustment.get(key, 0) for adjustment in plan.get("adjustment", []) for key in ("set", "add")]
+    return [abs(amount) for amount in amounts if is_amount(amount)]
+
+
+def is_amount(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def server_terms(text: str) -> list[str]:
+    """What gives a server away, from server.url's text: its name or address, and the domain that name
+    is in when it is a home's own (home.example.com, not example.com, which a site of yours may use)."""
+    address = next(iter(text.split()), "")
+    try:
+        host = urlsplit(address if "//" in address else f"//{address}").hostname or ""
+    except ValueError:  # not an address at all: look for it as it stands
+        return [address]
+    host = host.rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return [host]
+    except ValueError:
+        pass
+    if "." not in host:
+        return [f"//{host}"] if host else []  # a bare name, such as "server", is a word too
+    domain = host.partition(".")[2]
+    return [host, domain] if domain.count(".") >= 2 else [host]
+
+
+def no_server_note() -> str:
+    """What to add to a pass when there was no server.url to read."""
+    return "" if data_files(SERVER, main_data()) else " No server.url in the data folder, so no server's address was looked for."
 
 
 def unchecked() -> list[str]:
@@ -185,15 +241,11 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
             if upper(term) not in generic and len(term) >= 4:
                 found.append((f"an account in {source.name}", term))
     for budget in data_files(config.BUDGET_PATH, main):
-        with budget.open("rb") as file:
-            plan = tomllib.load(file)
-        amounts = [plan.get("income", {}).get("salary", 0)]
-        amounts += [line.get("monthly", 0) for line in plan.get("line", [])]
-        amounts += [adjustment.get(key, 0) for adjustment in plan.get("adjustment", []) for key in ("set", "add")]
-        for amount in amounts:
-            if isinstance(amount, (int, float)) and not isinstance(amount, bool) and abs(amount) >= 1_000:
-                amount = abs(amount)
+        for amount in budget_amounts(config.load_toml(budget, ValueError)):
+            if amount >= 1_000:
                 found += [("an amount in your budget", form) for form in amount_patterns(amount)]
+    for server in data_files(SERVER, main):
+        found += [("your server's address", term) for term in server_terms(server.read_text("utf-8-sig", "replace"))]
     for phone in data_files(PHONE, main):
         access = json.loads(phone.read_text())
         host = str(access.get("host") or "")
@@ -231,6 +283,8 @@ def scan(texts: dict[str, str], terms: list[tuple[str, re.Pattern]]) -> list[str
             for match in PHONE_NUMBER.finditer(line):
                 if match.group(2) != "555":
                     hits.append(f"{path}:{number}: a phone number")
+            if HOME_ADDRESS.search(line):
+                hits.append(f"{path}:{number}: a home-network address")
             for label, pattern in terms:
                 if pattern.search(line):
                     hits.append(f"{path}:{number}: {label}")
@@ -242,11 +296,46 @@ def committed_texts(files: list[str], ref: str = "HEAD") -> dict[str, str]:
     return {path: git("show", f"{ref}:{path}") for path in files}
 
 
+def tracked_in(target: Path) -> list[str] | None:
+    """The files target's own git tracks: none for a missing or empty folder, and None for a place no
+    export may go, a file or a folder that holds something and isn't the top of a git clone."""
+    if not target.exists() or (target.is_dir() and not any(target.iterdir())):
+        return []
+    if not target.is_dir():
+        return None
+    # Naming the git folder keeps git from finding a repository further up instead.
+    listed = subprocess.run(["git", f"--git-dir={target / '.git'}", f"--work-tree={target}", "ls-files", "-z"], cwd=target,
+                            capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
+    return [path for path in listed.stdout.split("\0") if path] if listed.returncode == 0 else None
+
+
+def remove_stale(target: Path, stale: list[str]) -> None:
+    """Delete these files from target, and each folder that leaves empty. A file behind a linked
+    folder is somewhere else, so it stays."""
+    target = target.resolve()
+    for path in stale:
+        existing = target / path
+        if existing.parent.resolve() != existing.parent or not (existing.is_file() or existing.is_symlink()):
+            continue
+        existing.unlink()
+        for folder in existing.parents:
+            if folder == target or any(folder.iterdir()):
+                break
+            folder.rmdir()
+
+
 def export(target: Path, ref: str = "HEAD", label: str | None = None) -> int:
-    """Check, then write the engine files of a commit into target, removing files the export no
-    longer has. target's own .git and VERSION are left alone; with a label, VERSION is written."""
+    """Check, then write the engine files of a commit into target, a clone of the public repo or a
+    missing or empty folder, removing the files its git tracks that the export no longer has. What
+    git doesn't track there (a data folder, .venv), .git and VERSION are left alone; with a label,
+    VERSION is written."""
     if ref == "HEAD" and git("status", "--porcelain", "--untracked-files=no").strip():
         print("Commit or stash your changes first: an export is a commit, not what's on disk.", file=sys.stderr)
+        return 1
+    tracked = tracked_in(target)
+    if tracked is None:
+        print(f"Not exported: {target} is neither an empty folder nor the top of a git clone. Nothing there was changed.",
+              file=sys.stderr)
         return 1
     if missing := unchecked():
         print(f"Not exported. {unchecked_note(missing)}", file=sys.stderr)
@@ -259,14 +348,7 @@ def export(target: Path, ref: str = "HEAD", label: str | None = None) -> int:
         print("Not exported: these lines carry personal data.", *hits, sep="\n  ", file=sys.stderr)
         return 1
     target.mkdir(parents=True, exist_ok=True)
-    for existing in sorted(target.rglob("*"), reverse=True):
-        relative = existing.relative_to(target).as_posix()
-        if relative in (".git", VERSION_FILE) or relative.startswith(".git/"):
-            continue
-        if existing.is_file() and relative not in texts:
-            existing.unlink()
-        elif existing.is_dir() and not any(existing.iterdir()):
-            existing.rmdir()
+    remove_stale(target, [path for path in tracked if path not in texts and path != VERSION_FILE])
     for path in files:
         destination = target / path
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -277,7 +359,8 @@ def export(target: Path, ref: str = "HEAD", label: str | None = None) -> int:
         (target / VERSION_FILE).write_text(label + "\n")
     commit = git("rev-parse", "--short", ref).strip()
     named = f", labeled {label}" if label else ""
-    print(f"Exported {len(files)} files from {ref} ({commit}) to {target}{named}. Read the diff there, then commit and push.")
+    print(f"Exported {len(files)} files from {ref} ({commit}) to {target}{named}. Read the diff there, then commit and push."
+          f"{no_server_note()}")
     return 0
 
 
@@ -301,9 +384,9 @@ def main(argv: list[str] | None = None) -> int:
         if missing:
             # Still 0: CI and a public copy have no data folder by design, and must go on passing.
             print(f"{len(files)} files checked: no hits, but not everything was looked for.")
-            print(unchecked_note(missing))
+            print(f"{unchecked_note(missing)}{no_server_note()}")
         else:
-            print(f"{len(files)} files checked: nothing personal.")
+            print(f"{len(files)} files checked: nothing personal.{no_server_note()}")
         return 0
     if not args.target:
         parser.error("give a folder to export into, or --check")

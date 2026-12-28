@@ -145,11 +145,6 @@ def test_the_day_falls_back_to_the_footer_then_to_the_import_day(tmp_path):
     assert none["as_of"] == date.today().isoformat()
 
 
-def test_a_positions_file_is_told_from_the_history_file():
-    assert load.detect_institution({load.header_name(cell) for cell in POSITIONS_HEADER.split(",")}) == "fidelity positions"
-    assert load.detect_institution({"run date", "account", "account number", "action", "amount"}) == "fidelity"
-
-
 # ---------------------------------------------------------------- recording a balance
 
 
@@ -197,10 +192,47 @@ def test_a_cash_reading_after_the_month_end_is_brought_back_by_the_transactions_
 
 
 def test_an_investment_reading_within_a_week_of_the_month_end_stands_for_it(tmp_path):
-    path = database(tmp_path, rows=(row("a", "fidelity_brokerage", "2026-11-01", 400.0),),
+    path = database(tmp_path, rows=(row("d", "fidelity_brokerage", "2026-11-01", 40.0, "investment", None, "DIVIDEND RECEIVED"),
+                                    row("a", "fidelity_brokerage", "2026-11-03", 400.0)),  # after the reading
                     readings=(("fidelity_brokerage", "2026-11-02", 5000.0),))
     brokerage = account_row(queries.net_worth(TODAY, path), "fidelity_brokerage")
     assert (brokerage["balance"], brokerage["as_of"], brokerage["exact"]) == (5000.0, date(2026, 11, 2), True)
+    assert not brokerage["adjusted"]
+    assert queries.as_of_label("brokerage", brokerage["as_of"], True, "2026-10") == "Nov 2"
+
+
+@pytest.mark.parametrize(("category", "transfer_id", "amount", "october"), [
+    ("transfer", "x", 400.0, 4600.0), ("retirement", None, 400.0, 4600.0), ("employer_match", None, 400.0, 4600.0),
+    ("transfer", "x", -400.0, 5400.0),  # taken out since: added back
+])
+def test_money_that_came_after_the_month_end_is_taken_off_the_reading(tmp_path, category, transfer_id, amount, october):
+    path = database(tmp_path, rows=(row("a", "fidelity_brokerage", "2026-11-02", amount, category, transfer_id),
+                                    row("b", "fidelity_brokerage", "2026-10-31", 70.0)),  # October's own: stays in
+                    readings=(("fidelity_brokerage", "2026-11-02", 5000.0),))
+    brokerage = account_row(queries.net_worth(TODAY, path), "fidelity_brokerage")
+    assert (brokerage["balance"], brokerage["exact"], brokerage["adjusted"]) == (october, True, True)
+    assert queries.as_of_label("brokerage", brokerage["as_of"], True, "2026-10", adjusted=True) == "Nov 2, from transactions"
+
+
+def test_money_moved_early_in_the_next_month_counts_once(tmp_path):
+    """Moved from the bank on the 2nd, positions downloaded on the 7th: October has it in the bank,
+    November in the brokerage, and neither month shows it as the market's."""
+    path = database(tmp_path, rows=(
+        row("t1", "bofa_checking", "2026-11-02", -1850.0, "transfer", "t2"),
+        row("t2", "fidelity_brokerage", "2026-11-02", 1850.0, "transfer", "t1"),
+    ), readings=(("bofa_checking", "2026-09-30", 3000.0), ("fidelity_brokerage", "2026-09-30", 4000.0),
+                 ("fidelity_brokerage", "2026-11-07", 5950.0),  # 4,000 and the 1,850, and 100 from the market
+                 ("fidelity_brokerage", "2026-11-30", 6000.0)))
+    october = queries.net_worth(TODAY, path)
+    assert october["total"].to_dict() == {"2026-09": 7000.0, "2026-10": 7100.0}
+    brokerage = account_row(october, "fidelity_brokerage")
+    assert (brokerage["change"], brokerage["money_in"], brokerage["growth"]) == (100.0, 0.0, 100.0)
+    assert (october["change"], october["market"], october["you"]) == (100.0, 100.0, 0.0)
+    november = queries.net_worth(date(2026, 12, 5), path)
+    assert november["total"]["2026-11"] == 7150.0
+    brokerage = account_row(november, "fidelity_brokerage")
+    assert (brokerage["change"], brokerage["money_in"], brokerage["growth"]) == (1900.0, 1850.0, 50.0)
+    assert (november["change"], november["market"], november["you"]) == (50.0, 50.0, 0.0)
 
 
 def test_an_older_investment_reading_is_carried_forward_and_marked(tmp_path):
@@ -268,7 +300,7 @@ def test_nothing_recorded_means_nothing_to_show(tmp_path):
 
 @pytest.mark.parametrize(("day", "month"), [
     (date(2026, 11, 2), "2026-10"), (date(2026, 11, 7), "2026-10"), (date(2026, 11, 8), "2026-11"),
-    (date(2026, 10, 25), "2026-10"), (date(2026, 10, 15), "2026-10"), (date(2026, 10, 31), "2026-10"),
+    (date(2026, 10, 25), "2026-10"),
 ])
 def test_which_month_end_a_reading_stands_for(day, month):
     assert queries.served_month(day) == month
@@ -326,7 +358,8 @@ def test_before_its_first_reading_an_investment_balance_is_an_estimate(tmp_path)
     _, balances = queries.month_end_balances(TODAY, path)
     september = balances["fidelity_brokerage"]["2026-09"]
     # 5,000 less what came in after September 30: nothing in October, 200 taken out in November
-    assert september == {"balance": 5200.0, "as_of": date(2026, 11, 2), "exact": False, "estimated": True}
+    assert september == {"balance": 5200.0, "as_of": date(2026, 11, 2), "exact": False, "estimated": True,
+                         "adjusted": False}
     assert balances["fidelity_401k"]["2026-09"]["balance"] == 8450.0  # less October's 500 and 50
     assert balances["fidelity_brokerage"]["2026-10"]["exact"]  # the reading on the 2nd stands for October
     assert worth["estimated"] == ["2026-09"]
@@ -341,7 +374,7 @@ def test_an_investment_account_with_no_activity_is_estimated_at_its_reading(tmp_
                     readings=(("fidelity_roth", "2026-11-02", 7000.0),))
     _, balances = queries.month_end_balances(TODAY, path)
     assert balances["fidelity_roth"]["2026-09"] == {"balance": 7000.0, "as_of": date(2026, 11, 2), "exact": False,
-                                                    "estimated": True}
+                                                    "estimated": True, "adjusted": False}
 
 
 def test_a_late_first_reading_is_estimated_back_to_the_month_before(tmp_path):

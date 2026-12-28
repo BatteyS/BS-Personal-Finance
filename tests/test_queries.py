@@ -146,20 +146,19 @@ def test_brokerage_inflow_ignores_moves_between_the_two_brokerages(tmp_path):
         ("h2", "fidelity_household", "2026-10-06", 400.0, "TRANSFERRED FROM", "transfer", "h1"),
         ("d1", "fidelity_brokerage", "2026-10-30", 56.0, "DIVIDEND RECEIVED", "investment", None),
     )
-    assert queries.brokerage_inflow("2026-10", path) == 1000.0
+    assert queries.verdict("2026-10", path)["inflow"] == 1000.0
     total, by_month = queries.brokerage_year_to_date("2026-10", path)
     assert total == 1000.0 and len(by_month) == 10
 
 
-@pytest.mark.parametrize("source", ["fidelity_brokerage", "fidelity_household"])
-def test_a_roth_contribution_from_a_brokerage_fills_the_bar_and_leaves_inflow_alone(tmp_path, source):
+def test_a_roth_contribution_from_a_brokerage_fills_the_bar_and_leaves_inflow_alone(tmp_path):
     path = database(
         tmp_path,
         *to_brokerage(1000.0, "2026-10-05"),
-        ("x1", source, "2026-10-10", -600.0, "TRANSFERRED TO VS X1-1 (Cash)", "transfer", "x2"),
+        ("x1", "fidelity_brokerage", "2026-10-10", -600.0, "TRANSFERRED TO VS X1-1 (Cash)", "transfer", "x2"),
         ("x2", "fidelity_roth", "2026-10-10", 600.0, "CONTRIBUTION CURRENT YEAR (Cash)", "retirement", "x1"),
     )
-    assert queries.brokerage_inflow("2026-10", path) == 1000.0
+    assert queries.verdict("2026-10", path)["inflow"] == 1000.0
     assert queries.contributions("roth", "2026-10", path) == 600.0
 
 
@@ -169,7 +168,7 @@ def test_a_roth_contribution_from_cash_fills_the_bar(tmp_path):
         ("x1", "fidelity_cash", "2026-10-10", -600.0, "TRANSFERRED TO VS X1-1 (Cash)", "transfer", "x2"),
         ("x2", "fidelity_roth", "2026-10-10", 600.0, "CONTRIBUTION CURRENT YEAR (Cash)", "retirement", "x1"),
     )
-    assert (queries.contributions("roth", "2026-10", path), queries.brokerage_inflow("2026-10", path)) == (600.0, 0.0)
+    assert (queries.contributions("roth", "2026-10", path), queries.verdict("2026-10", path)["inflow"]) == (600.0, 0.0)
 
 
 def test_a_refund_reduces_its_category(tmp_path):
@@ -293,8 +292,8 @@ def test_uncategorized_rows_group_by_merchant(tmp_path):
 
 
 def test_money_formats():
-    assert [queries.money(v) for v in (1850.0, 0.0, -500.4)] == ["$1,850", "$0", "-$500"]
-    assert [queries.signed_money(v) for v in (1850.0, 0.0, -500.0)] == ["+$1,850", "$0", "-$500"]
+    assert [queries.money(v) for v in (1850.0, 0.0, -500.4, -0.4)] == ["$1,850", "$0", "-$500", "$0"]
+    assert [queries.signed_money(v) for v in (1850.0, 0.0, -500.0, 0.3, -0.3)] == ["+$1,850", "$0", "-$500", "$0", "$0"]
     assert queries.month_label("2026-10") == "October 2026"
 
 

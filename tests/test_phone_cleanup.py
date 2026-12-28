@@ -98,15 +98,14 @@ def test_other_paths_on_the_address_survive(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("serve", [
-    serving(proxy="http://192.168.1.5:8501"),            # forwarding to another machine
-    serving(proxy="https://example.com"),
+    serving(proxy="http://192.0.2.5:8501"),              # forwarding to another machine
     serving(funnel=True),                                # on the internet: not ours to change
     {"Web": {"other.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8501"}}}}},  # another name
     {},
 ])
 def test_tailscale_is_left_alone_unless_it_forwards_to_a_page_on_this_mac(monkeypatch, tmp_path, serve):
     mac = Mac(monkeypatch, tmp_path, serve=serve)
-    mac.run()
+    assert mac.run() == [phone_cleanup.DONE_AGENT_ONLY]  # the summary claims no address
     assert mac.log == ["launchctl bootout"] and not mac.loaded  # still removed, Tailscale untouched
 
 
@@ -188,11 +187,6 @@ def test_a_proxy_to_another_port_with_nothing_listening_is_turned_off(monkeypatc
     said = mac.run()
     assert mac.log == ["tailscale serve --https=443 off", "launchctl bootout"] and mac.serve == {}
     assert said == [phone_cleanup.DONE]
-
-
-def test_the_summary_claims_the_address_only_when_it_was_taken_down(monkeypatch, tmp_path):
-    mac = Mac(monkeypatch, tmp_path, serve={})  # nothing forwarded: nothing to take down
-    assert mac.run() == [phone_cleanup.DONE_AGENT_ONLY]
 
 
 def test_the_port_comes_from_the_agents_file_before_phone_json(monkeypatch, tmp_path):

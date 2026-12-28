@@ -8,16 +8,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_the_theme_comes_in_light_and_dark_with_the_colors_the_page_reads():
-    """The page follows the computer's setting, so both themes exist, and each holds the ink and
-    the gold that dashboard.py reads for what a theme can't style."""
-    with (ROOT / ".streamlit" / "config.toml").open("rb") as file:
-        theme = tomllib.load(file)["theme"]
-    for mode in ("light", "dark"):
-        assert theme[mode]["base"] == mode
-        assert all(theme[mode][option].startswith("#") for option in ("textColor", "primaryColor"))
-
-
 def test_the_charts_take_the_palette_from_each_theme():
     """The charts are drawn in placeholders Streamlit swaps for the theme's chart colors, so each
     mode needs all ten of both: categorical (the chart roles) and sequential (the ring's ramp)."""
@@ -166,18 +156,16 @@ def numbers(array) -> list[float]:
     return list(array)
 
 
-def test_the_ring_fades_fast_from_darkest_yellow_and_the_smallest_share_off_white(tmp_path, monkeypatch):
-    pie = this_month_page(tmp_path, monkeypatch)["pie"]["data"][0]
+def test_the_charts_use_their_palette_slots(tmp_path, monkeypatch):
+    charts = this_month_page(tmp_path, monkeypatch)
+    pie = charts["pie"]["data"][0]
     colors = dict(zip(pie["labels"], pie["marker"]["colors"]))
     # The ramp's ten steps are #000011 (darkest yellow) to #000020 (lightest off-white); each slice
     # down in size is two steps lighter, and from the sixth on they share the last.
     assert colors == {"Groceries": "#000011", "Dining": "#000013", "Travel": "#000015", "Gas": "#000017",
                       "Shopping": "#000019", "Health": "#000020", "Hobbies": "#000020"}
     assert pie["marker"]["line"] == {"color": "#000005", "width": 2}  # a gap of background between slices
-
-
-def test_brokerage_bars_are_gold_for_money_in_and_a_dimmed_gold_for_money_out(tmp_path, monkeypatch):
-    charts = this_month_page(tmp_path, monkeypatch)
+    # Brokerage bars are gold for money in and a dimmed gold for money out.
     inflow = charts["inflow"]["data"][0]
     assert inflow["type"] == "bar"
     by_month = dict(zip(inflow["x"], zip(numbers(inflow["y"]), inflow["marker"]["color"])))
@@ -197,6 +185,7 @@ def test_safari_gets_the_app_icon_at_an_address_of_its_own(tmp_path, monkeypatch
     browser holding Streamlit's logo fetches the new one, and a changed icon gets a new address."""
     import icon
 
+    monkeypatch.setattr(icon, "draw", lambda size, square=False: b"icon %d %d" % (size, square))  # test_icon.py draws
     (tmp_path / "favicon.png").write_bytes(b"streamlit's logo")
     (tmp_path / "index.html").write_text(STREAMLIT_PAGE, encoding="utf-8")
     assert icon.install_favicon(tmp_path)
@@ -220,6 +209,7 @@ def test_safari_favorites_find_the_home_screen_icon_in_streamlits_page(tmp_path,
     installed."""
     import icon
 
+    monkeypatch.setattr(icon, "draw", lambda size, square=False: b"icon %d %d" % (size, square))  # test_icon.py draws
     (tmp_path / "favicon.png").write_bytes(b"streamlit's logo")
     (tmp_path / "index.html").write_text(STREAMLIT_PAGE, encoding="utf-8")
     assert icon.install_favicon(tmp_path)
@@ -278,42 +268,31 @@ def test_every_launcher_puts_the_icon_in_the_tab_before_the_page_starts():
     assert re.search(r"RUN .*icon\.py .*--favicon", (ROOT / "Dockerfile").read_text(encoding="utf-8"))
 
 
-def test_a_click_on_the_monogram_opens_seanbattey_com(tmp_path, monkeypatch):
-    """The SB monogram in the top-left corner links to the site. AppTest doesn't keep the logo, so
-    the test watches st.logo itself, lets Streamlit check the link, and stops the page there."""
+def test_the_monogram_opens_the_site_in_the_same_tab_and_carries_no_phone_address(tmp_path, monkeypatch):
+    """The SB monogram in the top-left corner links to the site. seanbattey.com no longer reads
+    "#phone=" links, so the monogram only opens the site in this tab, and keeps Streamlit's
+    rel="noreferrer". AppTest doesn't keep the logo, so the test watches st.logo itself."""
     import streamlit
+    import streamlit.components.v1 as components
     from streamlit.testing.v1 import AppTest
 
+    added = []
     logos = []
     streamlit_logo = streamlit.logo
 
     def logo(image, **options):
         logos.append(options)
         streamlit_logo(image, **options)  # raises on a link Streamlit won't take
-        streamlit.stop()  # the rest of the page isn't this test's
-
-    monkeypatch.setattr(streamlit, "logo", logo)
-    page = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception
-    assert [options.get("link") for options in logos] == ["https://seanbattey.com"]
-
-
-def test_the_monogram_opens_the_site_in_the_same_tab_and_carries_no_phone_address(tmp_path, monkeypatch):
-    """seanbattey.com no longer reads "#phone=" links, so the monogram only opens the site in this
-    tab, and keeps Streamlit's rel="noreferrer"."""
-    import streamlit
-    import streamlit.components.v1 as components
-    from streamlit.testing.v1 import AppTest
-
-    added = []
 
     def html(source, **options):
         added.append(source)
         streamlit.stop()  # the rest of the page isn't this test's
 
+    monkeypatch.setattr(streamlit, "logo", logo)
     monkeypatch.setattr(components, "html", html)
     page = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60).run()
     assert not page.exception
+    assert [options.get("link") for options in logos] == ["https://seanbattey.com"]
     [script] = added
     handler = script[script.index("page.logoInThisTab = "):script.index("page.addEventListener")]
     assert 'link.target = "_self"' in handler

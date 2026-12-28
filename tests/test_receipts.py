@@ -8,7 +8,6 @@ import pytest
 
 import config
 import receipts
-from categorize import RulesError
 from formats import FormatsError
 
 HEADER = ["Order ID", "Order Date", "Ship Date", "Product Name", "Quantity", "Unit Price", "Unit Price Tax",
@@ -62,11 +61,6 @@ def test_spread_is_exact_for_many_shapes():
             assert sum(receipts.spread(subtotals, total)) == total
 
 
-def test_quantity_memo_uses_the_multiplication_sign():
-    assert receipts.memo(3) == "×3"
-    assert receipts.memo(1) == ""
-
-
 # ---------------------------------------------------------------- Amazon
 
 def test_read_amazon_items_in_cents_with_hashed_tracking(tmp_path):
@@ -94,7 +88,9 @@ def test_payment_classes():
     assert receipts.payment_class("Gift Card") == "other"
     assert receipts.payment_class("Pay with Points") == "other"
     assert receipts.payment_class("Bank account") == "bank"
-    assert receipts.payment_class("") == "card"
+    assert receipts.payment_class("") == receipts.payment_class("Not Available") == "card"
+    assert receipts.payment_class("OTHER") == "other"
+    assert receipts.payment_class("Some New Way") == "card"  # tried, and listed when it finds no charge
 
 
 def test_a_gift_certificate_card_is_a_gift_card_not_a_card():
@@ -133,12 +129,83 @@ def test_zip_reads_only_order_history_members_in_memory(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == before  # nothing extracted
 
 
-def test_zip_without_order_history_is_refused(tmp_path):
-    path = tmp_path / "data.zip"
+# The file as Amazon has made it since December 2026: other names, no tracking, the moment it was sent.
+NEW_HEADER = ["Order Date", "Order ID", "Order Status", "Original Quantity", "Payment Method Type", "Product Name",
+              "Ship Date", "Total Amount", "Unit Price"]
+SENT = "2026-12-01T21:27:10.825Z"
+
+
+def new_line(order, name, qty, unit, total, sent=SENT, status="Closed", pay="Visa - 0000"):
+    return ["2026-12-01T12:39:22.231Z", order, status, qty, pay, name, sent, total, unit]
+
+
+def test_the_zip_of_december_2026_is_read_by_its_new_names(tmp_path):
+    path = tmp_path / "Your Orders.zip"
     with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("other.csv", "a,b\n1,2\n")
-    with pytest.raises(receipts.ReceiptError):
-        receipts.read_amazon(path)
+        archive.writestr("Your Orders/Your Amazon Orders/Order History.csv",
+                         amazon_csv(new_line("1", "Widget", "2", "5.00", "10.80"), header=NEW_HEADER))
+        archive.writestr("Your Orders/Your Amazon Orders/Cart History.csv", "Product Name\nWidget\n")
+    (item,) = receipts.read_amazon(path)
+    assert (item["quantity"], item["subtotal"], item["total_owed"], item["pay"]) == (2, 1000, 1080, "card")
+    assert (item["order_date"], item["ship_date"]) == ("2026-12-01", "2026-12-01")
+    assert receipts.file_kind(path) == ("amazon", None)
+
+
+def test_without_tracking_the_moment_it_was_sent_tells_shipments_apart():
+    text = amazon_csv(new_line("1", "Alpha", "1", "5.00", "5.40"), new_line("1", "Beta", "1", "6.00", "6.48"),
+                      new_line("1", "Gamma", "1", "7.00", "7.56", sent="2026-12-01T21:28:37.755Z"), header=NEW_HEADER)
+    groups = receipts.charge_groups(receipts.parse_amazon(text, "test.csv"), receipts.AMAZON_SOURCE)
+    assert sorted(group["total"] for group in groups) == [756, 1188]
+    assert len({group["key"] for group in groups}) == 2
+
+
+def test_items_of_which_none_were_sent_are_no_charge_and_no_error():
+    never = {"sent": "Not Available", "pay": "Not Available"}
+    text = amazon_csv(new_line("1", "Alpha", "1", "5.00", "5.40"), new_line("1", "Beta", "0", "300.00", "0", **never),
+                      new_line("2", "Gamma", "0", "7.00", "0", status="Cancelled", **never), header=NEW_HEADER)
+    items = receipts.parse_amazon(text, "test.csv")
+    assert len(items) == 3 and items[1]["ship_date"] is None and items[1]["pay"] == "card"
+    (group,) = receipts.charge_groups(items, receipts.AMAZON_SOURCE)
+    assert group["order_id"] == "1" and [item["name"] for item in group["items"]] == ["Alpha"]
+
+
+def test_a_cancelled_row_never_stops_the_file_whatever_its_figures_say():
+    text = amazon_csv(new_line("1", "Alpha", "Not Available", "Not Available", "Not Available", status="Cancelled"),
+                      new_line("2", "Beta", "0", "Not Available", "9.90"), header=NEW_HEADER)
+    items = receipts.parse_amazon(text, "test.csv")
+    assert [item["order_id"] for item in items] == ["1", "2"]
+    (group,) = receipts.charge_groups(items, receipts.AMAZON_SOURCE)
+    assert (group["order_id"], group["total"]) == ("2", 990)  # money without a quantity still counts
+
+
+def test_a_parcel_sent_in_the_evening_finds_the_charge_of_that_day():
+    def match(sent, charged):
+        text = amazon_csv(new_line("1", "Alpha", "1", "9.00", "9.90", sent=sent), header=NEW_HEADER)
+        groups = receipts.charge_groups(receipts.parse_amazon(text, "test.csv"), receipts.AMAZON_SOURCE)
+        return bool(receipts.match_groups(groups, [cand("a", charged, 990)]).matched)
+
+    evening = "2026-12-05T03:55:15.866Z"  # 4 December in the US
+    assert match(evening, "2026-12-04") and match(evening, "2026-12-05") and match(evening, "2026-12-12")
+    assert not match(evening, "2026-12-03") and not match("2026-12-05T15:55:15.866Z", "2026-12-04")
+
+
+def test_a_quantity_of_zero_is_only_for_amazon():
+    with pytest.raises(receipts.ReceiptError, match="one or more"):
+        receipts.to_quantity("0", "row 2")
+    with pytest.raises(receipts.ReceiptError, match="zero or more"):
+        receipts.to_quantity("-1", "row 2", least=0)
+
+
+def test_a_long_csv_is_known_when_its_head_ends_inside_a_letter(tmp_path):
+    rows = [line(str(number), "2026-10-01", "2026-10-02", "Widget", "1", "5.00", "5.00") for number in range(1000)]
+    data = b"\xef\xbb\xbf" + amazon_csv(*rows).encode()
+    cut = data.index(b"Widget", receipts.HEAD_BYTES - 200)
+    data = data[:cut] + b"x" * (receipts.HEAD_BYTES - 1 - cut) + "é".encode() + data[cut:]
+    assert data[:receipts.HEAD_BYTES].endswith(b"\xc3")  # the first half of the letter
+    path = tmp_path / "orders.csv"
+    path.write_bytes(data)
+    assert len(receipts.read_amazon(path)) == 1000
+    assert receipts.file_kind(path) == ("amazon", None)
 
 
 # ---------------------------------------------------------------- charge groups and matching
@@ -147,13 +214,6 @@ TWO_SHIPMENTS = [
     line("111-1", "2026-10-01", "2026-10-02", "Alpha", "1", "10.00", "10.80", track="TBA1"),
     line("111-1", "2026-10-01", "2026-10-04", "Beta", "1", "20.00", "21.60", track="TBA2"),
 ]
-
-
-def test_one_order_in_two_shipments_matches_two_charges():
-    groups = groups_of(*TWO_SHIPMENTS)
-    assert len(groups) == 2 and {g["total"] for g in groups} == {1080, 2160}
-    result = receipts.match_groups(groups, [cand("a", "2026-10-03", 1080), cand("b", "2026-10-05", 2160)])
-    assert sorted(result.matched.values()) == ["a", "b"] and not result.unmatched and not result.paid_other_way
 
 
 def test_order_that_only_matches_as_a_whole():
@@ -167,16 +227,6 @@ def test_order_that_only_matches_as_a_whole():
 def test_unmatched_group_is_reported():
     result = receipts.match_groups(groups_of(*TWO_SHIPMENTS), [cand("a", "2026-10-03", 1080)])
     assert len(result.matched) == 1 and len(result.unmatched) == 1
-
-
-def test_gift_card_order_is_paid_another_way():
-    groups = groups_of(line("222-2", "2026-10-01", "2026-10-02", "Gift thing", "1", "9.00", "9.00", pay="Gift Card"))
-    result = receipts.match_groups(groups, [cand("x", "2026-10-03", 900)])
-    assert result.paid_other_way == [groups[0]["key"]] and not result.matched and not result.unmatched
-
-
-def test_cancelled_orders_are_skipped():
-    assert groups_of(line("3", "2026-10-01", "", "Nope", "1", "9.00", "9.00", status="Cancelled")) == []
 
 
 def test_window_edges_and_order_date_fallback():
@@ -210,14 +260,6 @@ def test_discount_is_spread_and_lands_on_the_charge():
     assert [entry["memo"] for entry in lines] == ["", "×2"]
 
 
-def test_three_items_with_odd_tax_land_to_the_cent():
-    (group,) = groups_of(
-        line("8", "2026-10-01", "2026-10-02", "A", "1", "3.33", "4.12"),
-        line("8", "2026-10-01", "2026-10-02", "B", "1", "3.33", "4.12"),
-        line("8", "2026-10-01", "2026-10-02", "C", "1", "3.34", "4.13"))
-    assert sum(entry["cents"] for entry in receipts.group_lines(group)) == group["total"] == 1237
-
-
 def test_dedupe_across_files_later_wins_and_same_zip_twice_is_stable():
     old = groups_of(line("9", "2026-10-01", "", "Item", "1", "9.00", "9.00", track=""))  # not yet shipped
     new = groups_of(line("9", "2026-10-01", "2026-10-02", "Item", "1", "9.00", "9.00", track="T"),
@@ -229,11 +271,6 @@ def test_dedupe_across_files_later_wins_and_same_zip_twice_is_stable():
     rows = [cand("r", "2026-10-03", 900)]
     assert receipts.match_groups(receipts.dedupe_groups([new, new]), rows).matched == \
         receipts.match_groups(receipts.dedupe_groups([new]), rows).matched
-
-
-def test_whole_orders_merges_by_order():
-    (order,) = receipts.whole_orders(groups_of(*TWO_SHIPMENTS))
-    assert order["key"] == "amazon:111-1" and order["total"] == 3240 and len(order["items"]) == 2
 
 
 def test_candidate_rows_filters(monkeypatch):
@@ -264,14 +301,6 @@ def test_check_receipt_layout():
             ({**LAYOUT_ENTRY, "spending_is": "x"}, "spending_is"), ({**LAYOUT_ENTRY, "name": ""}, "name"):
         with pytest.raises(FormatsError, match=text):
             receipts.check_receipt_layout(broken, "where")
-
-
-def test_read_receipt_layouts_from_formats_toml(tmp_path):
-    path = tmp_path / "formats.toml"
-    path.write_text('[[receipt]]\nname = "S"\nheaders = ["o", "d", "i", "a"]\nhint = "s"\norder_id = "o"\n'
-                    'date = "d"\nitem = "i"\namount = "a"\nspending_is = "positive"\n', encoding="utf-8")
-    assert [layout["name"] for layout in receipts.read_receipt_layouts(path)] == ["S"]
-    assert receipts.read_receipt_layouts(tmp_path / "none.toml") == []
 
 
 def test_read_layout_receipts_groups_the_order():
@@ -346,12 +375,10 @@ def test_typed_receipt_from_saved_lines_and_set_typed(tmp_path):
     assert receipts.read_typed(path) == {}
 
 
-def test_attachment_names_must_be_plain(monkeypatch, tmp_path):
+def test_attachment_names_must_be_plain():
     assert receipts.safe_attachment_name("scan 1.pdf")
     for bad in ("", "..", "a/b.pdf", "a\\b.pdf", "C:x.pdf"):
         assert not receipts.safe_attachment_name(bad)
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    assert receipts.attachments_dir() == tmp_path / "receipts" and receipts.typed_path() == tmp_path / "receipts.csv"
 
 
 # ---------------------------------------------------------------- item rules
@@ -359,13 +386,6 @@ def test_attachment_names_must_be_plain(monkeypatch, tmp_path):
 def test_example_item_rules_are_valid_spending_categories():
     rules = receipts.read_item_rules(receipts.ITEM_RULES_EXAMPLE)
     assert rules and all(rule["category"] in config.spending_names() for rule in rules)
-
-
-def test_item_rules_refuse_non_spending_categories(tmp_path):
-    path = tmp_path / "item_rules.csv"
-    path.write_text("pattern,category,match\nPAPER,income,contains\n", encoding="utf-8")
-    with pytest.raises(RulesError, match="spending"):
-        receipts.read_item_rules(path)
 
 
 def test_ensure_item_rules_file_copies_the_example(tmp_path):

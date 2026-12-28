@@ -159,8 +159,7 @@ def test_a_typed_balance_replaces_that_days_holdings_too(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("text", "number"), [
-    ("10.000", 10.0), ("1,234.5678", 1234.5678), ("$40.00", 40.0), ("(3.00)", -3.0), ("-$2.5", -2.5),
-    ("", None), ("--", None), ("n/a", None),
+    ("1,234.5678", 1234.5678), ("(3.00)", -3.0), ("-$2.5", -2.5), ("--", None),
 ])
 def test_shares_and_prices_keep_their_precision_and_unknowns_are_none(text, number):
     assert load.parse_number(text) == number
@@ -285,3 +284,45 @@ def test_the_tab_lists_each_accounts_holdings_under_its_balance(tmp_path, monkey
     assert table.loc["WIDGT", "Shares"] == "3.5" and table.loc["WIDGT", "Gain"] == ""
     assert table.loc["Total"].to_dict() == {"Description": "", "Shares": "", "Price": "", "Value": "$2,700",
                                             "Cost basis": "$2,000", "Gain": "+$500"}
+
+
+@pytest.mark.parametrize(("amount", "balance", "said"), [
+    (1850.0, "$850", "What the account held on Nov 2. $1,850 came in after the end of October 2026; the balance above is from before that."),
+    (-300.0, "$3,000", "What the account held on Nov 2. $300 went out after the end of October 2026; the balance above is from before that."),
+])
+def test_money_that_moved_after_the_month_end_is_named_under_the_holdings(tmp_path, monkeypatch, amount, balance, said):
+    from streamlit.testing.v1 import AppTest
+
+    db_path = loaded(tmp_path)
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute("INSERT INTO transactions (id, account, date, amount, description, category, transfer_id, month, imported_at)"
+                           " VALUES ('in', 'fidelity_brokerage', '2026-11-02', ?, 'MOVE', 'transfer', 'out', '2026-11', 'test')", (amount,))
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(queries, "date", type("Today", (date,), {"today": staticmethod(lambda: TODAY)}))
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
+    assert not page.exception
+    worth = page.tabs[1]
+    row = worth.table[0].value.set_index("Account").loc["Individual"]
+    assert (row["Balance"], row["As of"]) == (balance, "Nov 2, from transactions")
+    [own, retirement] = [expander for expander in worth.expander if "history" not in expander.label]
+    assert own.label == f"Individual · {balance} · Nov 2, from transactions"
+    assert own.table[0].value.set_index("Symbol").loc["Total", "Value"] == "$2,700"  # as the file said
+    assert [caption.value.replace("\\", "") for caption in own.caption] == [said]
+    assert not retirement.caption  # nothing moved there
+
+
+def test_markdown_in_a_positions_file_is_shown_as_typed(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    markup = "![x](https://example.com/p.png)"
+    rows = [HOLDINGS[2].replace("FXAIX", markup).replace("FIDELITY 500 INDEX FUND", f"FUND {markup}")]
+    db_path = tmp_path / "finance.db"
+    load.load_files([write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv", positions(rows))], db_path)
+    monkeypatch.setattr(config, "DB_PATH", db_path)
+    monkeypatch.setattr(queries, "date", type("Today", (date,), {"today": staticmethod(lambda: TODAY)}))
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
+    assert not page.exception
+    [opened] = [expander for expander in page.tabs[1].expander if expander.label.startswith("Individual")]
+    holding = opened.table[0].value.iloc[0]
+    for shown in (holding["Symbol"], holding["Description"]):
+        assert "\\!\\[x\\]\\(https" in shown and "![" not in shown

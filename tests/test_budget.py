@@ -1,5 +1,8 @@
 """Tests for budget.py on a made-up budget whose taxes are worked out by hand. Nothing here is real."""
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -75,6 +78,12 @@ def test_the_tax_calculation_matches_the_hand_worked_numbers(tmp_path):
     assert {key: calc[key] for key in expected} == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("salary", [0, 3_000])  # below the 4,200 of payroll HSA and premium
+def test_a_salary_below_the_payroll_deductions_has_no_negative_tax(tmp_path, salary):
+    calc = budget.tax_calculation(budget.load(budget_file(tmp_path, inputs=BUDGET.replace("salary = 60_000", f"salary = {salary}"))))
+    assert [calc[key] for key in ("fica_wages", "social_security", "medicare", "total_taxes")] == [0, 0, 0, 0]
+
+
 @pytest.mark.parametrize(("taxable", "tax"), [(0, 0), (5_000, 500), (10_000, 1_000), (30_000, 5_000)])
 def test_federal_brackets_are_progressive(taxable, tax):
     assert budget.federal_income_tax(taxable, [[0, 0.10], [10_000, 0.20]]) == pytest.approx(tax)
@@ -134,11 +143,26 @@ def test_an_overspent_budget_has_a_negative_surplus(tmp_path):
         (LINES, BUDGET.replace("employer = 1_000", "employer = 5_000"), "employer can't be more than the limit"),
         ([*LINES, ("Food", "Coffee", "Necessary", 'monthly = "five"')], BUDGET, "monthly must be a number"),
         (LINES, BUDGET + "\nnot toml at all", "isn't valid TOML"),
+        (LINES, "income = 5\n" + BUDGET[BUDGET.index("[hsa]"):], r"write income as one \[income\] table"),
+        (LINES, BUDGET.replace("[hsa]", "[[hsa]]"), r"write hsa as one \[hsa\] table"),
+        (LINES, BUDGET.replace("[[0, 0.10], [10_000, 0.20]]", "5"), "federal_brackets is a list"),
+        ([], BUDGET + '\n[line]\ngroup = "Food"\nitem = "Coffee"\n', r"\[\[line\]\] header, with two brackets"),
+        (LINES, BUDGET + '\n[adjustment]\nitem = "Rent"\nmonths = [6]\nadd = 5\n', r"\[\[adjustment\]\] header, with two brackets"),
+        (LINES, BUDGET + '\n[class]\nname = "Surplus"\n', r"\[\[class\]\] header, with two brackets"),
+        (LINES, 'class = ["Surplus"]\n' + BUDGET, r"\[\[class\]\] header, with two brackets"),
     ],
 )
 def test_problems_in_the_file_are_named(tmp_path, lines, inputs, message):
     with pytest.raises(budget.BudgetError, match=message):
         budget.load(budget_file(tmp_path, lines, inputs))
+
+
+@pytest.mark.parametrize("encoding", ["cp1252", "utf-16"])
+def test_a_file_saved_in_another_encoding_is_named(tmp_path, encoding):
+    path = budget_file(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8").replace("Dining out", "Cafés"), encoding=encoding)
+    with pytest.raises(budget.BudgetError, match="budget.toml isn't saved as UTF-8 text"):
+        budget.load(path)
 
 
 def test_the_example_budget_loads_and_balances():
@@ -237,12 +261,6 @@ def test_lines_compare_with_a_category_by_name_unless_they_say_otherwise(tmp_pat
     assert budget.uncompared_lines(plan) == ["Dining out", "Storage unit", "Rent buffer"]  # "Dining out" has no default
 
 
-def test_a_category_that_does_not_exist_is_named(tmp_path):
-    lines = [*LINES[:-1], ("Food", "Snacks", "Discretionary", 'monthly = 5\ncategory = "snacks"'), LINES[-1]]
-    with pytest.raises(budget.BudgetError, match="category must be one of"):
-        budget.load(budget_file(tmp_path, lines))
-
-
 def test_the_interview_asks_a_category_only_for_lines_it_cannot_match(tmp_path):
     lines = [*LINES[:-1], ("Housing", "Storage unit", "Necessary", "monthly = 60"), LINES[-1]]
     plan = budget.load(budget_file(tmp_path, lines))
@@ -254,3 +272,15 @@ def test_the_interview_asks_a_category_only_for_lines_it_cannot_match(tmp_path):
     assert {line["item"]: line.get("category") for line in result["line"]}["Storage unit"] == "housing"
     budget.save(result, tmp_path / "saved.toml")
     assert 'category = "housing"' in (tmp_path / "saved.toml").read_text(encoding="utf-8")
+
+
+def test_the_summary_can_be_written_to_a_file_on_windows(tmp_path):
+    """Sent to a file there, Python writes in the Windows encoding, which has no arrow, and no
+    airplane in a class of your own."""
+    path = budget_file(tmp_path)
+    classes = "".join(f'[[class]]\nname = "{name}"\n\n' for name in ("Necessary", "Fun \u2708", "Surplus"))
+    path.write_text(path.read_text(encoding="utf-8").replace('"Discretionary"', '"Fun \u2708"') + "\n" + classes, encoding="utf-8")
+    run = subprocess.run([sys.executable, "budget.py"], cwd=Path(budget.__file__).parent, capture_output=True, timeout=60,
+                         env={**os.environ, "FINANCE_DATA_DIR": str(tmp_path), "PYTHONIOENCODING": "cp1252"})
+    assert run.returncode == 0, run.stderr
+    assert "Surplus -> taxable brokerage" in run.stdout.decode("cp1252") and "Fun ?" in run.stdout.decode("cp1252")

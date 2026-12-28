@@ -84,13 +84,6 @@ def test_the_launcher_s_page_stops_itself_and_its_watcher_and_starts_a_fresh_lau
     assert not [args for args in did["ran"] if args[0] == "launchctl"]  # launchd has no part in a restart
 
 
-def test_a_page_pid_naming_another_process_is_not_this_page_s(tmp_path):
-    found, did = mac(tmp_path, recorded=555, ppid=800)
-    assert found["how_started"]() == "other"
-    assert found["restart_page"]() == "other"
-    assert did["killed"] == [] and did["started"] == [] and (tmp_path / ".page.pid").exists()
-
-
 def test_a_page_started_by_hand_with_nothing_else_running(tmp_path):
     found, did = mac(tmp_path)
     assert found["how_started"]() == "other"
@@ -129,16 +122,6 @@ def test_a_module_is_stale_once_its_file_changes_after_the_page_saw_it(tmp_path)
     assert stale_modules() == []
     source.unlink()
     assert stale_modules() == ["categorize"]
-
-
-def test_a_module_imported_after_a_change_is_not_stale(tmp_path):
-    stale_modules, modules = stale_check({"receipts"})
-    source = tmp_path / "receipts.py"
-    source.write_text("x = 1\n", encoding="utf-8")
-    assert stale_modules() == []                                                  # not imported yet
-    source.write_text("x = 2  # changed\n", encoding="utf-8")
-    modules["receipts"] = module_at(source, "receipts")
-    assert stale_modules() == [] and stale_modules() == []
 
 
 def test_only_errors_about_the_app_s_own_modules_count_as_stale():

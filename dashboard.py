@@ -1,6 +1,6 @@
 """The monthly page, laid out wide for a laptop screen: the verdict, where the month went with its
-biggest line items, brokerage so far beside a twelve-month trend, and what is uncategorized beside
-the add-rule form; then the Net worth, Budget vs actual, Budget and Assumptions tabs. It only lays
+biggest line items, brokerage so far beside a twelve-month trend, and a table of what is
+uncategorized; then the Net worth, Budget vs actual, Budget and Assumptions tabs. It only lays
 out what queries.py returns; every change goes through actions.py. See docs/spec.md, Dashboard.
 
     uv run streamlit run dashboard.py
@@ -170,6 +170,15 @@ except (AttributeError, ImportError) as error:
     if not stale_code(error):
         raise
     show_stale(str(error))
+    st.stop()
+except Exception as error:
+    # config reads accounts.toml and categories.toml as it is imported, so its own error can't be
+    # imported to be caught. The next refresh imports it again, with the file as it is then.
+    if type(error).__module__ != "config":
+        raise
+    st.error(f"{error}")
+    st.info("The page can't start until that file in your data folder is put right. Correct it, save it, then "
+            "refresh this page.")
     st.stop()
 stale_modules()  # note the modules just imported, as they are now
 
@@ -398,7 +407,7 @@ def import_panel() -> None:
                 st.session_state.pop("import_results", None)  # the rules work now: old errors are stale
                 st.toast(f"Recategorized {sum(counts.values())} rows")
             except (categorize.RulesError, config.CategoriesError) as error:
-                st.error(str(error))
+                st.error(queries.plain_markdown(error))
         categories_panel()
         update_panel()
 
@@ -568,7 +577,7 @@ def categories_panel() -> None:
                     st.success(f"Added {added}. Rules can use it now, and so can a budget line's category."
                                if kind == "spending" else f"Added {added}. Rules can use it now; it counts as income.")
                 except config.CategoriesError as error:
-                    st.error(str(error))
+                    st.error(queries.plain_markdown(error))
         parents = [name for name in (*config.SPENDING_CATEGORIES, *config.INCOME_CATEGORIES) if name != "uncategorized"]
         with st.form("add_subcategory", clear_on_submit=True, border=False):
             under = st.selectbox("Subcategory of", parents)
@@ -580,7 +589,7 @@ def categories_panel() -> None:
                     st.success(f"Added {actions.add_subcategory(under, child)}. Rules, budget lines and "
                                "itemized rows can use it now.")
                 except config.CategoriesError as error:
-                    st.error(str(error))
+                    st.error(queries.plain_markdown(error))
         kinds = {name: kind for kind in config.CATEGORY_KINDS for name in config.YOUR_CATEGORIES[kind]}
         kinds.update({name: "subcategory" for name in config.all_categories() if config.SUB in name})
         if not kinds:
@@ -605,7 +614,7 @@ def categories_panel() -> None:
                     st.session_state["category_done"] = f"Removed {pick}."
                 st.rerun()  # the picker above was drawn with the old names
             except config.CategoriesError as error:
-                st.error(str(error))
+                st.error(queries.plain_markdown(error))
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -724,7 +733,7 @@ def teach_ofx(result: dict) -> None:
         try:
             finish_teaching(result, actions.teach_ofx(Path(result["path"]), result["account_ends"], chosen_account(account)))
         except (config.AccountsError, formats.FormatsError, load.LoadError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
 
 
 def teach_csv(result: dict) -> None:
@@ -736,7 +745,13 @@ def teach_csv(result: dict) -> None:
         return
     header, rows, guess = info["header"], info["rows"], info["suggest"]
     width = len(header)
-    st.dataframe(pd.DataFrame([(row + [""] * width)[:width] for row in rows], columns=[c or " " for c in header]),
+    names: list[str] = []
+    for cell in header:  # a table can't show two columns of the same name, so spaces tell them apart
+        name = cell or " "
+        while name in names:
+            name += " "
+        names.append(name)
+    st.dataframe(pd.DataFrame([(row + [""] * width)[:width] for row in rows], columns=names),
                  hide_index=True, width="stretch")
     columns = [name for name in (formats.header_key(cell) for cell in header) if name]
     words = actions.plain_name(result["file"])
@@ -778,13 +793,13 @@ def teach_csv(result: dict) -> None:
             st.dataframe(pd.DataFrame(preview, columns=["date", "description", "amount"]), hide_index=True,
                          width="stretch", column_config={"amount": st.column_config.NumberColumn("amount", format="dollar")})
         except load.LoadError as error:
-            st.error(f"That column doesn't hold amounts: {error}")
+            st.error(f"That column doesn't hold amounts: {queries.plain_markdown(error)}")
             ready = False
     if st.button("Save and import", type="primary", disabled=not ready, key=f"{prefix}_save"):
         try:
             finish_teaching(result, actions.teach_csv(path, fields, header, chosen_account(account)))
         except (config.AccountsError, formats.FormatsError, load.LoadError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
 
 
 def teach_receipt_form(result: dict, header: list[str], columns: list[str], prefix: str, guess: str) -> None:
@@ -819,7 +834,7 @@ def teach_receipt_form(result: dict, header: list[str], columns: list[str], pref
         try:
             finish_teaching(result, actions.teach_receipt(Path(result["path"]), fields, header))
         except (config.AccountsError, formats.FormatsError, load.LoadError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
 
 
 def teach_fidelity(result: dict) -> None:
@@ -876,7 +891,7 @@ def teach_fidelity(result: dict) -> None:
             outcome = actions.teach_fidelity(Path(result["path"]), choices, matched,
                                              [Path(other["path"]) for other in waiting])
         except (config.AccountsError, load.LoadError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
         else:
             finish_teaching(result, outcome, waiting)
 
@@ -909,7 +924,7 @@ def teach_built_in(result: dict) -> None:
             outcome = actions.teach_built_in(Path(result["path"]), institution, name, paid_from, hint,
                                              [Path(other["path"]) for other in waiting])
         except (config.AccountsError, load.LoadError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
         else:
             finish_teaching(result, outcome, waiting)
 
@@ -1080,7 +1095,7 @@ def rules_table(loose: pd.DataFrame, month: str) -> None:
         try:
             refused = actions.add_rules(chosen_rules(chosen, loose))
         except (categorize.RulesError, config.CategoriesError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
             return
         st.session_state["rules_refused"] = {"month": month, "refused": refused}
         st.session_state["rules_round"] = round_number + 1
@@ -1100,7 +1115,7 @@ def rules_table(loose: pd.DataFrame, month: str) -> None:
                         actions.map_source_category("amex", theirs, mine)
                         st.rerun()
                     except config.CategoriesError as error:
-                        st.error(str(error))
+                        st.error(queries.plain_markdown(error))
 
 
 def item_rules_table(month: str) -> None:
@@ -1155,7 +1170,7 @@ def item_rules_table(month: str) -> None:
         try:
             refused = actions.add_item_rules(chosen_rules(chosen, loose))
         except (categorize.RulesError, config.CategoriesError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
             return
         st.session_state["item_rules_refused"] = {"month": month, "refused": refused}
         st.session_state["item_rules_round"] = round_number + 1
@@ -1457,8 +1472,7 @@ def receipt_items(edited: pd.DataFrame) -> list[dict]:
         if isinstance(line.name, str) and line.name.strip() and pd.notna(line.price):
             quantity = int(line.quantity) if pd.notna(line.quantity) and line.quantity >= 1 else 1
             chosen = line.category if isinstance(line.category, str) else ""
-            items.append({"name": line.name.strip(), "quantity": quantity, "cents": to_cents(line.price), "category": chosen,
-                          "price": float(line.price)})
+            items.append({"name": line.name.strip(), "quantity": quantity, "cents": to_cents(line.price), "category": chosen})
     return items
 
 
@@ -1521,7 +1535,7 @@ def receipt_form(row_id: str, where: str, row: dict, total: float, own: str | No
                 tax=f"{cents['tax'] / 100:.2f}", shipping=f"{cents['shipping'] / 100:.2f}",
                 discount=f"{cents['discount'] / 100:.2f}", attachment=name)
         except (ValueError, receipts.ReceiptError, categorize.SplitsError, categorize.RulesError, config.CategoriesError) as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
             return
         st.session_state["itemize_round"] = st.session_state.get("itemize_round", 0) + 1
         st.toast("Itemized from a receipt")
@@ -1554,8 +1568,8 @@ def finish_itemize(row_id: str, lines: list[dict] | None, done: str) -> None:
             actions.stop_itemizing(row_id)
         else:
             actions.save_split(row_id, lines)
-    except (categorize.SplitsError, categorize.RulesError, config.CategoriesError) as error:
-        st.error(str(error))
+    except (categorize.SplitsError, receipts.ReceiptError, categorize.RulesError, config.CategoriesError) as error:
+        st.error(queries.plain_markdown(error))
         return
     st.session_state["itemize_round"] = st.session_state.get("itemize_round", 0) + 1
     st.toast(done)
@@ -1665,7 +1679,8 @@ def net_worth_chart(by_account: pd.DataFrame, total: pd.Series, shown: list[str]
 
 def as_of_label(row: dict, month: str, today: date | None = None) -> str:
     """queries.as_of_label for a row of the accounts table; today when the table is today's."""
-    return queries.as_of_label(row["kind"], row["as_of"], row["exact"], month, row["estimated"], end=today)
+    return queries.as_of_label(row["kind"], row["as_of"], row["exact"], month, row["estimated"], end=today,
+                               adjusted=row["adjusted"])
 
 
 def when(month: str, today: date | None) -> str:
@@ -1726,7 +1741,7 @@ def record_balance_form() -> None:
             actions.record_balance(key, as_of, amount)
             st.rerun()
         except config.AccountsError as error:
-            st.error(str(error))
+            st.error(queries.plain_markdown(error))
     st.caption("A card or loan is recorded as what you owe. Bank of America's balance comes in with its export, and "
                "every Fidelity account's with a positions download (Portfolio → Positions → Download).")
 
@@ -1739,11 +1754,12 @@ def shares(quantity: float | None) -> str:
 
 
 def holdings_table(held: pd.DataFrame) -> None:
-    """One account's holdings, largest first, then their total, which is the account's balance.
+    """One account's holdings, largest first, then their total, which is what the reading said.
     Cost basis and gain total the holdings that have one, as the brokerage's own page does."""
     known = held["cost_basis"].notna()
     shown = pd.DataFrame({
-        "symbol": held["symbol"], "description": held["description"], "shares": held["quantity"].map(shares),
+        "symbol": held["symbol"].map(queries.plain_markdown), "description": held["description"].map(queries.plain_markdown),
+        "shares": held["quantity"].map(shares),
         "price": held["price"].map(lambda price: "" if price is None else f"${price:,.2f}"),
         "value": held["value"].map(queries.money),
         "cost_basis": held["cost_basis"].map(lambda basis: "" if basis is None else queries.money(basis)),
@@ -1761,7 +1777,9 @@ def holdings_table(held: pd.DataFrame) -> None:
 
 def holdings_section(accounts: pd.DataFrame, month: str, today: date | None = None) -> None:
     """What each investment account held at the month end, one expander per account titled with
-    the balance and as-of label the accounts table shows; its holdings add up to that balance."""
+    the balance and as-of label the accounts table shows. Its holdings add up to that balance, or
+    a line under them names the money that came in (or went out) after the month end, since the
+    balance is from before that."""
     held = queries.holdings(accounts)
     if held.empty:
         return
@@ -1772,9 +1790,15 @@ def holdings_section(accounts: pd.DataFrame, month: str, today: date | None = No
             continue
         with st.expander(f"{row['name']} · {queries.money(row['balance'])} · {as_of_label(row, month, today)}"):
             holdings_table(own.reset_index(drop=True))
+            later = queries.cents(own["value"].sum() - row["balance"])
+            if row["adjusted"]:
+                moved = "came in" if later > 0 else "went out"
+                st.caption(queries.plain_markdown(
+                    f"What the account held on {row['as_of']:%b} {row['as_of'].day}. {queries.money(abs(later))} "
+                    f"{moved} after the {when(month, today)}; the balance above is from before that."))
     st.caption("Each account's holdings come with the reading its balance is (a positions download, or a brokerage's "
-               "OFX file), so they add up to its balance above. Gain is value less cost basis, for the holdings that "
-               "have one; OFX carries no cost basis.")
+               "OFX file), so they add up to its balance above, but for money that moved after the month ended. Gain is "
+               "value less cost basis, for the holdings that have one; OFX carries no cost basis.")
 
 
 def history_start_control(worth: dict) -> None:
@@ -1800,7 +1824,7 @@ def history_start_control(worth: dict) -> None:
                 actions.save_net_worth_start(*chosen)
                 st.rerun()
             except config.AccountsError as error:
-                st.error(str(error))
+                st.error(queries.plain_markdown(error))
 
 
 def index_note(worth: dict, index: float, prices: dict[date, float]) -> None:
@@ -1881,7 +1905,8 @@ def net_worth_page() -> None:
         if worth["months"]:
             st.subheader(f"Accounts, {when(worth['latest'], worth['today'])}")
             accounts_table(worth["accounts"], worth["latest"], worth["today"])
-            st.caption("Change, money in and growth are since the month before. An investment account's growth is "
+            st.caption("Change, money in and growth are since the month before. An investment balance read after the "
+                       "month ended leaves out the money put in since. An investment account's growth is "
                        "its change minus the money put in, and shows only between two real readings. Before an "
                        "account's first reading its balance is estimated: that reading less the money put in "
                        "since, as if the market stood still.")
@@ -2018,10 +2043,20 @@ def saved_message(edit: dict, written: bool) -> str:
     return " ".join(["Saved to budget.toml.", *edit["notes"]]) if written else "Nothing changed."
 
 
+def budget_shown(plan: dict) -> tuple[dict, list[str]]:
+    """All that the Edit tables are drawn from: the budget, and the categories a line can name."""
+    return plan, config.spending_names()
+
+
 def save_budget_edit(make_edit, plan: dict) -> None:
     """Build an edit from the section's tables and write it in one checked save. A refusal names the
-    item and leaves the section open; a save turns Edit off and says what it did."""
+    item and leaves the section open; a save turns Edit off and says what it did. A budget or a list of
+    categories that changed since the tables were drawn (another tab, a hand edit) draws them anew, without
+    what was typed here, so that is refused, never taken for "Nothing changed"."""
     try:
+        if st.session_state.get("edit_budget_shown", budget_shown(plan)) != budget_shown(plan):
+            raise budget.BudgetError("The budget or its categories changed after the page showed this table, so nothing "
+                                     "was saved. The table shows them as they are now: make the change again.")
         edit = make_edit()
         written = actions.save_budget(edit, plan)
     except budget.BudgetError as error:
@@ -2078,11 +2113,12 @@ def groups_editor(plan: dict) -> None:
     and add back what the starter set has and the file doesn't."""
     names = budget.class_names(plan)
     shown = pd.DataFrame(budget.group_rows(plan))
+    version = zlib.crc32(shown.to_csv().encode())  # a table of fixed rows keeps edits by row number: never on other groups
     starter = [entry["label"] for entry in budget.starter_missing(plan)]
     st.caption("A group exists while it has lines. Renaming one renames it on every line in it.")
     with st.form("groups_form", border=False):
         edited = st.data_editor(
-            shown, key="edit_groups_table", num_rows="fixed", hide_index=True, width="stretch",
+            shown, key=f"edit_groups_table_{version}", num_rows="fixed", hide_index=True, width="stretch",
             height=table_height(len(shown), 1), disabled=["lines"], column_config={
                 "no": st.column_config.NumberColumn("No.", format="%d", min_value=1, step=1),
                 "group": st.column_config.TextColumn("Group"),
@@ -2193,6 +2229,7 @@ def budget_editor(plan: dict) -> None:
                "haven't saved.")
     {"Lines": lines_editor, "Groups": groups_editor, "Adjustments": adjustments_editor,
      "Classes": classes_editor}[section](plan)
+    st.session_state["edit_budget_shown"] = budget_shown(plan)  # as the next edits are typed
 
 
 def year_picker(plan: dict) -> int | None:
@@ -2257,6 +2294,7 @@ def budget_page(plan: dict, example: bool) -> None:
     if edit_switch("edit_lines"):
         budget_editor(plan)
         return
+    st.session_state.pop("edit_budget_shown", None)
     year = year_picker(plan)
     lines = budget.line_items(plan, year)
     gross = plan["income"]["salary"] / 12
@@ -2286,12 +2324,18 @@ def budget_page(plan: dict, example: bool) -> None:
 
 def assumptions_editor(plan: dict) -> None:
     """The Assumptions & taxes tab's inputs, brackets and pay schedule as a form. Save writes what
-    changed into budget.toml and accounts.toml, and every tab reads them on the rerun."""
+    changed into budget.toml and accounts.toml, and every tab reads them on the rerun. Changed means
+    against what the form showed when it was opened: its boxes keep those values, so against the file
+    as it is now they would undo what another browser tab saved since."""
     year = date.today().year
     caps = config.CAPS.get(year, {})
     yours = bool(actions.your_accounts())
     answers: dict[tuple[str, str], float] = {}
     unused = budget.unused_inputs(plan)
+    if "edit_income_salary" not in st.session_state or "edit_assumptions_shown" not in st.session_state:
+        st.session_state["edit_assumptions_shown"] = plan, dict(config.CONTRIBUTIONS_PER_YEAR), set(config.PLANNED_CAPS)
+    shown, *shown_schedule = st.session_state["edit_assumptions_shown"]
+    shown_brackets = shown["tax"]["federal_brackets"]  # not the file's: new rows would empty the table of what is typed
     with st.form("assumptions_form", border=False):
         inputs, parameters = st.columns(2, gap="large")
         heading = None
@@ -2311,7 +2355,7 @@ def assumptions_editor(plan: dict) -> None:
                 help=f"The IRS limit for {year} is {queries.money(cap)}." if cap else None, key=f"edit_{section}_{key}")
         parameters.subheader("Federal brackets (single)")
         brackets = parameters.data_editor(
-            pd.DataFrame([{"over": float(over), "rate": rate * 100} for over, rate in plan["tax"]["federal_brackets"]]),
+            pd.DataFrame([{"over": float(over), "rate": rate * 100} for over, rate in shown_brackets]),
             key="edit_brackets", num_rows="dynamic", hide_index=True, width="stretch", column_config={
                 "over": st.column_config.NumberColumn("Taxable income over", min_value=0, format="dollar", width="medium"),
                 "rate": st.column_config.NumberColumn("Rate (%)", min_value=0, max_value=100, format="%.2f", width="small"),
@@ -2331,10 +2375,15 @@ def assumptions_editor(plan: dict) -> None:
         return
     written = []
     try:
-        changes = budget.changed_inputs(plan, budget.typed_inputs(answers, list(zip(brackets["over"], brackets["rate"]))))
+        changes = budget.changed_inputs(shown, budget.typed_inputs(answers, list(zip(brackets["over"], brackets["rate"]))))
+        if "federal_brackets" in changes.get("tax", {}) and plan["tax"]["federal_brackets"] != shown_brackets:
+            raise budget.BudgetError("The federal brackets changed after the page showed them, so nothing was saved. "
+                                     "Turn Edit off and on to see them, then make the change again.")
         if actions.save_budget_inputs(changes):
             written.append("budget.toml")
-        if yours and actions.save_pay_schedule(per_year, planned):
+            saved_plan = {**shown, **{section: {**shown[section], **values} for section, values in changes.items()}}
+            st.session_state["edit_assumptions_shown"] = saved_plan, *shown_schedule  # should accounts.toml refuse below
+        if yours and actions.save_pay_schedule(per_year, planned, tuple(shown_schedule)):
             written.append("accounts.toml")
     except (budget.BudgetError, config.AccountsError) as error:
         st.error(f"{error}" + (f" ({' and '.join(written)} saved.)" if written else ""))
@@ -2516,8 +2565,9 @@ def cash_flow_page(period: dict) -> None:
     """The Cash flow tab: the period's cash flow by the indirect method, reconciled to the balance
     sheets at its start and end."""
     flow = statements.cash_flow(period)
-    st.caption(f"Cash flow for {period['label']}, beside {period['previous']['label']}, by the indirect method, reconciled "
-               "to the balance sheet. The last line is zero when every transaction is categorized and every transfer matched.")
+    opens = queries.month_label(queries.period_before(period["kind"], period)["end"])
+    st.caption(f"Cash flow for {period['label']}, from the end of {opens}, beside {period['previous']['label']}, by the "
+               "indirect method, reconciled to the balance sheet. The last line is zero when every transaction is categorized and every transfer matched.")
     note = statements.flow_start_note(period)
     if note:
         st.info(f"{note} Cash at those days and the change in card balances show as —, as do the totals that need "

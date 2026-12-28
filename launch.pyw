@@ -397,9 +397,10 @@ def server_address() -> str | None:
 
 
 def stop_page() -> None:
-    """--stop: stop the page this copy started."""
+    """--stop: stop the page this copy started. The record outlives a crash or a restart of the PC,
+    and its pid may be another program's by then, so the page has to answer, or be just starting."""
     found = recorded()
-    if found and alive(found[0]):
+    if found and alive(found[0]) and (answers(found[1], 10) or starting()):
         stop(found[0])
         print(f"Stopped the page on port {found[1]}.")
     else:

@@ -197,12 +197,55 @@ def test_a_positions_header_with_no_holdings_is_refused_without_the_date_hint():
         ("$12.49", "$12.00"),
         ("625", "625"),
         ("0.00", "0.00"),
-        ("", ""),
         ("n/a", "n/a"),
     ],
 )
 def test_round_amount(cell, expected):
     assert scrub.round_amount(cell, 1, Counter()) == expected
+
+
+@pytest.mark.parametrize(
+    ("cell", "expected"),
+    [
+        ("1,234.56-", "0.00-"),
+        ("- $1,234.56", "- $0.00"),
+        ("$ -234.56", "$ -0.00"),
+        ("234.56 CR", "0.00 CR"),
+        (".56", ".00"),
+        ("234-", "0-"),
+        ("\u2212\u20ac1.234,56", "\u2212\u20ac0.000,0"),
+        ("123.45 TEST PERSON", "0.00 REDACTED"),
+        ("n/a", "n/a"),
+        ("10/31/2026", "10/31/2026"),
+    ],
+)
+def test_a_figure_in_a_format_the_scrubber_does_not_know_becomes_zero(cell, expected):
+    text = "Date,Description,Amount,Running Bal.\n10/01/2026,COFFEE,{0},{0}\n".format(f'"{cell}"')
+    rows, _, _ = scrub_rows(text, "Test Person")
+    assert rows[1] == ["10/01/2026", "COFFEE", expected, expected]
+
+
+def test_money_written_inside_text_becomes_zero_and_other_numbers_stay():
+    text = ('"Balance as of 10/01: $1,234.56"\nAvailable USD234.56 on 10/01/2026,234.56 CR,- 500\n'
+            "Date,Description,Amount\n"
+            '10/02/2026,"FEE $12 AND 1,234.56- STORE 042 S&P 500 AT 4.25% ON 10.15.2026",-1.00\n')
+    rows, _, _ = scrub_rows(text)
+    assert rows[0] == ["Balance as of 10/01: $0.00"]
+    assert rows[1] == ["Available USD0.00 on 10/01/2026", "0.00 CR", "- 0"]
+    assert rows[3][1] == "FEE $0 AND 0.00- STORE 042 S&P 500 AT 4.25% ON 10.15.2026"
+
+
+def test_a_redacted_phrase_with_a_number_like_money_in_it_still_goes():
+    text = '"Owner 1,204 Elm St"\nDate,Description,Amount\n10/02/2026,"UNIT 1,204 ELM ST PAID $45",-1.00\n'
+    rows, _, _ = scrub_rows(text, "1,204 Elm St")
+    assert rows[0] == ["Owner REDACTED"] and rows[2][1] == "UNIT REDACTED PAID $0"
+
+
+def test_a_positions_figure_in_an_unknown_format_becomes_zero_and_its_labels_stay():
+    text = ("Account Number,Account Name,Symbol,Description,Quantity,Current Value,Date Acquired\n"
+            'X12345678,Plan 2,EX1,EXAMPLE 500 INDEX FUND,10.5-,"1,234.56 USD",Nov-02-2026\n')
+    rows, _, _ = scrub_rows(text)
+    assert rows[1][1:] == ["Plan 2", "EX1", "EXAMPLE 500 INDEX FUND", "0.0-", "0.00 USD", "Nov-02-2026"]
 
 
 def test_coarser_step_rounds_to_tens_and_never_to_zero():
@@ -230,6 +273,29 @@ def test_rows_as_wide_as_the_header_are_scrubbed_even_with_odd_dates():
             "WIRE TYPE:WIRE OUT BNF:1/ACME REALTY ID:12 BNF BK:SOME BANK PMT DET:X /ACC/Jane Example",
             "WIRE TYPE:WIRE OUT BNF:REDACTED ID:12 BNF BK:SOME BANK PMT DET:X /ACC/REDACTED",
         ),
+        ("ZELLE FROM EXAMPLE JANE ON 10/05 REF #RP0ABC1 RENT", "ZELLE FROM REDACTED ON 10/05 REF #RP0ABC1 REDACTED"),
+        ("ZELLE TO: JANE EXAMPLE", "ZELLE TO: REDACTED"),
+        ("Zelle Transfer Conf# ab-12c; EXAMPLE, JANE", "Zelle Transfer Conf# ab-12c; REDACTED"),
+        ("Zelle Transfer Conf# abcdef; EXAMPLE, JANE", "Zelle Transfer Conf# abcdef; REDACTED"),
+        ("ZELLE INSTANT PMT TO JANE EXAMPLE", "ZELLE INSTANT PMT TO REDACTED"),
+        ("Zelle money received from JANE EXAMPLE", "Zelle money received from REDACTED"),
+        ("ZELLE* JANE EXAMPLE", "ZELLE* REDACTED"),
+        ("ZEL*JANE EXAMPLE", "ZEL*REDACTED"),
+        ("Zelle\u00ae payment - Jane Example", "Zelle\u00ae payment - REDACTED"),
+        ("ZELLE DEBIT PAY ID:AB1 NAME:JANE EXAMPLE", "ZELLE DEBIT REDACTED"),  # not listed: it all goes
+        ("Zelle payment AB1; JANE EXAMPLE", "Zelle payment REDACTED"),
+        ("Zelle payment for rent to Jane Example", "Zelle payment for rent to REDACTED"),
+        ("Zelle payment from CHECKING on 10/05 to JANE EXAMPLE", "Zelle payment from REDACTED on 10/05 to REDACTED"),
+        ("Zelle payment to JANE EXAMPLE Ref: Bob Sample", "Zelle payment to REDACTED"),
+        ("Zelle payment to JANE EXAMPLE on 10/05 memo Bob Sample", "Zelle payment to REDACTED on 10/05 REDACTED"),
+        ("Payment to Jane Example (Zelle)", "Payment to REDACTED (Zelle)"),
+        ("Transfer to Jane Example Zelle payment", "Transfer to REDACTED Zelle payment"),
+        ("JANE EXAMPLE ZELLE PAYMENT", "REDACTED ZELLE PAYMENT"),
+        ("*Jane Example sent you money with Zelle", "*REDACTED with Zelle"),
+        ("Payment to Jane Example via Zelle", "Payment to REDACTED via Zelle"),
+        ("Zelle payment to Money Example Conf# abc", "Zelle payment to REDACTED Conf# abc"),
+        ("Zelle Transfer Conf# abc", "Zelle Transfer Conf# abc"),
+        ("GAZELLE BIKES TO GO", "GAZELLE BIKES TO GO"),
         ("WIRE TYPE:WIRE IN ORIG:JOHN EXAMPLE ID:34", "WIRE TYPE:WIRE IN ORIG:REDACTED ID:34"),
     ],
 )
@@ -278,3 +344,59 @@ def test_a_debit_and_credit_export_is_scrubbed_too():
     scrubbed, counts = scrub.scrub_text(text, [], 10, {})
     assert counts["data rows"] == 1
     assert "1234.56" not in scrubbed and "45.10" not in scrubbed
+
+
+@pytest.mark.parametrize(("header", "role"), [
+    ("Updated Balance", "zero"), ("UPDATEDBALANCE", "zero"), ("Consolidated Balance", "zero"), ("UpdatedBalance", "zero"), ("updated_balance", "zero"), ("Unit Price", "keep"),
+    ("Updated Amount", "round"), ("Mandate", "text"), ("Date", "date"), ("Run Date", "date"), ("VALUEDATE", "date"),
+    ("Posted_Date", "date"), ("TransactionDate", "date"), ("DatePosted", "date"), ("Date/Time", "date"), ("Balance Date", "date"),
+])
+def test_only_date_as_a_word_makes_a_column_of_dates(header, role):
+    assert scrub.column_role(header) == role
+
+
+def test_an_updated_balance_becomes_zero_and_the_real_date_column_is_used():
+    rows, scrubbed, _ = scrub_rows("Updated Balance,Date,Amount,Balance Date\n"
+                                   '"1,234.56",10/02/2026,-4.00,10/01/2026\n4567,10/03/2026,-5.00,10/02/2026,,\n')
+    assert rows[1] == ["0.00", "10/02/2026", "-4.00", "10/01/2026"]
+    assert rows[2][:4] == ["0", "10/03/2026", "-5.00", "10/02/2026"]  # wider than the header, so found by its date
+
+
+def test_money_in_a_column_named_to_date_becomes_zero_and_dates_of_any_form_stay():
+    rows, _, _ = scrub_rows("Date,Amount,Interest Year To Date,Balance as of date,Balance Date\n"
+                            '10/02/2026,-4.00,"1,234.56",4567,Nov-02-2026\n'
+                            "10/03/2026,-4.00,$987.65 CR,12.34 USD,20261002\n10/04/2026,-4.00,,,10/01/2026 10:23 AM\n")
+    assert [row[2:] for row in rows[1:]] == [["0.00", "0", "Nov-02-2026"], ["$0.00 CR", "0.00 USD", "20261002"],
+                                             ["", "", "10/01/2026 10:23 AM"]]
+
+
+def test_a_file_whose_only_date_column_is_an_updated_balance_is_refused():
+    with pytest.raises(ValueError, match="no header row"):
+        scrub.scrub_text("Updated Balance,Amount\n1234.56,-4.00\n", [], 1, {})
+
+
+@pytest.mark.parametrize(("stem", "expected"), [
+    ("History_for_Account_X12345678", "History_for_Account_X00000001"),
+    ("ActivityX12312026", "ActivityX00000001"),
+    ("X12312026", "X00000001"),  # reads as a date too, but one letter before it makes it an account
+    ("Chase1234_Activity20260101_20261031_20261107", "Chase0001_Activity20260101_20261031_20261107"),
+    ("stmt 10312026", "stmt 10312026"),
+    ("eStmt_2026-10-31", "eStmt_2026-10-31"),
+    ("October2026_9876", "October2026_0001"),
+    ("Portfolio_Positions_Nov-02-2026", "Portfolio_Positions_Nov-02-2026"),
+    ("20261301 87654321", "00000001 00000002"),  # no such days
+    ("4111222233334444", "0000000000000001"),
+    ("activity (1)", "activity (1)"),
+    ("Jane_Example-stmt", "REDACTED-stmt"),
+])
+def test_the_output_name_loses_long_numbers_and_keeps_dates(stem, expected):
+    assert scrub.scrubbed_name(stem, ["jane example"], {}) == f"{expected}.scrubbed.csv"
+
+
+def test_a_number_in_the_file_name_is_gone_from_the_output_and_its_name(tmp_path, capsys):
+    source = tmp_path / "stmt_76543210.csv"  # also the payment's ID in BOFA
+    source.write_text(BOFA, encoding="utf-8")
+    assert scrub.main([str(source), "--out", str(tmp_path / "samples")]) == 0
+    target, = (tmp_path / "samples").iterdir()
+    assert target.name == "stmt_00000001.scrubbed.csv" and "ID:W00000001" in target.read_text(encoding="utf-8")
+    assert "76543210" not in capsys.readouterr().out.partition(" -> ")[2]  # before it: the name you typed

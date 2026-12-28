@@ -205,6 +205,22 @@ def test_the_balance_sheet_labels_an_estimate(tmp_path):
     assert (brokerage["amount"], brokerage["as_of"]) == (5000.0, "Oct 31")
 
 
+def test_the_balance_sheet_leaves_out_money_that_came_after_the_month_end(tmp_path):
+    path = books(tmp_path, [("pay", "bofa_checking", "2026-10-15", 10.0, "ACME CORP PAYROLL", "income", None),
+                            ("out", "bofa_checking", "2026-11-02", -1850.0, "FID BKG SVC LLC", "transfer", "in"),
+                            ("in", "fidelity_brokerage", "2026-11-02", 1850.0, "TRANSFER RECEIVED", "transfer", "out")],
+                 (("bofa_checking", "2026-11-07", 1150.0), ("fidelity_brokerage", "2026-11-07", 5950.0),
+                  ("fidelity_brokerage", "2026-11-30", 6000.0)))
+    sheet = statements.balance_sheet(october(path), TODAY, path)
+    lines = sheet["lines"].set_index("label")["amount"]
+    assert (lines["Cash and cash equivalents"], lines["Investments"], lines["Net worth"]) == (3000.0, 4100.0, 7100.0)
+    assert sheet["accounts"]["Investments"].loc[0, "as_of"] == "Nov 7, from transactions"
+    november = {**queries.period_of("Month", "2026-11"), "previous": queries.period_of("Month", "2026-10")}
+    later = statements.balance_sheet(november, date(2026, 12, 5), path)["accounts"]["Investments"].loc[0]
+    assert (later["amount"], later["as_of"]) == (6000.0, "Nov 30")
+    assert (later["prior"], later["prior_as_of"]) == (4100.0, "Nov 7, from transactions")
+
+
 def test_a_quarter_is_as_of_its_last_month_end(tmp_path):
     path = database(tmp_path, months=("2026-07", "2026-08", "2026-09"),
                     readings=(("bofa_checking", "2026-09-30", 1200.0), ("bofa_checking", "2026-06-30", 900.0)))
@@ -248,11 +264,7 @@ def test_the_income_statement_on_a_cash_basis(tmp_path):
     assert priors(statement)["Dining"] == 0.0 and priors(statement)["Net income"] == 2390.0
     levels = statement["lines"].set_index("label")["level"]
     assert levels["Total income"] == "subtotal" and levels["Net income"] == "total" and levels["Groceries"] == "line"
-
-
-def test_salary_and_expenses_equal_this_months_income_and_spending(tmp_path):
-    path = books(tmp_path)
-    found = amounts(statements.income_statement(october(path), path))
+    found = amounts(statement)  # salary and expenses are this month's income and spending
     totals = queries.income_and_spending(path).loc["2026-10"]
     assert found["Salary and wages"] == totals["income"] and found["Total expenses"] == totals["spending"]
     by_category = queries.spending_by_category("2026-10", path).set_index("category")["amount"]
@@ -341,7 +353,7 @@ def test_the_prior_column_needs_the_balance_sheet_before_it(tmp_path):
     assert before["Net income"] == 2390.0 and before["Cash at the end of the period"] == 2000.0
     assert before["Increase (decrease) in credit card balances"] is None  # no August balances
     assert before["Net cash from operating activities"] is None and before["Not explained by the transactions"] is None
-    assert (flow["end"], flow["prior_end"]) == ("2026-10", "2026-09")
+    assert (flow["end"], flow["start"]) == ("2026-10", "2026-09")
 
 
 def test_a_quarters_cash_flow_spans_its_months(tmp_path):
@@ -355,6 +367,33 @@ def test_a_quarters_cash_flow_spans_its_months(tmp_path):
     assert flow["Increase (decrease) in credit card balances"] == 60.0
     assert (flow["Cash at the start of the period"], flow["Cash at the end of the period"]) == (2000.0, 7250.0)
     assert flow["Not explained by the transactions"] == 0.0
+
+
+def test_year_to_dates_cash_flow_starts_at_the_end_of_december(tmp_path):
+    """Each column from the December before it, not from the end of the same months a year earlier:
+    November and December are in neither column."""
+    paid = {"2024-12": 100.0, "2025-10": 200.0, "2025-11": 400.0, "2025-12": 800.0, "2026-10": 1600.0}
+    rows = [(month, "bofa_checking", f"{month}-15", amount, "ACME CORP PAYROLL", "income", None) for month, amount in paid.items()]
+    rows += [(f"card{month}", "amex", f"{month}-16", -10.0, "CORNER CAFE", "dining", None) for month in paid]
+    path = books(tmp_path, rows, (("bofa_checking", "2024-11-30", 1000.0), ("amex", "2024-11-30", 0.0)))
+    [period] = [period for period in queries.periods("Year to date", TODAY, path) if period["key"] == "2026-ytd-10"]
+    flow = statements.cash_flow(period, TODAY, path)
+    assert (flow["start"], flow["end"]) == ("2025-12", "2026-10")
+    now, before = amounts(flow), priors(flow)
+    cash, cards = "Cash at the start of the period", "Increase (decrease) in credit card balances"
+    assert (now[cash], now["Cash at the end of the period"], now[cards]) == (2500.0, 4100.0, 10.0)
+    assert (before[cash], before["Cash at the end of the period"], before[cards]) == (1100.0, 1300.0, 10.0)
+    assert now["Not explained by the transactions"] == before["Not explained by the transactions"] == 0.0
+    sheet = statements.balance_sheet(period, TODAY, path)
+    assert sheet["prior_end"] == "2025-10"  # the balance sheet still compares with the same month last year
+
+
+@pytest.mark.parametrize(("kind", "month", "opens"), [
+    ("Month", "2026-01", "2025-12"), ("Quarter", "2026-09", "2026-06"), ("Year to date", "2026-10", "2025-12"),
+    ("Year to date", "2026-01", "2025-12"), ("Year", "2026-12", "2025-12"),
+])
+def test_a_period_opens_at_the_month_end_before_it(kind, month, opens):
+    assert queries.period_before(kind, queries.period_of(kind, month))["end"] == opens
 
 
 # ---------------------------------------------------------------- the page
@@ -388,6 +427,7 @@ def test_the_toggle_switches_the_page_and_the_query_string_remembers_it(tmp_path
     flow = page.tabs[2].table[0].value.set_index("Line")
     assert flow.loc["Not explained by the transactions"].tolist() == ["$0", "—", "—"]
     assert flow.loc["Net change in cash"].tolist() == ["$105", "—", "—"]
+    assert "for October 2026, from the end of September 2026, beside September 2026" in page.tabs[2].caption[0].value
 
     opened = AppTest.from_file(dashboard, default_timeout=60)
     opened.query_params["mode"] = "finance"

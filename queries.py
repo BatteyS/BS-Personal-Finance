@@ -61,8 +61,9 @@ def cents(value: float) -> float:
 
 
 def money(value: float) -> str:
-    """Whole dollars: "$1,850", "-$500"."""
-    return f"-${-value:,.0f}" if value < 0 else f"${value:,.0f}"
+    """Whole dollars: "$1,850", "-$500", and "$0" for less than half a dollar either way."""
+    dollars = f"${abs(value):,.0f}"
+    return f"-{dollars}" if value < 0 and dollars != "$0" else dollars
 
 
 def plain_markdown(text: str) -> str:
@@ -104,7 +105,7 @@ def money_cents(value: float) -> str:
 
 def signed_money(value: float) -> str:
     """Whole dollars with a plus on gains: "+$1,850", "$0", "-$500"."""
-    return f"+{money(value)}" if value > 0 else money(value)
+    return f"+{money(value)}" if value > 0 and money(value) != "$0" else money(value)
 
 
 def month_label(month: str) -> str:
@@ -159,7 +160,7 @@ def cap_status(month: str, db_path: Path | None = None) -> pd.DataFrame:
     """
     year, number = int(month[:4]), int(month[5:7])
     if year not in config.CAPS:
-        raise MissingCapsError(f"config.py has no caps for {year}; add a {year} row to CAPS to see the bars.")
+        raise MissingCapsError(f"config.py has no caps for {year}; add a {year} row to CAPS to see this month.")
     tracked = {spec["cap_key"] for spec in config.ACCOUNTS.values() if spec.get("cap_key")} | config.PLANNED_CAPS
     rows = []
     for cap_key, cap in config.CAPS[year].items():
@@ -189,11 +190,6 @@ def brokerage_inflow_by_month(db_path: Path | None = None) -> pd.Series:
     """Net money into brokerage from your other accounts, by month (withdrawals count negative)."""
     rows = read(INFLOW_SQL, db_path=db_path)
     return rows.groupby("month")["amount"].sum().round(2)
-
-
-def brokerage_inflow(month: str, db_path: Path | None = None) -> float:
-    """Net money into brokerage in one month."""
-    return cents(brokerage_inflow_by_month(db_path).get(month, 0.0))
 
 
 # verdict, brokerage_year_to_date and trend take the inflow series and the income and spending
@@ -570,13 +566,16 @@ def balance_rows(db_path: Path | None = None) -> pd.DataFrame:
 def month_end_balance(kind: str, account_readings: pd.DataFrame, account_rows: pd.DataFrame, month: str,
                       reach_from: date | None = None, end: date | None = None) -> dict | None:
     """One account's balance at a month end, from its readings (oldest first) and its transactions:
-    {"balance", "as_of" (the reading's date), "exact", "estimated"}, or None when it can't be known.
+    {"balance", "as_of" (the reading's date), "exact", "estimated", "adjusted" (an investment reading
+    from after the month end, less the money put in since)}, or None when it can't be known.
 
     For a cash, credit or loan account: the reading nearest the month end, adjusted by the
     transactions between the two dates (added when the reading comes first, taken off when it
     comes after), which is exact since the exports carry every transaction. For an investment
     account: the reading within READING_WINDOW_DAYS of the month end (exact), else the latest
-    earlier one, carried forward (not exact), since the market has moved since.
+    earlier one, carried forward (not exact), since the market has moved since. A reading from after
+    the month end leaves out the money put in since: it was still in the account it came from then,
+    or not paid in yet, and it is the next month's money in.
 
     A month end more than READING_WINDOW_DAYS before the first reading is reached only on or after
     reach_from, the earliest transaction from the account's institution: before it, the exports
@@ -594,46 +593,62 @@ def month_end_balance(kind: str, account_readings: pd.DataFrame, account_rows: p
         if reach_from is None or end < reach_from:
             return None
         if kind in config.INVESTMENT_KINDS:
-            between = account_rows[(account_rows["date"] > end) & (account_rows["date"] <= first["as_of"])]
-            put_in = between.loc[(between["transfer"] == 1) | between["category"].isin(MONEY_IN_CATEGORIES), "amount"].sum()
+            put_in = money_in_after(account_rows, end, first["as_of"])
             return {"balance": cents(first["balance"] - put_in), "as_of": first["as_of"], "exact": False,
-                    "estimated": True}
+                    "estimated": True, "adjusted": False}
     distance = account_readings["as_of"].map(lambda day: abs((day - end).days))
     nearest = account_readings.loc[distance.idxmin()]
     if kind in config.INVESTMENT_KINDS:
         if distance.min() <= READING_WINDOW_DAYS:
-            return {"balance": cents(nearest["balance"]), "as_of": nearest["as_of"], "exact": True, "estimated": False}
+            put_in = money_in_after(account_rows, end, nearest["as_of"])
+            return {"balance": cents(nearest["balance"] - put_in), "as_of": nearest["as_of"], "exact": True,
+                    "estimated": False, "adjusted": put_in != 0}
         earlier = account_readings[account_readings["as_of"] <= end]
         if earlier.empty:
             return None
         last = earlier.iloc[-1]
-        return {"balance": cents(last["balance"]), "as_of": last["as_of"], "exact": False, "estimated": False}
+        return {"balance": cents(last["balance"]), "as_of": last["as_of"], "exact": False, "estimated": False,
+                "adjusted": False}
     as_of = nearest["as_of"]
     if as_of <= end:
         between = account_rows.loc[(account_rows["date"] > as_of) & (account_rows["date"] <= end), "amount"].sum()
     else:
         between = -account_rows.loc[(account_rows["date"] > end) & (account_rows["date"] <= as_of), "amount"].sum()
-    return {"balance": cents(nearest["balance"] + between), "as_of": as_of, "exact": True, "estimated": False}
+    return {"balance": cents(nearest["balance"] + between), "as_of": as_of, "exact": True, "estimated": False,
+            "adjusted": False}
+
+
+def is_money_in(rows: pd.DataFrame) -> pd.Series:
+    """Which of an investment account's rows put money in (or took it out) and weren't the market:
+    its transfer legs and its retirement and employer_match rows."""
+    return (rows["transfer"] == 1) | rows["category"].isin(MONEY_IN_CATEGORIES)
 
 
 def money_in(account_rows: pd.DataFrame, month: str) -> float:
-    """What went into (or out of) an investment account in a month that wasn't the market: its
-    transfer legs and its retirement and employer_match rows."""
-    rows = account_rows[account_rows["month"] == month]
-    own = rows[(rows["transfer"] == 1) | rows["category"].isin(MONEY_IN_CATEGORIES)]
-    return cents(own["amount"].sum())
+    """What went into (or out of) an investment account in a month that wasn't the market."""
+    return cents(account_rows.loc[(account_rows["month"] == month) & is_money_in(account_rows), "amount"].sum())
+
+
+def money_in_after(account_rows: pd.DataFrame, end: date, as_of: date) -> float:
+    """money_in for the days after a month end, up to and including a later reading's: 0 when the
+    reading comes first."""
+    between = (account_rows["date"] > end) & (account_rows["date"] <= as_of)
+    return cents(account_rows.loc[between & is_money_in(account_rows), "amount"].sum())
 
 
 def as_of_label(kind: str, as_of: date, exact: bool, month: str, estimated: bool = False,
-                end: date | None = None) -> str:
+                end: date | None = None, adjusted: bool = False) -> str:
     """How a month-end balance was known: the reading's day; "carried" after it for an older
     investment reading; "est. from" it for an investment balance estimated back from a later
     reading; "from transactions" when a cash, card or loan reading was brought to the month end (or
-    to end, the day the balance is for) by the transactions in between."""
+    to end, the day the balance is for) by the transactions in between, or when an investment
+    reading from after the month end leaves out the money put in since (adjusted)."""
     day = f"{as_of:%b} {as_of.day}"
     if estimated:
         return f"est. from {day}"
     if kind in config.INVESTMENT_KINDS:
+        if adjusted:
+            return f"{day}, from transactions"
         return day if exact else f"{day}, carried"
     return day if as_of == (end or month_end(month)) else f"{day}, from transactions"
 
@@ -661,7 +676,8 @@ def balance_at(kind: str, account_readings: pd.DataFrame, account_rows: pd.DataF
         since = account_readings[account_readings["as_of"] >= start].reset_index(drop=True)
         if not before.empty and not (since["as_of"] <= last_day).any():
             last = before.iloc[-1]
-            return {"balance": cents(last["balance"]), "as_of": last["as_of"], "exact": False, "estimated": False}
+            return {"balance": cents(last["balance"]), "as_of": last["as_of"], "exact": False, "estimated": False,
+                    "adjusted": False}
         account_readings = since
     return month_end_balance(kind, account_readings, account_rows, month, reach_from, end)
 
@@ -745,8 +761,8 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
     "months": those months; "by_kind": a table of each kind's total per month (debts negative);
     "by_account": each account's month-end balance per month, a column per account key that has
     one in some month, empty (NaN) where it has none; "total": net worth per month; "accounts": one row per account with a balance at the latest
-    month end (key, name, kind, balance, as_of, exact, estimated, change, money_in, growth; the
-    last three None when they can't be known); "estimated": the months whose net worth includes an
+    month end (key, name, kind, balance, as_of, exact, estimated, adjusted, change, money_in, growth;
+    the last three None when they can't be known); "estimated": the months whose net worth includes an
     estimate; "latest" and "previous": those months; "change": net worth's change since the
     previous month end; "start_point": the history's first day when it isn't the first of "months" ({"day",
     "by_account", "total"}), the chart's first point; "market": the investment accounts' growth, summed, when every one with a
@@ -792,11 +808,11 @@ def net_worth(today: date | None = None, db_path: Path | None = None) -> dict:
         if investment and before and now["exact"] and before["exact"]:
             growth = cents(now["balance"] - before["balance"] - put_in)
         rows.append({"key": key, "name": spec["name"], "kind": spec["kind"], "balance": now["balance"],
-                     "as_of": now["as_of"], "exact": now["exact"], "estimated": now["estimated"],
+                     "as_of": now["as_of"], "exact": now["exact"], "estimated": now["estimated"], "adjusted": now["adjusted"],
                      "change": cents(now["balance"] - before["balance"]) if before else None,
                      "money_in": put_in, "growth": growth})
-    accounts = pd.DataFrame(rows, columns=["key", "name", "kind", "balance", "as_of", "exact", "estimated", "change",
-                                           "money_in", "growth"])
+    accounts = pd.DataFrame(rows, columns=["key", "name", "kind", "balance", "as_of", "exact", "estimated", "adjusted",
+                                           "change", "money_in", "growth"])
     for column in ("change", "money_in", "growth"):  # None where a figure can't be known, never NaN
         accounts[column] = accounts[column].astype(object).where(accounts[column].notna(), None)
     change = cents(total[latest] - total[previous]) if previous else None
@@ -821,7 +837,7 @@ def from_outside(kind: str, rows: pd.DataFrame) -> pd.Series:
     if kind not in config.INVESTMENT_KINDS:
         return rows["category"] != "investment"
     named = {*config.INCOME_CATEGORIES, *config.SPENDING_CATEGORIES} - {"uncategorized"}
-    return (rows["transfer"] == 1) | rows["category"].isin(MONEY_IN_CATEGORIES) | rows["category"].map(config.parent).isin(named)
+    return is_money_in(rows) | rows["category"].map(config.parent).isin(named)
 
 
 def assets_since(worth: dict, points: dict[str, date], start: date,
@@ -903,7 +919,8 @@ HOLDING_COLUMNS = ["key", "as_of", "symbol", "description", "quantity", "price",
 def holdings(accounts: pd.DataFrame, db_path: Path | None = None) -> pd.DataFrame:
     """What each investment account in net_worth's accounts table held: the holdings recorded with
     the reading its balance is (a real one or a carried one), so an account's holdings add up to
-    its balance. An estimated balance has none, since it comes from a later reading less the money
+    its balance, or to that and the money put in after the month end, which an adjusted balance
+    leaves out. An estimated balance has none, since it comes from a later reading less the money
     put in since; nor does a typed balance. Cash accounts are left out: their balance is brought to
     the month end by transactions, so a positions download's money-market line wouldn't match it.
 
@@ -983,6 +1000,14 @@ def previous_period(kind: str, period: dict) -> dict:
     if kind == "Year to date":
         return period_of(kind, shift(period["end"], -12))
     return period_of(kind, shift(period["end"], -len(period["months"])))
+
+
+def period_before(kind: str, period: dict) -> dict:
+    """The period that ends the day before one starts, whose closing balances the cash flow opens
+    with: the previous one, but for year to date the whole year before."""
+    if kind == "Year to date":
+        return period_of("Year", shift(period["months"][0], -1))
+    return previous_period(kind, period)
 
 
 def periods(kind: str, today: date | None = None, db_path: Path | None = None) -> list[dict]:

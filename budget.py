@@ -105,11 +105,8 @@ def budget_path() -> Path:
 
 def load(path: Path) -> dict:
     """Read and check a budget file. Raises BudgetError naming the first problem."""
-    try:
-        with path.open("rb") as file:
-            budget = tomllib.load(file)
-    except tomllib.TOMLDecodeError as error:
-        raise BudgetError(f"{path.name} isn't valid TOML: {error}") from None
+    budget = config.load_toml(path, BudgetError)
+    check_shapes(budget, path.name)
     for section, keys in INPUTS.items():
         for key in keys:
             if key not in budget.get(section, {}):
@@ -123,8 +120,9 @@ def load(path: Path) -> dict:
     if budget["hsa"]["employer"] > budget["hsa"]["limit"]:
         raise BudgetError(f"{path.name}: [hsa] employer can't be more than the limit, which covers both")
     brackets = budget["tax"]["federal_brackets"]
-    if (not brackets or any(not isinstance(bracket, list) or len(bracket) != 2 or not all(map(is_number, bracket))
-                            for bracket in brackets) or brackets[0][0] != 0):
+    if (not isinstance(brackets, list) or not brackets
+            or any(not isinstance(bracket, list) or len(bracket) != 2 or not all(map(is_number, bracket)) for bracket in brackets)
+            or brackets[0][0] != 0):
         raise BudgetError(f"{path.name}: federal_brackets is a list of [over, rate] pairs starting at [0, rate]")
     if any(later[0] <= earlier[0] for earlier, later in zip(brackets, brackets[1:])):
         raise BudgetError(f"{path.name}: federal_brackets go from the lowest up, each over a larger amount than the last")
@@ -158,6 +156,17 @@ def load(path: Path) -> dict:
         raise BudgetError(f"{path.name}: exactly one line must take the surplus (from = \"surplus\")")
     check_adjustments(budget, path.name)
     return budget
+
+
+def check_shapes(budget: dict, name: str) -> None:
+    """Check that each input section is one table and each kind of line a list of tables, before
+    anything reads them; raises BudgetError saying how to write the header."""
+    for section in INPUTS:
+        if not isinstance(budget.get(section, {}), dict):
+            raise BudgetError(f"{name}: write {section} as one [{section}] table, "
+                              "with its values on the lines under that header")
+    for kind in ("line", "adjustment", "class"):
+        config.table_list(budget, kind, name, BudgetError)
 
 
 def is_number(value) -> bool:
@@ -432,7 +441,7 @@ def tax_calculation(budget: dict) -> dict[str, float]:
     taxable_wages = salary - retirement - hsa_payroll - premium
     federal_taxable = max(0.0, taxable_wages - tax["federal_standard_deduction"])
     federal = federal_income_tax(federal_taxable, tax["federal_brackets"]) if "federal_income_tax" in taken else 0.0
-    fica_wages = salary - hsa_payroll - premium  # the 401(k) doesn't reduce FICA wages; payroll HSA and premium do
+    fica_wages = max(0.0, salary - hsa_payroll - premium)  # the 401(k) doesn't reduce FICA wages; payroll HSA and premium do
     social_security = (min(fica_wages, tax["social_security_wage_base"]) * tax["social_security_rate"]
                        if "social_security" in taken else 0.0)
     medicare = fica_wages * tax["medicare_rate"] if "medicare" in taken else 0.0
@@ -516,7 +525,7 @@ def month_amounts(budget: dict, year: int) -> pd.DataFrame:
     for line, amounts in zip(budget["line"], own):
         source = line.get("from")
         if source == "commuter_benefit":
-            covered = typed.get(line["covers"], [monthly_from.get(line["covers"], 0.0)] * 12)
+            covered = typed.get(line["covers"], [0.0] * 12)
             rows.append([-min(amount, budget["income"]["commuter_benefit_cap_monthly"]) for amount in covered])
         elif source == "surplus":
             rows.append(None)
@@ -582,8 +591,7 @@ def line_items(budget: dict, year: int | None = None) -> pd.DataFrame:
     for line in budget["line"]:
         source = line.get("from")
         if source == "commuter_benefit":
-            monthly = -min(typed.get(line["covers"], monthly_from.get(line["covers"], 0.0)),
-                           budget["income"]["commuter_benefit_cap_monthly"])
+            monthly = -min(typed.get(line["covers"], 0.0), budget["income"]["commuter_benefit_cap_monthly"])
         elif source == "surplus":
             monthly = None  # filled in below, once every other line is known
         elif source:
@@ -649,7 +657,6 @@ def summary_by_class(budget: dict, lines: pd.DataFrame) -> tuple[pd.DataFrame, p
         return [math.fsum(lines.loc[mask, "annual"])] if year_touched else []
 
     by_class = lines.groupby("class")["monthly"].sum()
-    surplus = by_class.get("Surplus", 0.0)
     split = with_totals([
         ("Gross income", gross),
         *[(CLASS_LABELS.get(name, name), by_class.get(name, 0.0), *annual(lines["class"] == name))
@@ -1000,72 +1007,6 @@ def changed_inputs(plan: dict, inputs: dict[str, dict]) -> dict[str, dict]:
             if (changed := {key: value for key, value in values.items() if plan[section].get(key) != value})}
 
 
-def line_rows(budget: dict) -> list[dict]:
-    """Every line as the page's line editor shows it: group, item and class; the monthly amount of a
-    typed line, None for a calculated one, which says so; the category it's compared with; its note."""
-    return [{"group": line["group"], "item": line["item"], "class": line["class"], "monthly": line.get("monthly"),
-             "calculated": "calculated" if "from" in line else "", "category": line_category(line),
-             "note": line.get("note", "")} for line in budget["line"]]
-
-
-def edited_lines(lines: list[dict], rows: list[dict], classes: list[str] = CLASSES) -> list[tuple[int | None, dict]]:
-    """The line editor's rows as lines for with_lines, each with the position it was edited from.
-    A row's `at` is the position of the line it shows; a row without one is new and goes just
-    before the surplus line, as the interview puts new lines, unless it was left blank. A category
-    is written only when it isn't the item's default or the line already had one, and a renamed
-    line stays covered by the commuter benefit that covered it. Raises BudgetError naming the first
-    row that can't be used."""
-    kept: list[tuple[int, dict]] = []
-    new: list[tuple[None, dict]] = []
-    for number, row in enumerate(rows, start=1):
-        at = row.get("at")
-        original = lines[at] if at is not None else {}
-        group, item = cell_text(row.get("group")), cell_text(row.get("item"))
-        if at is None and not any([group, item, cell_text(row.get("note")), cell_text(row.get("category")),
-                                   not missing(row.get("monthly"))]):
-            continue  # a row added and left blank
-        if not group or not item:
-            raise BudgetError(f"{item or f'Row {number}'}: each line needs a group and a line item")
-        if row.get("class") not in classes:
-            raise BudgetError(f"{item}: class must be one of {', '.join(classes)}")
-        line = {**original, "group": group, "item": item, "class": row["class"]}
-        monthly = row.get("monthly")
-        if "from" in original:
-            if not missing(monthly):
-                raise BudgetError(f"{item} is calculated, so it takes no monthly amount: its inputs are on Assumptions & taxes")
-        elif missing(monthly):
-            raise BudgetError(f"{item}: type its monthly amount")
-        elif monthly < 0:
-            raise BudgetError(f"{item}: the monthly amount is zero or more")
-        else:
-            line["monthly"] = plain_number(monthly)
-        note = cell_text(row.get("note"))
-        if note:
-            line["note"] = note
-        else:
-            line.pop("note", None)
-        category = cell_text(row.get("category")) or None
-        if "category" in original or category != DEFAULT_CATEGORIES.get(item):
-            line["category"] = category or ""
-        if at is None:
-            new.append((None, line))
-        else:
-            kept.append((at, line))
-    renamed = {lines[at]["item"]: line["item"] for at, line in kept if lines[at]["item"] != line["item"]}
-    for _, line in kept:
-        if line.get("covers") in renamed:
-            line["covers"] = renamed[line["covers"]]
-    surplus_at = next(index for index, line in enumerate(lines) if line.get("from") == "surplus")
-    if surplus_at not in [at for at, _ in kept]:
-        raise BudgetError("The surplus line can't be removed: it takes whatever gross pay the other lines leave")
-    edited: list[tuple[int | None, dict]] = []
-    for at, line in kept:
-        if at == surplus_at:
-            edited += new
-        edited.append((at, line))
-    return edited
-
-
 def set_toml_value(table, key: str, value, render=toml_value) -> None:
     """Set key in a tomlkit table to value, written as `render` writes it (toml_value), unless it
     already holds that value, so what didn't change stays exactly as it was written. A comment after
@@ -1401,17 +1342,13 @@ def gathered(lines: list[tuple[int | None, dict]]) -> list[tuple[int | None, dic
     return [entry for group in groups for entry in lines if entry[1]["group"] == group]
 
 
-def with_lines(text: str, lines: list[tuple[int | None, dict]], gather: bool = False) -> str:
+def with_lines(text: str, lines: list[tuple[int | None, dict]]) -> str:
     """budget.toml's text with these lines in place of its [[line]] tables, in the order given. Each
     line comes with the position of the table it was edited from, or None when it's new. Lines are
     written group by group, in the groups' order of first appearance, so a file whose groups aren't
     together is gathered; when that is the file's order already, tables stay where they are, and lines
-    that are the file's own, untouched, give the text back byte for byte (unless `gather`, for a save
-    that changes something else). A comment directly above a table moves with it."""
-    current = tomllib.loads(text).get("line", [])
-    if not gather and [(index, line) for index, line in enumerate(current)] == [
-            (origin, line) for origin, line in lines if origin is not None] and all(o is not None for o, _ in lines):
-        return text
+    that are the file's own, untouched, give the text back byte for byte. A comment directly above a
+    table moves with it."""
     result = replace_tables(text, "line", LINE_KEYS, gathered(lines))
     return result if result.endswith("\n") else result + "\n"
 
@@ -1802,13 +1739,6 @@ def add_back_lines(plan: dict, result: list, classes: list, labels: list[str]) -
     return result, classes, notes
 
 
-def add_back(plan: dict, labels: list[str]) -> dict:
-    """An edit that adds starter lines back (labels from starter_missing)."""
-    base = base_edit(plan)
-    result, classes, notes = add_back_lines(plan, base["line"], base["class"], labels)
-    return build_edit(plan, result, classes, notes)
-
-
 def edited_groups(plan: dict, rows: list[dict], delete_lines: bool = False, new_group: dict | None = None,
                   starter: list[str] = ()) -> dict:
     """The Groups editor as an edit: rows sorted by No., a renamed group's lines taking its name, a
@@ -2033,7 +1963,8 @@ def print_summary(plan: dict) -> None:
     """The summary by class, as the top of the spreadsheet's Budget tab shows it."""
     split, _ = summary_by_class(plan, line_items(plan))
     for row in split.itertuples():
-        print(f"{row.label:<45} {row.monthly:>12,.2f} a month  {row.share:>6.1%}")
+        label = row.label.replace("→", "->")  # not in the encoding Windows writes a file or a pipe in
+        print(f"{label:<45} {row.monthly:>12,.2f} a month  {row.share:>6.1%}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2041,6 +1972,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check the budget, or fill it in by answering questions.")
     parser.add_argument("--interview", action="store_true", help="ask for every amount and write budget.toml")
     args = parser.parse_args(argv)
+    sys.stdout.reconfigure(errors="replace")  # nor may a name of yours be: it shows a "?" there
     path = budget_path()
     try:
         if args.interview:

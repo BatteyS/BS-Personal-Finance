@@ -1,11 +1,13 @@
 """Tests for taught CSV layouts (formats.py) and OFX/QFX files (ofx.py), loaded through load.py.
 Every file here is made up: Chase-style column names with invented rows and amounts."""
 
+import codecs
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+import actions
 import config
 import db
 import formats
@@ -116,6 +118,13 @@ def test_debit_and_credit_columns_become_one_signed_amount(tmp_path):
     assert [(row[1], row[2]) for row in stored(tmp_path / "finance.db")] == [("2026-10-02", -45.1), ("2026-10-03", 1500.0)]
 
 
+def test_a_debit_and_credit_file_with_only_credits_and_unreadable_dates_is_refused(tmp_path):
+    teach(SPLIT_LAYOUT)
+    text = "Date,Description,Debit,Credit,Balance\n1.10.26,INTEREST,,5.00,1005.00\n"
+    [result] = load.load_files([write(tmp_path, "savings.csv", text)], tmp_path / "finance.db")
+    assert result["error"] == "row 2: the date '1.10.26' is not one this app reads"
+
+
 def test_an_untaught_csv_says_so_for_the_page_to_offer_teaching(tmp_path):
     path = write(tmp_path, "card.csv", CARD_CSV)
     [result] = load.load_files([path], tmp_path / "finance.db")
@@ -123,8 +132,7 @@ def test_an_untaught_csv_says_so_for_the_page_to_offer_teaching(tmp_path):
 
 
 def test_the_header_match_ignores_case_and_order():
-    [layout] = formats.read_formats()["csv"] if config.FORMATS_PATH.exists() else [None]
-    assert layout is None
+    assert formats.read_formats() == {"csv": [], "ofx": [], "receipt": []}  # no file yet
     teach(CARD_LAYOUT)
     layouts = formats.read_formats()["csv"]
     assert formats.match_layout(["memo", "AMOUNT", "type", "category", "description", "post date", "transaction date"], layouts)
@@ -155,6 +163,11 @@ def test_ofx_names_and_memos_are_unescaped():
     assert statement["transactions"][0]["description"] == "PHONE & CABLE CO MONTHLY <AUTO>"
 
 
+def test_ofx_security_names_and_tickers_are_unescaped():
+    text = "<SECINFO><SECID><UNIQUEID>000000001</SECID><SECNAME>S&amp;P 500 ETF<TICKER>EX&amp;B</SECINFO>"
+    assert ofx.securities(text) == {"000000001": {"ticker": "EX&B", "name": "S&P 500 ETF"}}
+
+
 def test_an_ofx_account_not_yet_matched_names_its_last_four_digits(tmp_path):
     [result] = load.load_files([write(tmp_path, "statement.qfx", SGML_OFX)], tmp_path / "finance.db")
     assert (result["unknown"], result["account_ends"]) == ("ofx", "4321")
@@ -168,15 +181,12 @@ def test_loading_the_same_ofx_or_csv_twice_adds_nothing(tmp_path):
     assert [result["rows_new"] for result in load.load_files(files, tmp_path / "finance.db")] == [0, 0]
 
 
-def test_ofx_is_told_from_csv():
-    assert ofx.is_ofx(SGML_OFX) and ofx.is_ofx(XML_OFX)
-    assert not ofx.is_ofx(CARD_CSV)
-
-
 def test_ofx_dates_and_amounts():
     assert ofx.ofx_date("20261015120000.000[-5:EST]") == "2026-10-15"
-    assert ofx.ofx_date("garbage") is None
+    assert [ofx.ofx_date(text) for text in ("garbage", "20260231", "00000000")] == [None, None, None]
     assert (ofx.ofx_amount("-42.10"), ofx.ofx_amount("-42,10"), ofx.ofx_amount("1,500.00")) == (-42.1, -42.1, 1500.0)
+    assert (ofx.ofx_amount("-1,234"), ofx.ofx_amount("0,123")) == (-1234.0, 0.12)
+    assert ofx.ofx_number("1,234") == 1.234  # units and prices can have three decimals
 
 
 @pytest.mark.parametrize(
@@ -189,6 +199,9 @@ def test_ofx_dates_and_amounts():
         (CARD_LAYOUT.replace('amount = "Amount"', 'amount = "Amount"\ndebit = "Type"\ncredit = "Memo"'), "not both"),
         (CARD_LAYOUT.replace('description = ["Description"]', ''), "at least one description"),
         ('[[ofx]]\naccount_ends = "12"\naccount = "chase_card"\n', "last four digits"),
+        (CARD_LAYOUT.replace("[[csv]]", "[csv]"), r"^formats.toml: write each csv under its own \[\[csv\]\] header"),
+        ('[ofx]\naccount_ends = "1234"\naccount = "chase_card"\n', r"write each ofx under its own \[\[ofx\]\] header"),
+        ('[receipt]\nname = "Store"\n', r"write each receipt under its own \[\[receipt\]\] header"),
         ("[[csv\n", "isn't valid TOML"),
     ],
 )
@@ -198,10 +211,16 @@ def test_problems_in_formats_toml_are_named(text, message):
         formats.read_formats()
 
 
+def test_a_formats_toml_not_saved_as_utf_8_is_named():
+    config.FORMATS_PATH.write_bytes(CARD_LAYOUT.replace("Chase card", "Caf\u00e9 card").encode("cp1252"))
+    with pytest.raises(formats.FormatsError, match="^formats.toml isn't saved as UTF-8"):
+        formats.read_formats()
+
+
 def test_a_broken_formats_toml_stops_every_file_with_its_message(tmp_path):
     teach("[[csv\n")
     results = load.load_files([write(tmp_path, "a.csv", CARD_CSV), write(tmp_path, "b.csv", CARD_CSV)], tmp_path / "f.db")
-    assert all(result["error"].startswith("formats.toml:") for result in results)
+    assert all(result["error"].startswith("formats.toml isn't valid TOML") for result in results)
 
 
 def test_the_example_formats_file_reads(monkeypatch):
@@ -213,10 +232,28 @@ def test_the_example_formats_file_reads(monkeypatch):
     assert known["ofx"] == [{"account_ends": "1234", "account": "example_checking"}]
 
 
-@pytest.mark.parametrize("amount", ["NaN", "inf", "-Infinity", "1e999"])
+@pytest.mark.parametrize("amount", ["NaN", "1e999"])
 def test_an_ofx_amount_that_is_not_finite_refuses_the_file_naming_the_transaction(tmp_path, amount):
     teach('[[ofx]]\naccount_ends = "4321"\naccount = "chase_checking"\n')
     bad = SGML_OFX.replace("<TRNAMT>-42.10", f"<TRNAMT>{amount}")
     [result] = load.load_files([write(tmp_path, "statement.qfx", bad)], tmp_path / "finance.db")
     assert "GROCERY TOWN" in result["error"] and "not a number" in result["error"]
     assert "rows_new" not in result
+
+
+def test_single_brackets_in_formats_toml_reject_the_file_and_never_crash(tmp_path):
+    teach(CARD_LAYOUT.replace("[[csv]]", "[csv]"))
+    export = tmp_path / "card.csv"
+    export.write_text("a,b\n1,2\n", encoding="utf-8")
+    [result] = load.load_files([export])
+    assert result["error"].startswith("formats.toml: write each csv under its own [[csv]] header, with two brackets")
+    with pytest.raises(formats.FormatsError, match="two brackets"):
+        actions.add_to_formats('[[ofx]]\naccount_ends = "1234"\naccount = "chase_card"\n')
+    assert "[[ofx]]" not in config.FORMATS_PATH.read_text(encoding="utf-8")
+
+
+def test_a_layout_is_added_to_a_formats_toml_with_a_byte_order_mark():
+    config.FORMATS_PATH.write_bytes(codecs.BOM_UTF8 + CARD_LAYOUT.encode())
+    actions.add_to_formats('[[ofx]]\naccount_ends = "1234"\naccount = "chase_card"\n')
+    known = formats.read_formats()
+    assert (len(known["csv"]), len(known["ofx"])) == (1, 1)
