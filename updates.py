@@ -2,6 +2,7 @@
 
     uv run updates.py           # say the version, and whether there's a newer one
     uv run updates.py update    # bring this copy up to date
+    uv run --no-project updates.py update FOLDER    # bring the copy in FOLDER up to date
 
 A copy is a clone of the public repository, BS-Personal-Finance, whose releases are commits named
 "BS-Personal-Finance-v1.20" and so on, numbered after the change they were published for. An
@@ -14,7 +15,9 @@ A file the update adds that this copy already has, untracked, is no change of yo
 very same file (a tool wrote it before the repository started tracking it): the update's copy takes
 its place, and it goes back if the update then fails. One that isn't the same stops the update,
 changing nothing, and is named. Personal Finance on the Desktop runs the update each time it starts
-the page (launch.sh). The page's sidebar names its version beside the monogram, and shows an Update
+the page (launch.sh). The installers run the newest one, fetched from the repository, on the copy
+they find (the last form above): a copy's own may be too old to follow a rewritten history. So this
+file imports nothing but Python's own modules. The page's sidebar names its version beside the monogram, and shows an Update
 button when a newer one is out. A copy with no git history, the container, reads its version from
 the VERSION file an export writes. The private repository the releases are exported from has none
 in its history, so it goes by the pull requests merged into it: "#42 · d037abf".
@@ -118,9 +121,7 @@ def describe(root: Path = ROOT) -> dict:
 
 
 def version(root: Path = ROOT) -> str:
-    """This copy's version as the page shows it (describe): "v1.2", "v1.2 +3", "#42 · d037abf",
-    with " · edited" when its files differ from its commit; outside a git checkout, what VERSION
-    says, or ""."""
+    """This copy's version as the page shows it (describe)."""
     return describe(root)["version"]
 
 
@@ -261,10 +262,8 @@ def update(root: Path = ROOT) -> tuple[bool, str]:
             return False, "The update didn't go through: git couldn't compare this copy with the repository's, so nothing was changed."
         kept = ""
         if how in ("behind", "rewritten"):
-            # A file the update adds that's already here, untracked, makes git refuse the whole
-            # update: a tool wrote it before the repository tracked it (Flightdeck's
-            # flightdeck.app.toml). The very same file is set aside for the update's copy; one
-            # that isn't the same stops the update before anything is changed.
+            # The very same file (Flightdeck wrote flightdeck.app.toml before the repository tracked it) is
+            # set aside for the update's copy; one that differs stops the update before anything is changed.
             clashes = in_the_way(root)
             if clashes is None:
                 return False, "The update didn't go through: git couldn't list the files it brings, so nothing was changed."
@@ -310,8 +309,8 @@ def update(root: Path = ROOT) -> tuple[bool, str]:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if argv == ["update"]:
-        changed, message = update()
+    if argv[:1] == ["update"] and len(argv) <= 2:
+        changed, message = update(Path(argv[1]) if len(argv) == 2 else ROOT)
         print(message)
         return 0 if changed or message.startswith("Already") else 1
     print(f"This copy: {version() or 'not a git checkout'}")

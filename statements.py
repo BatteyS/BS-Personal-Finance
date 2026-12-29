@@ -186,7 +186,9 @@ def period_figures(months: list[str], data_months: set[str], db_path: Path | Non
     month of the period has any: salary, your own income categories (nonzero), employer
     contributions, investment income (and the part of it kept in investment accounts), expenses by
     category (net, positive, nonzero), the totals and net income, contributions by cap, the cash
-    legs to investment and loan accounts, and the non-cash investing memo."""
+    legs to investment and loan accounts, the non-cash investing memo, the pay received in
+    investment accounts less the bills paid from them, the cards paid from them, and the fees and
+    rebates in cash accounts."""
     if not any(month in data_months for month in months):
         return None
     first, last = months[0], months[-1]
@@ -208,6 +210,9 @@ def period_figures(months: list[str], data_months: set[str], db_path: Path | Non
         "contributions": queries.contributions_between(first, last, db_path),
         "legs": queries.cash_legs(first, last, db_path),
         "non_cash": queries.non_cash_investing(first, last, db_path),
+        "in_investments": queries.in_investment_accounts(first, last, db_path),
+        "cards_paid": queries.cards_paid_from_investments(first, last, db_path),
+        "cash_fees": queries.cash_fees(first, last, db_path),
     }
     figures["total_income"] = queries.cents(figures["salary"] + figures["other_income"].sum() + figures["employer"]
                                             + figures["investment_income"])
@@ -334,15 +339,17 @@ def flow_figures(figures: dict | None, balances: dict[str, dict[str, dict]], sta
     net_income = figure(figures, "net_income")
     kept = None if figures is None else queries.cents(-figures["kept"])
     employer = None if figures is None else queries.cents(-figures["employer"])
+    direct = None if figures is None else queries.cents(figures["cards_paid"] - figures["in_investments"])
+    fees = figure(figures, "cash_fees")
     cards = difference(owed_on_cards(balances, end), owed_on_cards(balances, start))
-    operating = add([net_income, kept, employer, cards])
+    operating = add([net_income, kept, employer, direct, fees, cards])
     investing = legs_to(figures, config.INVESTMENT_KINDS)
     financing = legs_to(figures, {"loan"})
     change = add([operating, investing, financing])
     cash_start, cash_end = kind_total(balances, start, "cash"), kind_total(balances, end, "cash")
     unexplained = difference(difference(cash_end, cash_start), change)
-    return {"net_income": net_income, "kept": kept, "employer": employer, "cards": cards, "operating": operating,
-            "investing": investing, "financing": financing, "change": change,
+    return {"net_income": net_income, "kept": kept, "employer": employer, "direct": direct, "fees": fees,
+            "cards": cards, "operating": operating, "investing": investing, "financing": financing, "change": change,
             "cash_start": cash_start, "cash_end": cash_end, "unexplained": unexplained,
             "non_cash": figure(figures, "non_cash")}
 
@@ -353,7 +360,8 @@ def cash_flow(period: dict, today: date | None = None, db_path: Path | None = No
     "start": the month ends of its balances, None without any}. Each column starts from the month
     end just before its first month (for year to date, last December's). The last line, what the
     balance sheets' change in cash doesn't explain, is zero when every transaction is categorized
-    and every transfer matched."""
+    and every transfer matched, unless a transfer's two sides are dated on either side of the
+    period's start or end. Fees and rebates in cash accounts show only when either column has any."""
     months, balances = queries.month_end_balances(today, db_path)
     data_months = set(queries.months(db_path))
 
@@ -367,10 +375,15 @@ def cash_flow(period: dict, today: date | None = None, db_path: Path | None = No
     now = flow_figures(period_figures(period["months"], data_months, db_path), balances, start, end)
     prior = flow_figures(period_figures(previous["months"], data_months, db_path), balances, *ends(previous))
 
+    fees = []
+    if now["fees"] or prior["fees"]:
+        fees.append(line("Fees and rebates in cash accounts", "line", *pair(now, prior, "fees")))
     lines = [line("Operating activities", "section"),
              line("Net income", "line", *pair(now, prior, "net_income")),
              line("Investment income kept in investment accounts", "line", *pair(now, prior, "kept")),
              line("Employer contributions, received in retirement accounts", "line", *pair(now, prior, "employer")),
+             line("Bills paid from investment accounts, and pay received in them", "line", *pair(now, prior, "direct")),
+             *fees,
              line("Increase (decrease) in credit card balances", "line", *pair(now, prior, "cards")),
              line("Net cash from operating activities", "subtotal", *pair(now, prior, "operating")),
              line("Investing activities", "section"),

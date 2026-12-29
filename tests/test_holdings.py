@@ -165,6 +165,48 @@ def test_shares_and_prices_keep_their_precision_and_unknowns_are_none(text, numb
     assert load.parse_number(text) == number
 
 
+def with_value(row: str, old: str, new: str) -> str:
+    assert row.count(old) == 1
+    return row.replace(old, new)
+
+
+@pytest.mark.parametrize("cell", ["--", "$", "n/a"])
+def test_a_positions_holding_without_a_readable_value_holds_back_its_own_account_only(tmp_path, cell):
+    db_path = loaded(tmp_path)
+    before = stored_holdings(db_path, "fidelity_brokerage"), balance(db_path, "fidelity_brokerage")
+    rows = [with_value(row, "$140.00", cell) if "WIDGT" in row else row.replace('"$8,000.00"', '"$8,100.00"')
+            for row in HOLDINGS]
+    [result] = load.load_files([write(tmp_path, "again_Portfolio_Positions_Nov-02-2026.csv", positions(rows))], db_path)
+    assert result["unread"] == ["WIDGT in Individual"]
+    assert (result["rows_read"], result["accounts"], result["rows_new"]) == (7, 2, 1)
+    assert "fidelity_brokerage" in result["matched"]  # the file names it, so the form doesn't offer it as renamed
+    assert (stored_holdings(db_path, "fidelity_brokerage"), balance(db_path, "fidelity_brokerage")) == before
+    assert [reading[1] for reading in balance(db_path, "fidelity_401k")] == [8100.0]
+    assert unreconciled(db_path) == []
+
+
+def test_every_unreadable_holding_of_yours_is_named_and_a_blank_value_is_still_skipped(tmp_path):
+    rows = [HOLDINGS[0], with_value(HOLDINGS[1], "$100.00,", "--,"), HOLDINGS[2],
+            "Z00000002,Individual,,WIDGET NOTE,1,,,$,", "Z00000002,Individual,,,1,,,--,",
+            "Z00000002,Individual,BLANK,NO VALUE,1,,,,", "Z00000009,Someone Else,OTHER,NOT YOURS,1,,,--,"]
+    db_path = tmp_path / "finance.db"
+    [result] = load.load_files([write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv", positions(rows))], db_path)
+    assert result["unread"] == [f"{name} in Individual" for name in ("SPAXX", "WIDGET NOTE", "an unnamed holding")]
+    assert result["skipped"] == ["Someone Else"] and result["rows_read"] == 6
+    assert balance(db_path, "fidelity_brokerage") == [] and stored_holdings(db_path, "fidelity_brokerage") == []
+
+
+def test_a_positions_file_with_nothing_readable_stores_nothing_and_the_command_line_says_so(tmp_path, capsys):
+    path = write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv",
+                 positions([with_value(HOLDINGS[3], "$140.00", "--"), with_value(HOLDINGS[5], '"$8,000.00"', "$")]))
+    [result] = load.load_files([path], tmp_path / "finance.db")
+    assert (result["rows_read"], result["rows_new"], result["rows_duplicate"], result["accounts"]) == (2, 0, 0, 0)
+    assert result["as_of"] == "2026-11-02" and result["skipped"] == [] and len(result["unread"]) == 2
+    capsys.readouterr()
+    assert load.main([str(path)]) == 0
+    assert f"{path.name}: no value this app can read for WIDGT in Individual, BONDX in 401(k)." in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------- an OFX investment statement
 
 
@@ -210,6 +252,59 @@ def test_an_account_holding_nothing_reads_zero(tmp_path):
     load.load_files([write(tmp_path, "closed.qfx", empty)], db_path)
     assert stored_holdings(db_path, "other_brokerage") == [("2026-11-02", "", "Cash", None, None, 0.0, None, "ofx")]
     assert balance(db_path, "other_brokerage") == [("2026-11-02", 0.0, "ofx")]
+
+
+@pytest.mark.parametrize(("old", "new", "name"), [
+    ("<MKTVAL>800.00", "<MKTVAL>n/a", "WIDGT"),
+    ("<MKTVAL>1249.93", "", "EXTMF"),
+    ("<MKTVAL>800.00", "<MKTVAL>NaN", "WIDGT"),
+    ("<AVAILCASH>150.07", "<AVAILCASH>n/a", "Cash"),
+    ("<AVAILCASH>150.07", "<AVAILCASH>", "Cash"),
+])
+def test_an_ofx_holding_without_a_readable_value_is_named_and_leaves_the_balance_alone(tmp_path, old, new, name):
+    config.FORMATS_PATH.write_text(OFX_MATCH, encoding="utf-8")
+    db_path = tmp_path / "finance.db"
+    load.load_files([write(tmp_path, "first.qfx", INVESTMENT_OFX)], db_path)
+    before = stored_holdings(db_path, "other_brokerage")
+    assert old in INVESTMENT_OFX
+    bad = INVESTMENT_OFX.replace(old, new).replace("TRANSFER IN", "TRANSFER IN AGAIN")
+    [result] = load.load_files([write(tmp_path, "brokerage.qfx", bad)], db_path)
+    assert result["unread"] == [f"{name} in Other brokerage"] and "accounts" not in result
+    assert result["rows_new"] == 1  # its transactions still import
+    assert stored_holdings(db_path, "other_brokerage") == before
+    assert balance(db_path, "other_brokerage") == [("2026-11-02", 2200.0, "ofx")]
+
+
+@pytest.mark.parametrize("second", ["other_brokerage", "fidelity_brokerage"])
+def test_an_unreadable_holding_holds_back_its_own_account_only_and_all_of_it(tmp_path, second):
+    """Two statements in one file, the first with a value that can't be read: on one account, or on two."""
+    config.FORMATS_PATH.write_text(OFX_MATCH + f'\n[[ofx]]\naccount_ends = "6789"\naccount = "{second}"\n', encoding="utf-8")
+    db_path = tmp_path / "finance.db"
+    start, end = INVESTMENT_OFX.index("<INVSTMTRS>"), INVESTMENT_OFX.index("</INVSTMTRS>") + len("</INVSTMTRS>")
+    good = INVESTMENT_OFX[start:end]
+    bad = good.replace("<MKTVAL>800.00", "<MKTVAL>n/a")
+    text = INVESTMENT_OFX[:start] + bad + good.replace("00005678", "00006789") + INVESTMENT_OFX[end:]
+    [result] = load.load_files([write(tmp_path, "both.qfx", text)], db_path)
+    assert result["unread"] == ["WIDGT in Other brokerage"]
+    assert balance(db_path, "other_brokerage") == [] and stored_holdings(db_path, "other_brokerage") == []
+    assert balance(db_path, "fidelity_brokerage") == ([("2026-11-02", 2200.0, "ofx")] if second != "other_brokerage" else [])
+
+
+def test_an_investment_statement_twice_in_one_file_counts_once(tmp_path):
+    config.FORMATS_PATH.write_text(OFX_MATCH, encoding="utf-8")
+    end = INVESTMENT_OFX.index("</INVSTMTRS>") + len("</INVSTMTRS>")
+    text = INVESTMENT_OFX[:end] + INVESTMENT_OFX[INVESTMENT_OFX.index("<INVSTMTRS>"):end] + INVESTMENT_OFX[end:]
+    db_path = tmp_path / "finance.db"
+    load.load_files([write(tmp_path, "brokerage.qfx", text)], db_path)
+    assert balance(db_path, "other_brokerage") == [("2026-11-02", 2200.0, "ofx")]
+    assert len(stored_holdings(db_path, "other_brokerage")) == 3
+
+
+def test_the_command_line_names_an_ofx_holding_it_cannot_read(tmp_path, capsys):
+    config.FORMATS_PATH.write_text(OFX_MATCH, encoding="utf-8")
+    path = write(tmp_path, "brokerage.qfx", INVESTMENT_OFX.replace("<MKTVAL>800.00", "<MKTVAL>n/a"))
+    assert load.main([str(path)]) == 0
+    assert "brokerage.qfx: no value this app can read for WIDGT in Other brokerage." in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------- the holdings behind the tab's balances
@@ -276,8 +371,8 @@ def test_the_tab_lists_each_accounts_holdings_under_its_balance(tmp_path, monkey
     worth = page.tabs[1]
     accounts = worth.table[0].value.set_index("Account")
     opened = [expander for expander in worth.expander if "history" not in expander.label]  # not the start-day control
-    assert [expander.label for expander in opened] == ["Individual · $2,700 · Nov 2", "401(k) · $8,000 · Nov 2"]
-    assert accounts.loc["Individual", "Balance"] == "$2,700" and accounts.loc["401(k)", "Balance"] == "$8,000"
+    assert [expander.label for expander in opened] == ["Individual · $2,700 · Nov 2", "401\\(k\\) · $8,000 · Nov 2"]
+    assert accounts.loc["Individual", "Balance"] == "$2,700" and accounts.loc["401\\(k\\)", "Balance"] == "$8,000"
     table = opened[0].table[0].value.set_index("Symbol")
     assert table.loc["FXAIX"].to_dict() == {"Description": "FIDELITY 500 INDEX FUND", "Shares": "10", "Price": "$250.00",
                                             "Value": "$2,500", "Cost basis": "$2,000", "Gain": "+$500"}

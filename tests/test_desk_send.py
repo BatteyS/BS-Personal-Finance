@@ -3,6 +3,7 @@ on the accounts in tests/accounts.toml, and the only server is one this file sta
 
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import threading
@@ -228,6 +229,54 @@ def test_a_stopped_receiver_keeps_the_message_until_it_is_accepted(tmp_path, des
     assert desk.received[-1][2] == SHARED and not desk_send.waiting()
 
 
+def three_days_waiting(folder: Path) -> list[str]:
+    """Three days' messages kept while analyst-desk was off; returns the days."""
+    url = config.DESK_URL_PATH.read_text(encoding="utf-8")
+    config.DESK_URL_PATH.write_text(closed_port(), encoding="utf-8")
+    for day in ("02", "03", "04"):
+        actions.import_files([export(folder, name=f"Portfolio_Positions_Jan-{day}-2026.csv")])
+    config.DESK_URL_PATH.write_text(url, encoding="utf-8")
+    return ["2026-01-02", "2026-01-03", "2026-01-04"]
+
+
+def test_one_wait_is_enough_to_know_that_nothing_is_there(tmp_path, desk, monkeypatch):
+    days = three_days_waiting(tmp_path)
+    with socket.socket() as silent:  # it takes the connection and never answers
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        config.DESK_URL_PATH.write_text(f"http://127.0.0.1:{silent.getsockname()[1]}/positions", encoding="utf-8")
+        monkeypatch.setattr(desk_send, "TIMEOUT_SECONDS", 0.2)
+        tried, post = [], desk_send._post
+        monkeypatch.setattr(desk_send, "_post", lambda body: tried.append(body["day"]) or post(body))
+        outcomes = desk_send.send_pending()
+    assert tried == days[:1]
+    assert {day: outcome.state for day, outcome in outcomes.items()} == dict.fromkeys(days, "waiting")
+    assert sorted(desk_send._read_state()["pending"]) == days
+
+
+def test_a_day_the_desk_cannot_take_does_not_hold_up_the_later_ones(tmp_path, desk, monkeypatch):
+    days = three_days_waiting(tmp_path)
+    reply = desk.reply
+    monkeypatch.setattr(desk, "reply", lambda sent: (500, {}) if sent["day"] == days[0] else reply(sent))
+    assert [outcome.state for outcome in desk_send.send_pending().values()] == ["waiting", "sent", "sent"]
+    assert list(desk_send._read_state()["pending"]) == days[:1]
+
+
+def test_a_day_the_desk_hangs_up_on_does_not_hold_up_the_later_ones(tmp_path, desk, monkeypatch):
+    days = three_days_waiting(tmp_path)
+    post = http.client.HTTPConnection.getresponse
+    answers = iter([http.client.RemoteDisconnected("closed")])
+
+    def getresponse(connection):
+        for error in answers:
+            raise error
+        return post(connection)
+
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", getresponse)
+    assert [outcome.state for outcome in desk_send.send_pending().values()] == ["waiting", "sent", "sent"]
+    assert list(desk_send._read_state()["pending"]) == days[:1]
+
+
 @pytest.mark.parametrize(("answer", "kept"), [
     ((401, {"error": "the token is wrong"}), True),
     ((400, {"error": "day is in the future"}), False),
@@ -289,16 +338,30 @@ def test_a_failure_in_sending_never_fails_the_import(tmp_path, desk, monkeypatch
 BAD_AMOUNT = row("240000005", "HEALTH SAVINGS", "912828YY0", "1000", "$99.50", "abc", "$990.00")
 
 
-@pytest.mark.parametrize("changes", [
-    {"rows": [BAD_AMOUNT]},
-    {"header": HEADER.replace("Current value,", "Renamed,")},
-])
-def test_a_file_the_loader_refuses_holds_back_its_whole_day(tmp_path, desk, changes):
+UNREADABLE = "Not sent: a positions file of this day has a Current value this app can't read (row 2)."
+
+
+def test_a_file_the_loader_refuses_holds_back_its_whole_day(tmp_path, desk):
     good = export(tmp_path, rows=ROWS[1:5], name="a_" + NAME)
-    bad = export(tmp_path, name="b_" + NAME, **changes)
+    bad = export(tmp_path, name="b_" + NAME, header=HEADER.replace("Current value,", "Renamed,"))
     results = actions.import_files([good, bad])
     assert "error" in results[1] and not desk.received
     assert results[0]["desk"] == "Not sent: another file of this day couldn't be imported."
+
+
+def test_an_account_finance_left_out_holds_back_its_whole_day(tmp_path, desk):
+    """analyst-desk replaces the day it is sent, so without that account it would show it as holding nothing."""
+    good = export(tmp_path, rows=ROWS[1:5], name="a_" + NAME)
+    results = actions.import_files([good, export(tmp_path, rows=[BAD_AMOUNT, *ROWS[5:8]], name="b_" + NAME)])
+    assert results[1]["unread"] == ["912828YY0 in Fidelity HSA"] and results[1]["accounts"] == 3
+    assert [result["desk"] for result in results] == [UNREADABLE] * 2
+    assert not desk.received and not desk_send.waiting()
+
+
+def test_an_unreadable_value_in_an_account_the_desk_never_gets_stops_nothing(tmp_path, desk):
+    rows = [row("240000006", "Cash Management", "SPAXX**", value="--"), *ROWS[1:]]
+    [result] = actions.import_files([export(tmp_path, rows=rows)])
+    assert result["unread"] == ["SPAXX in Cash Management"] and desk.received[-1][2] == SHARED
 
 
 def test_a_refused_download_is_known_by_its_footer(tmp_path, desk):
@@ -349,7 +412,7 @@ def test_add_them_does_not_send_part_of_a_day_that_had_a_refused_file(tmp_path, 
         "fidelity_label": "SOMEONE ELSE"})
     [again] = actions.import_files([new])
     assert not desk.received
-    assert again["desk"] == "Not sent: another file of this day couldn't be imported."
+    assert again["desk"] == UNREADABLE
     mended = export(tmp_path, rows=ROWS[8:9], name="c_" + NAME)  # downloaded again, and right this time
     results = actions.import_files([new, mended])
     assert [result["desk_state"] for result in results] == ["sent", "sent"]
@@ -440,23 +503,8 @@ def test_the_same_file_uploaded_again_opens_the_form_for_its_new_accounts(tmp_pa
     assert (result["unknown"], result["labels"], result["skipped"]) == ("fidelity", [label], [label])
 
 
-def test_a_new_download_shows_the_message_first(tmp_path):
-    new = [row("Z00000009", "Someone Else", "WIDG")]
-    first = actions.save_upload(NAME, export(tmp_path, rows=ROWS[1:5] + new).read_bytes())
-    actions.import_files([first])
-    later = export(tmp_path, rows=ROWS[1:4] + new, name="later_" + NAME)
-    [result] = actions.import_files([actions.save_upload(NAME, later.read_bytes())])
-    assert "unknown" not in result
-
-
 def test_the_page_says_the_form_opens_at_the_top_and_names_it(tmp_path, desk):
-    from streamlit.testing.v1 import AppTest
-
-    new = [row("Z00000009", "Someone Else", "WIDG")]
-    saved = actions.save_upload(NAME, export(tmp_path, rows=ROWS[1:5] + new).read_bytes())
-    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = actions.import_files([saved])
-    page = page.run()
+    page = page_with(actions.import_files([upload(tmp_path)]))
     warnings = " ".join(warning.value for warning in page.sidebar.warning)
     assert "a form opens at the top of the page" in warnings and "A form opens at the top of the page" in warnings
     [button] = [button for button in page.sidebar.button if button.label == "Add them"]

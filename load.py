@@ -43,13 +43,16 @@ import ofx
 DATE_FORMATS = ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d", "%Y/%m/%d", "%b %d, %Y", "%B %d, %Y", "%d-%b-%Y", "%d %b %Y",
                 "%b-%d-%Y")
 TIME_AFTER_DATE = re.compile(r"[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s*[AaPp][Mm])?(?:Z|\s?[+-]\d{2}:?\d{2})?$")
+THOUSANDS = re.compile(r"[-+]?[1-9]\d{0,2}(,\d{3})+(\.\d*)?")  # a CSV's number with commas; "12,50" isn't one
 POSITIONS = "fidelity positions"  # the institution of a Fidelity positions download
 POSITIONS_DATE = re.compile(r"Positions_([A-Za-z]{3}-\d{2}-\d{4})")  # the day, in the download's name
 DOWNLOADED = re.compile(r"Date downloaded\s+(\S+)", re.IGNORECASE)  # or in its footer
-# Amex's plain download has exactly these three columns; with extra details it also has one of
-# the Amex-only columns. BofA's checking export always adds Running Bal., so the two can't be confused.
+# Amex's plain download has exactly these three columns, or those and Reference; with extra details
+# it also has one of the Amex-only columns. BofA's checking export always adds Running Bal., so the two can't be confused.
+# Another bank's file with the plain three is told apart by its taught layout (find_header), or the
+# page asks (actions.built_in_fits).
 AMEX_PLAIN_COLUMNS = {"date", "description", "amount"}
-AMEX_ONLY_COLUMNS = {"card member", "account #", "extended details", "appears on your statement as", "reference"}
+AMEX_ONLY_COLUMNS = {"card member", "extended details", "appears on your statement as"}
 # The account every row of a Bank of America or Amex export is filed under, as accounts.example.toml
 # keys them: one checking account and one card, so their files never say which.
 BUILT_IN_ACCOUNTS = {"bofa": "bofa_checking", "amex": "amex"}
@@ -95,6 +98,19 @@ def read_text(path: Path) -> str:
     return raw.decode("latin-1")
 
 
+def csv_rows(text: str) -> list[list[str]]:
+    """A CSV's rows. Raises LoadError when it can't be read, or when a quote is opened and never
+    closed: every line after it would be inside that one cell, and gone without a word."""
+    try:
+        rows = list(csv.reader(io.StringIO(text + "\nEND", newline="")))
+    except csv.Error as error:
+        raise LoadError(f"can't read it as CSV: {error}") from None
+    if rows.pop() != ["END"]:  # the line added above became part of a cell
+        raise LoadError(f"row {len(rows) + 1}: a quote opened there is never closed, so the rows after it can't be read. "
+                        "The file may be cut off: download it again")
+    return rows
+
+
 def detect_institution(names: set[str]) -> str | None:
     """Which institution a header row belongs to, judged by the columns it names."""
     if {"run date", "account", "action", "amount"} <= names:
@@ -103,7 +119,7 @@ def detect_institution(names: set[str]) -> str | None:
         return POSITIONS
     if {"date", "description", "amount", "running bal."} <= names:
         return "bofa"
-    if names == AMEX_PLAIN_COLUMNS or (AMEX_PLAIN_COLUMNS <= names and names & AMEX_ONLY_COLUMNS):
+    if names - {"reference"} == AMEX_PLAIN_COLUMNS or (AMEX_PLAIN_COLUMNS <= names and names & AMEX_ONLY_COLUMNS):
         return "amex"
     return None
 
@@ -112,12 +128,12 @@ def find_header(rows: list[list[str]], text: str, layouts: list[dict] | None = N
     """The header row's index, its institution, and the taught layout it matches (None for a
     built-in one). Raises UnknownLayout quoting the file's first three lines."""
     for index, row in enumerate(rows):
+        layout = formats.match_layout(row, layouts or [])
+        if layout:  # first: a file with only Date, Description and Amount looks like Amex, whatever the bank
+            return index, layout["name"], layout
         institution = detect_institution({formats.header_key(cell) for cell in row} - {""})
         if institution:
             return index, institution, None
-        layout = formats.match_layout(row, layouts or [])
-        if layout:
-            return index, layout["name"], layout
     first_lines = "\n".join(f"    {line}" for line in text.splitlines()[:3]) or "    (the file is empty)"
     raise UnknownLayout(f"its layout isn't one this tracker knows yet; the file starts:\n{first_lines}", "csv")
 
@@ -135,10 +151,13 @@ def cell(row: list[str], index: int) -> str:
     return row[index] if index < len(row) else ""
 
 
-def parse_date(text: str) -> str | None:
+def parse_date(text: str, day_first: bool = False) -> str | None:
     """The ISO date for "10/15/2026", "10/15/26" or "2026-10-15", with or without a time after it
-    ("2026-10-15 00:00:00", "10/15/2026 3:04 PM"); None if it isn't a date."""
+    ("2026-10-15 00:00:00", "10/15/2026 3:04 PM"); None if it isn't a date. `day_first` reads
+    "05/10/2026" as 5 October (a taught layout's day_first)."""
     text = TIME_AFTER_DATE.sub("", text.strip())
+    if day_first:
+        text = formats.day_and_month_swapped(text)
     for date_format in DATE_FORMATS:
         try:
             return datetime.strptime(text, date_format).date().isoformat()
@@ -148,71 +167,113 @@ def parse_date(text: str) -> str | None:
 
 
 def parse_amount(text: str, row_number: int) -> float | None:
-    """The amount in a cell like "-1,234.56", "$12.00" or "(45.10)"; None for an empty cell."""
-    cleaned = text.strip().replace("$", "").replace(",", "")
-    if not cleaned:
+    """The amount in a cell like "-1,234.56", "$12.00" or "(45.10)"; None for an empty cell. Raises
+    LoadError for one that isn't a number to parse_number, such as "-12,50" with its decimal comma."""
+    if not text.replace("$", "").strip():
         return None
-    negative = cleaned.startswith("(") and cleaned.endswith(")")
-    if negative:
-        cleaned = cleaned[1:-1]
-    try:
-        value = float(cleaned)
-    except ValueError:
-        raise LoadError(f"row {row_number}: the amount {text.strip()!r} is not a number") from None
-    if not math.isfinite(value):  # "nan", "inf", "1e999": not money, and SQLite stores nan as NULL
+    value = parse_number(text)
+    if value is None:
         raise LoadError(f"row {row_number}: the amount {text.strip()!r} is not a number")
-    return round(-value if negative else value, 2)
+    return round(value, 2)
 
 
 def parse_number(text: str) -> float | None:
     """A cell like "12.345", "$1,234.5678" or "(3.00)" at full precision, for shares and prices;
     None for an empty cell or one that isn't a number ("--", "n/a"), since such a cell is a figure
-    the file doesn't know rather than a mistake."""
-    cleaned = text.strip().replace("$", "").replace(",", "")
+    the file doesn't know rather than a mistake. A comma only separates thousands (THOUSANDS)."""
+    cleaned = text.replace("$", "").strip()
     negative = cleaned.startswith("(") and cleaned.endswith(")")
+    if negative:
+        cleaned = cleaned[1:-1].strip()
+    if "," in cleaned and not THOUSANDS.fullmatch(cleaned):
+        return None
     try:
-        value = float(cleaned[1:-1] if negative else cleaned)
+        value = float(cleaned.replace(",", ""))
     except ValueError:
         return None
-    if not math.isfinite(value):
+    if not math.isfinite(value):  # "nan", "inf", "1e999": no figure, and SQLite stores nan as NULL
         return None
     return -value if negative else value
 
 
+def day_order(rows: list[list[str]], header_index: int, date_column: int) -> bool | None:
+    """Whether a file writes 5 October as 05/10/2026, for the layout it is taught with: True when one
+    of its dates can only be read that way (25/10/2026), False when one can only be read with the
+    month first or none has slashes, None when the file can't tell (no such date, or both kinds)."""
+    slashed = [text for row in rows[header_index + 1:] if formats.SLASHED_DAY.match(text := cell(row, date_column))
+               and (parse_date(text) or parse_date(text, day_first=True))]
+    day_only = any(not parse_date(text) for text in slashed)
+    month_only = any(not parse_date(text, day_first=True) for text in slashed)
+    if slashed and day_only == month_only:
+        return None
+    return day_only
+
+
+def dated_rows(rows: list[list[str]], header_index: int, date_column: int, amount_columns: list[int],
+               day_first: bool = False) -> Iterator[tuple[int, list[str], str]]:
+    """(row number, row, ISO date) for each row below the header that has a date. Only a taught
+    layout can have `day_first`: Fidelity, Bank of America and Amex always write the month first.
+
+    Rows without one are layout, blank lines and disclaimers, or are named by left_out_rows. A file
+    where every row with an amount is like that is refused, not imported as no rows."""
+    found = False
+    for number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
+        day = parse_date(cell(row, date_column), day_first)
+        if day:
+            found = True
+            yield number, row, day
+    left_out = [] if found else left_out_rows(rows, header_index, date_column, amount_columns, day_first)
+    if left_out:
+        raise LoadError(f"row {left_out[0]['row']}: the date {left_out[0]['date']!r} is not one this app reads")
+
+
+def left_out_rows(rows: list[list[str]], header_index: int, date_column: int, amount_columns: list[int],
+                  day_first: bool = False) -> list[dict]:
+    """The rows left out because their date can't be read, as {"row": its number, "date": its text}.
+    They have an amount (one with a decimal comma too), so money moved; a disclaimer row has none. A
+    "Total" row moves none itself, so it is named only when the file has no row with a date at all."""
+    below = [(number, row, cell(row, date_column).strip())
+             for number, row in enumerate(rows[header_index + 1:], start=header_index + 2)]
+    unread = [{"row": number, "date": text} for number, row, text in below
+              if text and parse_date(text, day_first) is None
+              and any(parse_number(cell(row, column).replace(",", "")) is not None for column in amount_columns)]
+    moved = [entry for entry in unread if not re.match(r"(sub|grand)?[\s-]*total", entry["date"], re.IGNORECASE)]
+    any_date = any(parse_date(text, day_first) for _, _, text in below)
+    return moved if moved or any_date else unread
+
+
+def left_out_words(left_out: list[dict]) -> str:
+    """What the page and the command line say about the rows left out for their date: the first five by name."""
+    one = len(left_out) == 1
+    named = ", ".join(f"row {entry['row']} ({entry['date']!r})" for entry in left_out[:5])
+    more = f" and {len(left_out) - 5} more" if len(left_out) > 5 else ""
+    return (f"{len(left_out)} row{'' if one else 's'} {'was' if one else 'were'} left out, because this app can't read "
+            f"{'its date' if one else 'their dates'}: {named}{more}.")
+
+
 def data_rows(
     rows: list[list[str]], header_index: int, date_column: int, amount_column: int
-) -> Iterator[tuple[int, list[str], float]]:
-    """(row number, row, amount) for each row below the header that has a date and an amount.
-
-    Rows without a date are layout: blank lines and disclaimers. Rows with a date but no amount
-    aren't money moving: BofA's beginning balance, Fidelity's share-only transfers.
-    """
-    found, undated = False, None
-    for number, row in enumerate(rows[header_index + 1 :], start=header_index + 2):
-        if parse_date(cell(row, date_column)) is None:
-            undated = undated or not_a_date(number, cell(row, date_column), cell(row, amount_column))
-            continue
-        found = True
+) -> Iterator[tuple[int, list[str], str, float]]:
+    """(row number, row, ISO date, amount) for each row below the header that has a date and an amount.
+    Rows with a date but no amount aren't money moving: BofA's beginning balance, Fidelity's
+    share-only transfers."""
+    for number, row, day in dated_rows(rows, header_index, date_column, [amount_column]):
         amount = parse_amount(cell(row, amount_column), number)
         if amount is not None:
-            yield number, row, amount
-    if undated and not found:
-        raise LoadError(undated)
+            yield number, row, day, amount
 
 
-def not_a_date(number: int, date_text: str, amount_text: str) -> str | None:
-    """Why a row with no readable date can't just be layout: it has an amount, so money moved on a
-    day the app can't read. None for a blank or disclaimer row, which has none. A file where every
-    row is like this is refused (data_rows, parse_layout), not imported as no rows."""
-    if date_text.strip() and parse_number(amount_text) is not None:
-        return f"row {number}: the date {date_text.strip()!r} is not one this app reads"
-    return None
+def date_and_amounts(header: list[str], institution: str, layout: dict | None) -> tuple[int, list[int]]:
+    """The positions of a transactions file's date column and of its amount column or columns."""
+    columns = column_positions(header)
+    if layout:
+        names = [layout["amount"]] if layout["amount"] else [layout["debit"], layout["credit"]]
+        return columns[layout["date"]], [columns[name] for name in names]
+    return columns["run date" if institution == "fidelity" else "date"], [columns["amount"]]
 
 
-def transaction(account: str, date_text: str, amount: float, description: str) -> dict:
+def transaction(account: str, date: str, amount: float, description: str) -> dict:
     """One row in the transactions shape; the id comes from row_ids, the category from Phase 2."""
-    date = parse_date(date_text)
-    assert date is not None, "data_rows only yields rows with a date"
     return {"account": account, "date": date, "month": date[:7], "amount": amount, "description": description.strip()}
 
 
@@ -220,8 +281,8 @@ def parse_bofa(rows: list[list[str]], header_index: int) -> list[dict]:
     """Bank of America checking. Amounts are already signed the app's way."""
     columns = column_positions(rows[header_index])
     return [
-        transaction(BUILT_IN_ACCOUNTS["bofa"], cell(row, columns["date"]), amount, cell(row, columns["description"]))
-        for _, row, amount in data_rows(rows, header_index, columns["date"], columns["amount"])
+        transaction(BUILT_IN_ACCOUNTS["bofa"], day, amount, cell(row, columns["description"]))
+        for _, row, day, amount in data_rows(rows, header_index, columns["date"], columns["amount"])
     ]
 
 
@@ -231,11 +292,10 @@ def bofa_readings(rows: list[list[str]], header_index: int) -> list[dict]:
     file that runs the other way is read the other way. The beginning-balance row counts too."""
     columns = column_positions(rows[header_index])
     dated = []
-    for number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
-        day, balance_text = parse_date(cell(row, columns["date"])), cell(row, columns["running bal."]).strip()
-        if day is None or not balance_text:
-            continue
-        dated.append((day, parse_amount(balance_text, number)))
+    for number, row, day in dated_rows(rows, header_index, columns["date"], [columns["amount"]]):
+        balance = parse_amount(cell(row, columns["running bal."]), number)
+        if balance is not None:
+            dated.append((day, balance))
     if not dated:
         return []
     newest_first = dated[0][0] > dated[-1][0]
@@ -249,10 +309,9 @@ def parse_amex(rows: list[list[str]], header_index: int) -> list[dict]:
     source_category, a suggestion for a rule and never a category itself."""
     columns = column_positions(rows[header_index])
     parsed = []
-    for _, row, amount in data_rows(rows, header_index, columns["date"], columns["amount"]):
+    for _, row, day, amount in data_rows(rows, header_index, columns["date"], columns["amount"]):
         flipped = -amount if amount else 0.0  # flipping 0.0 would store -0.0
-        row_out = transaction(BUILT_IN_ACCOUNTS["amex"], cell(row, columns["date"]), flipped,
-                              cell(row, columns["description"]))
+        row_out = transaction(BUILT_IN_ACCOUNTS["amex"], day, flipped, cell(row, columns["description"]))
         if "category" in columns and cell(row, columns["category"]).strip():
             row_out["source_category"] = cell(row, columns["category"]).strip()
         parsed.append(row_out)
@@ -295,7 +354,7 @@ def parse_fidelity(rows: list[list[str]], header_index: int) -> list[dict]:
     once."""
     columns = column_positions(rows[header_index])
     parsed, unknown, matched = [], {}, set()
-    for number, row, amount in data_rows(rows, header_index, columns["run date"], columns["amount"]):
+    for number, row, day, amount in data_rows(rows, header_index, columns["run date"], columns["amount"]):
         label = cell(row, columns["account"]).strip()
         if not label:
             raise LoadError(f"row {number}: its Account is empty")
@@ -311,7 +370,7 @@ def parse_fidelity(rows: list[list[str]], header_index: int) -> list[dict]:
         extra = cell(row, columns["description"]).strip() if "description" in columns else ""
         if extra and normalize(extra) != "NO DESCRIPTION":
             description = f"{description} {extra}"
-        parsed.append(transaction(account, cell(row, columns["run date"]), amount, description))
+        parsed.append(transaction(account, day, amount, description))
     if unknown:
         labels = list(unknown.values())
         names = ", ".join(repr(label) for label in labels)
@@ -325,12 +384,15 @@ def parse_fidelity(rows: list[list[str]], header_index: int) -> list[dict]:
 PARSERS = {"fidelity": parse_fidelity, "bofa": parse_bofa, "amex": parse_amex}
 
 
-def parse_positions(rows: list[list[str]], header_index: int) -> tuple[list[dict], int, list[str]]:
+def parse_positions(rows: list[list[str]], header_index: int
+                    ) -> tuple[list[dict], int, list[str], dict[str, list[str]]]:
     """A Fidelity positions download: one holding per row with an Account name and a Current
     value, the core cash position and any pending activity included. Returns the holdings
     ({account, symbol, description, quantity, price, value, cost_basis}; the day is added by the
-    caller), how many rows were read, and the Account names that match none of your
-    fidelity_labels, which are skipped rather than guessed.
+    caller), how many rows were read, the Account names that match none of your
+    fidelity_labels, which are skipped rather than guessed, and by account the holdings whose
+    Current value isn't a number ("--"): that account's holdings are left out whole, since the
+    rest would add up to less than it holds.
 
     Only Account name and Current value are needed; the other columns are read where the file has
     them, and a cell that isn't a number ("--") is a figure the file doesn't know. The asterisks
@@ -342,25 +404,30 @@ def parse_positions(rows: list[list[str]], header_index: int) -> tuple[list[dict
 
     holdings: list[dict] = []
     skipped: list[str] = []
+    unread: dict[str, list[str]] = {}
     read = 0
-    for number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
+    for row in rows[header_index + 1:]:
         label, value_text = text(row, "account name"), text(row, "current value")
         if not label or not value_text:
             continue  # blank lines and the disclaimer block
-        value = parse_amount(value_text, number)
         read += 1
         account = match_fidelity_label(label)
         if account is None:
             if normalize(label) not in {normalize(name) for name in skipped}:  # once each, as first written
                 skipped.append(label)
             continue
+        symbol, description = text(row, "symbol").rstrip("*"), text(row, "description")
+        value = parse_number(value_text)
+        if value is None:
+            unread.setdefault(account, []).append(symbol or description or "an unnamed holding")
+            continue
         cost_basis = parse_number(text(row, "cost basis total"))
         holdings.append({
-            "account": account, "symbol": text(row, "symbol").rstrip("*"), "description": text(row, "description"),
+            "account": account, "symbol": symbol, "description": description,
             "quantity": parse_number(text(row, "quantity")), "price": parse_number(text(row, "last price")),
-            "value": value, "cost_basis": None if cost_basis is None else round(cost_basis, 2) + 0.0,
+            "value": round(value, 2), "cost_basis": None if cost_basis is None else round(cost_basis, 2) + 0.0,
         })
-    return holdings, read, skipped
+    return [holding for holding in holdings if holding["account"] not in unread], read, skipped, unread
 
 
 def holding_readings(holdings: list[dict]) -> list[dict]:
@@ -405,6 +472,25 @@ def positions_date(file_name: str, rows: list[list[str]], header_index: int) -> 
     return None
 
 
+def without_older(connection: sqlite3.Connection, readings: list[dict], transactions: list[dict],
+                  ids: list[str]) -> list[dict]:
+    """A Bank of America file's readings, less its last day's when the file was downloaded before
+    that day's last rows posted, so that its balance for the day is an older one. That shows in the
+    rows stored for the day, which are all the file has and others besides. A day the file runs past
+    was over, so its balance counts whatever is stored. Called before the file's own rows are stored.
+    A day without a reading takes the file's."""
+    if not readings:
+        return readings
+    last = max(readings, key=lambda reading: reading["as_of"])
+    day = (last["account"], last["as_of"])
+    in_file = {row_id for row, row_id in zip(transactions, ids) if row["date"] == last["as_of"]}
+    stored = {row_id for (row_id,) in connection.execute(
+        "SELECT id FROM transactions WHERE account = ? AND date = ?", day)}
+    known = connection.execute("SELECT 1 FROM balances WHERE account = ? AND as_of = ?", day).fetchone()
+    older = known and in_file < stored
+    return [reading for reading in readings if not (older and reading is last)]
+
+
 def write_readings(connection: sqlite3.Connection, readings: list[dict], source: str, recorded_at: str) -> tuple[int, int]:
     """Store readings ({account, as_of, balance}), each replacing an earlier reading for the same
     account and day. Returns how many were written (new or changed) and how many were already
@@ -424,47 +510,62 @@ def write_readings(connection: sqlite3.Connection, readings: list[dict], source:
     return written, unchanged
 
 
+def written_with_minus(rows: list[list[str]], column: int) -> bool | None:
+    """Whether a debit or credit column is usually written with a minus sign, for the layout its file
+    is taught with: most of its amounts are below zero. None when it has none, or as many each way."""
+    amounts = [parse_number(cell(row, column)) or 0 for row in rows]
+    below, above = sum(amount < 0 for amount in amounts), sum(amount > 0 for amount in amounts)
+    return None if below == above else below > above
+
+
+def debit_and_credit(debit: float, credit: float, minus: list[str] | None, unseen: list[str] = ()) -> float:
+    """What one row moved: credit minus debit, each turned round first when its bank writes it with a
+    minus sign (`minus`, a layout's written_with_minus), so an amount the other way is a reversal.
+    A layout from before that was saved has None: every debit is money out, whatever its sign. So is
+    each side in `unseen` (sign_not_seen): the taught file had no amounts there, so only the column's
+    heading says which way its money moves."""
+    if "debit" in unseen:
+        debit = abs(debit)
+    if "credit" in unseen:
+        credit = abs(credit)
+    if minus is None:
+        return round(credit - abs(debit), 2)
+    return round((-credit if "credit" in minus else credit) - (-debit if "debit" in minus else debit), 2)
+
+
 def parse_layout(rows: list[list[str]], header_index: int, layout: dict) -> list[dict]:
-    """A CSV in a taught layout. One amount column is flipped when spending shows as positive;
-    debit and credit columns become credit minus debit."""
-    columns = {formats.header_key(name): index for index, name in reversed(list(enumerate(rows[header_index])))}
-    parsed, found, undated = [], False, None
-    for number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
-        date_text = cell(row, columns[layout["date"]])
-        if parse_date(date_text) is None:
-            amount_text = cell(row, columns[layout["amount"]]) if layout["amount"] else (
-                cell(row, columns[layout["debit"]]).strip() or cell(row, columns[layout["credit"]]))
-            undated = undated or not_a_date(number, date_text, amount_text)
+    """A CSV in a taught layout. One amount column is flipped when spending shows as positive; debit
+    and credit columns become one amount (debit_and_credit)."""
+    columns = column_positions(rows[header_index])
+    date_column, amount_columns = date_and_amounts(rows[header_index], layout["name"], layout)
+    parsed = []
+    for number, row, day in dated_rows(rows, header_index, date_column, amount_columns, layout["day_first"]):
+        amounts = [parse_amount(cell(row, column), number) for column in amount_columns]
+        if all(amount is None for amount in amounts):
             continue
-        found = True
         if layout["amount"]:
-            amount = parse_amount(cell(row, columns[layout["amount"]]), number)
-            if amount is not None and layout["spending_is"] == "positive":
-                amount = -amount
+            amount = -amounts[0] if layout["spending_is"] == "positive" else amounts[0]
         else:
-            debit = parse_amount(cell(row, columns[layout["debit"]]), number)
-            credit = parse_amount(cell(row, columns[layout["credit"]]), number)
-            amount = None if debit is None and credit is None else round((credit or 0) - abs(debit or 0), 2)
-        if amount is None:
-            continue
-        description = " ".join(cell(row, columns[name]).strip() for name in layout["description"]).strip()
-        parsed.append(transaction(layout["account"], date_text, amount + 0.0, description))
-    if undated and not found:
-        raise LoadError(undated)
+            amount = debit_and_credit(amounts[0] or 0, amounts[1] or 0, layout["written_with_minus"],
+                                      layout["sign_not_seen"])
+        description = " ".join(cell(row, columns[name]).strip() for name in layout["description"])
+        parsed.append(transaction(layout["account"], day, amount + 0.0, description))
     return parsed
 
 
-def parse_ofx(text: str, matches: list[dict], today: str) -> tuple[list[dict], list[dict]]:
+def parse_ofx(text: str, matches: list[dict], today: str) -> tuple[list[dict], list[dict], list[str]]:
     """An OFX/QFX file: each statement's transactions, on the account its number ends like, and
     the holdings of each investment statement that lists its positions, as of its DTASOF (or
-    `today`, an ISO date, without one)."""
+    `today`, an ISO date, without one). Last, each holding whose value can't be read, with its
+    account's name: that account's holdings are left out whole, from every statement of it, since
+    the rest would add up to less than it holds."""
     try:
         found = ofx.statements(text)
     except ofx.OfxError as problem:
         raise LoadError(str(problem)) from None
     if not found:
         raise LoadError("it looks like OFX but holds no statement")
-    parsed, holdings = [], []
+    parsed, holdings, unread, unknown_value = [], [], [], set()
     for statement in found:
         account = formats.ofx_account(statement["account_number"], matches)
         if account is None:
@@ -475,7 +576,16 @@ def parse_ofx(text: str, matches: list[dict], today: str) -> tuple[list[dict], l
                     "description": row["description"]} for row in statement["transactions"]]
         holdings += [{**holding, "account": account, "as_of": statement["as_of"] or today}
                      for holding in statement["positions"] or []]
-    return parsed, holdings
+        if statement["unread"]:
+            unknown_value.add(account)
+            unread += [f"{name} in {config.ACCOUNTS[account]['name']}" for name in statement["unread"]]
+    return parsed, [holding for holding in holdings if holding["account"] not in unknown_value], unread
+
+
+def unread_words(unread: list[str]) -> str:
+    """What the page and the command line say about holdings whose value can't be read."""
+    return (f"no value this app can read for {', '.join(unread)}. So no holdings or balance were stored for an account "
+            "named here from this file: type its balance with Record a balance on the Net worth tab.")
 
 
 def row_ids(transactions: list[dict]) -> list[str]:
@@ -514,7 +624,8 @@ def insert_new(connection: sqlite3.Connection, transactions: list[dict], ids: li
 
 def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, known: dict | None = None) -> dict:
     """Load one export and record it in imports; return that imports row. `known` is what
-    formats.read_formats returns; it's read here when not given.
+    formats.read_formats returns; it's read here when not given. When rows were left out for a date
+    that can't be read, the result also names them as "left_out" (left_out_rows).
 
     Raises LoadError, in which case nothing from the file is inserted.
     """
@@ -527,18 +638,17 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
         raise LoadError(f"can't read it: {error}") from None
     readings: list[dict] = []
     holdings: list[dict] = []
-    extra: dict = {}  # what the page says about a file's holdings, beyond its imports row
+    extra: dict = {}  # what the page says about a file's holdings and the rows left out, beyond its imports row
     if ofx.is_ofx(text):
         institution = "ofx"
-        transactions, holdings = parse_ofx(text, known["ofx"], imported_at[:10])
+        transactions, holdings, unread = parse_ofx(text, known["ofx"], imported_at[:10])
         readings = holding_readings(holdings)
         if readings:
             extra = {"as_of": max(reading["as_of"] for reading in readings), "accounts": len(readings)}
+        if unread:
+            extra["unread"] = unread
     else:
-        try:
-            rows = list(csv.reader(io.StringIO(text, newline="")))
-        except csv.Error as error:
-            raise LoadError(f"can't read it as CSV: {error}") from None
+        rows = csv_rows(text)
         if rows and receipts_module().amazon_intent(rows[0]):
             return load_receipts(path, connection, imported_at, known, rows=rows)
         try:
@@ -549,18 +659,23 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
             if taught is None:
                 raise
             return load_receipts(path, connection, imported_at, known, rows=rows, taught=taught)
+        if layout and institution in {*PARSERS, POSITIONS}:  # a layout may be called what a built-in reader is
+            institution += " (taught)"
         if layout:
             transactions = parse_layout(rows, header_index, layout)
         elif institution == POSITIONS:
             transactions = []
-            holdings, read, skipped = parse_positions(rows, header_index)
+            holdings, read, skipped, unread = parse_positions(rows, header_index)
             as_of = positions_date(path.name, rows, header_index) or imported_at[:10]
             for holding in holdings:
                 holding["as_of"] = as_of
             readings = holding_readings(holdings)
             extra = {"as_of": as_of, "accounts": len(readings), "skipped": skipped}
             if skipped:  # so the page can add them and import the file again
-                extra |= {"path": str(path), "matched": sorted({holding["account"] for holding in holdings})}
+                extra |= {"path": str(path), "matched": sorted({*unread, *(holding["account"] for holding in holdings)})}
+            if unread:
+                extra["unread"] = [f"{name} in {config.ACCOUNTS[account]['name']}"
+                                   for account, names in unread.items() for name in names]
         else:
             transactions = PARSERS[institution](rows, header_index)
             account = BUILT_IN_ACCOUNTS.get(institution)
@@ -570,8 +685,15 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
                     "page, or copy its [[account]] from accounts.example.toml into accounts.toml", institution)
             if institution == "bofa":
                 readings = bofa_readings(rows, header_index)
+        if institution != POSITIONS:
+            left_out = left_out_rows(rows, header_index, *date_and_amounts(rows[header_index], institution, layout),
+                                     day_first=bool(layout and layout["day_first"]))
+            if left_out:
+                extra["left_out"] = left_out
     ids = row_ids(transactions)
     with connection:  # one database transaction per file: all of it or none of it
+        if institution == "bofa":
+            readings = without_older(connection, readings, transactions, ids)
         new = insert_new(connection, transactions, ids, imported_at)
         written, unchanged = write_readings(connection, readings, institution.replace(" ", "_"), imported_at)
         write_holdings(connection, holdings, institution.replace(" ", "_"), imported_at)
@@ -605,6 +727,9 @@ def load_receipts(path: Path, connection: sqlite3.Connection, imported_at: str, 
     from there. Records an imports row whose institution is amazon or the layout's name, rows_read
     its items, rows_new the charge groups no earlier receipt file had, rows_duplicate the rest of
     rows_read. Raises LoadError, with no product name in it, for a file that can't be used."""
+    if path.resolve().parent != config.EXPORTS_DIR.resolve():
+        raise LoadError("an order history counts only from the exports folder: import it on the page, "
+                        "or copy it there first")
     receipts = receipts_module()
     try:
         if taught:
@@ -685,7 +810,14 @@ def main(argv: list[str] | None = None) -> int:
     if not files:
         print("no export files found", file=sys.stderr)
         return 1
-    results = load_files(files)
+    import actions  # it reads this module's names, so it can't be imported above
+
+    results, imported_at = [], datetime.now().astimezone().isoformat(timespec="seconds")  # one run
+    for path in files:  # only the page can ask, and a guess could store a file a second time, on another account
+        if actions.accounts_to_ask(path):
+            results.append({"file": path.name, "error": "more than one account could have this file; import it on the page, which asks"})
+        else:
+            results += load_files([path], imported_at=imported_at)
     for result in results:
         if "error" in result:
             print(f"{result['file']}: rejected: {result['error']}", file=sys.stderr)
@@ -694,6 +826,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"{result['file']}: {result['institution']}, {result['rows_read']} read, "
                 f"{result['rows_new']} new, {result['rows_duplicate']} duplicate"
             )
+            if result.get("unread"):
+                print(f"{result['file']}: {unread_words(result['unread'])}", file=sys.stderr)
+            if result.get("left_out"):
+                print(f"{result['file']}: {left_out_words(result['left_out'])}", file=sys.stderr)
     return 1 if any("error" in result for result in results) else 0
 
 

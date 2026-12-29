@@ -85,6 +85,11 @@ def table_list(raw: dict, kind: str, name: str, error: type[Exception]) -> list[
     return tables
 
 
+def is_text_list(value) -> bool:
+    """Whether a value from one of those files is a list of texts."""
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
 class AccountsError(Exception):
     """accounts.toml can't be used. The message names the problem."""
 
@@ -105,6 +110,9 @@ def read_accounts(path: Path) -> dict:
     for number, entry in enumerate(table_list(raw, "account", path.name, AccountsError), start=1):
         key = entry.get("key", "")
         where = f"{path.name}, account {number} ({key or 'no key'})"
+        for field in ("key", "name", "kind", "fidelity_label"):
+            if not isinstance(entry.get(field, ""), str):
+                raise AccountsError(f"{where}: {field} must be text in quotes")
         if not key or key in accounts:
             raise AccountsError(f"{where}: each [[account]] needs a key of its own")
         if not INSTITUTION_NAME.match(str(entry.get("institution", ""))):
@@ -136,13 +144,16 @@ def read_accounts(path: Path) -> dict:
     pairs = []
     for number, entry in enumerate(table_list(raw, "transfer", path.name, AccountsError), start=1):
         pair, hints = entry.get("accounts", []), entry.get("hints", {})
-        if len(pair) != 2 or pair[0] == pair[1] or any(key not in accounts for key in pair):
+        if not is_text_list(pair) or len(pair) != 2 or pair[0] == pair[1] or any(key not in accounts for key in pair):
             raise AccountsError(f"{path.name}, transfer {number}: accounts must name two different accounts above")
+        if not isinstance(hints, dict) or not is_text_list(list(hints.values())):
+            raise AccountsError(f"{path.name}, transfer {number}: hints must be a table of texts in quotes, "
+                                'like { amex = "PAYMENT" }')
         if any(key not in pair for key in hints):
             raise AccountsError(f"{path.name}, transfer {number}: a hint must belong to one of its two accounts")
         pairs.append({"accounts": tuple(pair), "hints": dict(hints)})
-    planned = set(raw.get("planned", {}).get("caps", []))
-    if not planned <= CAP_KEYS:
+    planned = raw.get("planned", {}).get("caps", [])
+    if not is_text_list(planned) or not set(planned) <= CAP_KEYS:
         raise AccountsError(f"{path.name}: [planned] caps must be among {', '.join(sorted(CAP_KEYS))}")
     per_year = raw.get("contributions_per_year", {})
     if set(per_year) != CAP_KEYS or any(not isinstance(count, int) or count < 1 for count in per_year.values()):
@@ -153,7 +164,7 @@ def read_accounts(path: Path) -> dict:
     if not isinstance(worth, dict) or set(worth) - {"start"} or (start is not None and type(start) is not date):
         raise AccountsError(f"{path.name}: [net_worth] takes one line, start = a date without quotes or a time, "
                             "like start = 2026-12-22")
-    return {"accounts": accounts, "transfer_pairs": pairs, "planned_caps": planned, "contributions_per_year": per_year,
+    return {"accounts": accounts, "transfer_pairs": pairs, "planned_caps": set(planned), "contributions_per_year": per_year,
             "net_worth_start": start}
 
 
@@ -207,6 +218,7 @@ INVESTMENT_ACTIONS = [
     ("FEE", "internal"),
     ("CHANGE IN MARKET VALUE", "internal"),  # 401(k) rows, seen in the sample
     ("REVENUE CREDIT", "internal"),
+    ("REDEMPTION PAYOUT", "internal"),
 ]
 # The pass-1 words that mean money received: a dividend, interest or a capital gain distribution.
 # A positive `investment` row carrying one is investment income on the income statement.
@@ -300,11 +312,15 @@ def read_subcategories(path: Path, yours: dict[str, list[str]] | None = None) ->
     subs: dict[str, list[str]] = {}
     for parent, children in raw.items():
         parent = " ".join(parent.split()).lower()
+        if children == [] and parent not in parents:
+            continue  # the page keeps an emptied list for its comments, and its category may be gone since
         if parent not in parents:
             raise CategoriesError(f"{path.name}: [sub] {parent!r} isn't a spending or income category, so it can't "
                                   "have subcategories")
         if not isinstance(children, list) or not all(isinstance(child, str) for child in children):
             raise CategoriesError(f"{path.name}: [sub] {parent} must be a list of names, like {parent} = [\"other\"]")
+        if parent in subs:
+            raise CategoriesError(f"{path.name}: [sub] {parent} is listed twice")
         subs[parent] = []
         for child in (" ".join(child.split()).lower() for child in children):
             if not CATEGORY_NAME.match(child) or len(child) > 30:

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import csv
 import functools
+import hashlib
 import io
+import itertools
 import os
 import threading
 import time
@@ -17,7 +19,7 @@ import tomllib
 import uuid
 from collections import Counter
 from collections.abc import Iterable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import date, datetime
 from pathlib import Path
 
@@ -119,14 +121,169 @@ def rerun_rules() -> Counter[str]:
         return categorize.categorize(connection, rules)
 
 
-def import_files(paths: list[Path]) -> list[dict]:
-    """Load saved exports, then recategorize everything; return load's result for each file.
+def kept_copy(path: Path) -> Path | None:
+    """The upload already saved in EXPORTS_DIR under this file's name with the same bytes, if any."""
+    name = re.compile(r"\d{8}-\d{6}_(\d+_)?" + re.escape(path.name))
+    if not config.EXPORTS_DIR.is_dir():
+        return None
+    size, data = path.stat().st_size, path.read_bytes()
+    return next((other for other in sorted(config.EXPORTS_DIR.iterdir()) if name.fullmatch(other.name)
+                 and other.stat().st_size == size and other.read_bytes() == data), None)
+
+
+def built_in_layout(institution: str, header: list[str]) -> dict:
+    """How the loader reads a Bank of America or Amex file, in the shape of a taught layout: what
+    another account's layout starts from when the file turns out to be that account's."""
+    return {"name": load.BANK_NAMES[institution], "headers": [formats.header_key(cell) for cell in header if cell.strip()],
+            "account": load.BUILT_IN_ACCOUNTS[institution], "date": "date", "amount": "amount",
+            "spending_is": "positive" if institution == "amex" else "negative", "debit": None, "credit": None,
+            "description": ["description"], "written_with_minus": None, "sign_not_seen": [], "day_first": False}
+
+
+def read_known(path: Path, layouts: list[dict]) -> tuple[list[list[str]], int, str, dict | None] | None:
+    """A CSV's rows, its header row's index, its institution and the taught layout the loader would
+    read it with (None for a built-in one); None for a file that isn't a CSV the loader knows."""
+    if path.suffix.lower() == ".zip":
+        return None
+    try:
+        text = load.read_text(path)
+        if load.ofx.is_ofx(text):
+            return None
+        rows = load.csv_rows(text)
+        index, institution, layout = load.find_header(rows, text, layouts)
+    except (OSError, load.LoadError):  # the loader says what is wrong with it
+        return None
+    return rows, index, institution, layout
+
+
+def taught_accounts(layouts: list[dict], headers: list[str]) -> set[str]:
+    """The accounts with a CSV layout for exactly these columns, in any order."""
+    return {layout["account"] for layout in layouts if sorted(layout["headers"]) == sorted(headers)}
+
+
+def plain_amex_columns(header: list[str]) -> bool:
+    """Whether a header has only the columns other banks use too: Amex's plain three, or those and Reference."""
+    return {formats.header_key(cell) for cell in header} - {"", "reference"} == load.AMEX_PLAIN_COLUMNS
+
+
+def mostly_negative(rows: list[list[str]], index: int) -> bool:
+    """Whether most amounts under a header are below zero, as spending is in other banks' files. In
+    Amex's those are payments and refunds, and a file can hold just one."""
+    column = load.column_positions(rows[index])["amount"]
+    amounts = [amount for row in rows[index + 1:] if (amount := cell_amount(load.cell(row, column)))]
+    return sum(amount < 0 for amount in amounts) * 2 > len(amounts)
+
+
+def amex_imported() -> bool:
+    """Whether any file was imported as Amex's before."""
+    with closing(db.connect()) as connection:
+        return connection.execute("SELECT 1 FROM imports WHERE institution = 'amex'").fetchone() is not None
+
+
+def built_in_fits(rows: list[list[str]], index: int, institution: str, known: dict) -> list[str]:
+    """The accounts a file with Bank of America's or Amex's columns could be for; empty when there is
+    nothing to ask. Those are the built-in reader's own and those of yours like it at the same bank (a
+    second checking or savings account, a second card) that have had no file of their own.
+
+    A file with only Amex's plain columns may be another bank's. It is asked about when its amounts are
+    mostly negative, or when no Amex file came before it and an account at another bank has had no
+    file either. Then every account of yours is one it could be for, less Fidelity's, loans and Bank
+    of America checking, whose files never look like this."""
+    if institution not in load.BUILT_IN_ACCOUNTS:
+        return []
+    own, kind, yours = load.BUILT_IN_ACCOUNTS[institution], {"bofa": "cash", "amex": "credit"}[institution], your_accounts()
+    own_files = {other["account"] for other in [*known["csv"], *known["ofx"]]}
+    others = {key: spec for key, spec in yours.items() if key not in load.BUILT_IN_ACCOUNTS.values()
+              and spec["institution"] != "fidelity" and spec["kind"] != "loan"}
+    if institution == "amex" and plain_amex_columns(rows[index]):
+        no_files_yet = own in yours and not others.keys() <= own_files and not amex_imported()
+        if mostly_negative(rows, index) or no_files_yet:
+            return [*others, own]
+    alike = [key for key, spec in others.items()
+             if (spec["institution"], spec["kind"]) == (institution, kind) and key not in own_files]
+    return [own, *alike] if alike else []
+
+
+def accounts_it_fits(path: Path) -> list[str]:
+    """The accounts a file in a taught CSV layout could be for, since the file itself never says:
+    those of yours taught this layout, those at the same bank that have had no file of their own yet
+    (no CSV layout, no OFX match) or whose earlier files had the same columns as one of those (the bank
+    changed them, and this account's new files haven't come yet), and Amex or Bank of America checking
+    when its own files have these columns, last when it isn't yours yet. A loan exports nothing, and a Fidelity account has files of its own. Empty for any other file."""
+    try:
+        known = formats.read_formats()
+    except formats.FormatsError:  # the loader names the problem
+        return []
+    layouts = known["csv"]
+    found, yours = read_known(path, layouts), your_accounts()
+    layout = found[3] if found else None
+    if layout is None or layout["account"] not in yours:
+        return []
+    bank = yours[layout["account"]]["institution"]
+    same = taught_accounts(layouts, layout["headers"])
+    before = set().union(*(taught_accounts(layouts, other["headers"]) for other in layouts if other["account"] in same))
+    built_in = load.BUILT_IN_ACCOUNTS.get(load.detect_institution(set(layout["headers"])))
+    own_files = {other["account"] for other in [*layouts, *known["ofx"]]} - before | set(load.BUILT_IN_ACCOUNTS.values())
+    fits = [key for key, spec in yours.items() if key in same or key == built_in or (
+        spec["institution"] == bank != "fidelity" and spec["kind"] != "loan" and key not in own_files)]
+    return fits + [built_in] * (built_in is not None and built_in not in yours)
+
+
+def accounts_to_ask(path: Path) -> list[str]:
+    """The accounts to choose from when nothing in a file settles which one it is for: those its
+    taught layout fits (accounts_it_fits), or a built-in reader's file could be for (built_in_fits).
+    Empty when there is nothing to ask, and for a file the loader rejects."""
+    try:
+        known = formats.read_formats()
+    except formats.FormatsError:  # the loader names the problem
+        return []
+    found = read_known(path, known["csv"])
+    if found and found[3] is None:
+        return built_in_fits(*found[:3], known)
+    fits = accounts_it_fits(path)
+    return fits if len(fits) > 1 else []
+
+
+def load_for(path: Path, account: str, imported_at: str) -> dict:
+    """Load one file with its taught CSV layout's rows on `account`, whichever account the layout
+    names; return its result as load.load_files does. The account's own layout goes first. Amex and
+    Bank of America checking are read with no other's, so their own files keep their own signs."""
+    try:
+        known = formats.read_formats()
+        layouts = sorted(known["csv"], key=lambda layout: layout["account"] != account)
+        known["csv"] = [{**layout, "account": account} for layout in layouts
+                        if layout["account"] == account or account not in load.BUILT_IN_ACCOUNTS.values()]
+        with closing(db.connect()) as connection:
+            return load.load_file(path, connection, imported_at, known)
+    except (formats.FormatsError, load.LoadError) as error:
+        return {"file": path.name, "error": str(error)}
+
+
+def load_or_ask(path: Path, imported_at: str, account: str | None = None) -> dict:
+    """Load one file, onto `account` when the page has asked. A file that could be for another
+    account (accounts_to_ask) is not loaded: its result has "unknown" "account" and the "accounts" to
+    choose from, and the page asks."""
+    if account:
+        return load_for(path, account, imported_at)
+    fits = accounts_to_ask(path)
+    if fits:
+        return {"file": path.name, "path": str(path), "unknown": "account", "accounts": fits,
+                "error": "more than one account could have this file"}
+    [result] = load.load_files([path], imported_at=imported_at)
+    return result
+
+
+def import_files(paths: list[Path], account: str | None = None) -> list[dict]:
+    """Load saved exports, then recategorize everything; return load's result for each file. With
+    `account`, files in a taught CSV layout go to it; without, one that fits several accounts
+    waits for an answer (load_or_ask).
 
     If rules.csv or categories.toml can't be read, the files stay loaded (their new rows show as
     uncategorized) and the error is added as one more result. Positions then go on to
     analyst-desk, if that is set up (desk_send).
     """
-    results = recategorize_after(load.load_files(paths))
+    imported_at = datetime.now().astimezone().isoformat(timespec="seconds")  # one run, whatever the number of files
+    results = recategorize_after([load_or_ask(path, imported_at, account) for path in paths])
     desk_send.after_import(paths, results)
     open_forms_again(results)
     return results
@@ -147,9 +304,10 @@ def uploaded_before(path: Path) -> bool:
 def open_forms_again(results: list[dict]) -> None:
     """A positions file uploaded a second time while some of its accounts still aren't yours was most
     likely uploaded to get past the message: mark it as waiting on them, so the page opens the form
-    by itself, as Add them does."""
+    by itself, as Add them does. So is one the inbox had already kept ("kept_before")."""
     for result in results:
-        if result.get("skipped") and "path" in result and uploaded_before(Path(result["path"])):
+        if result.get("skipped") and "path" in result and (
+                result.get("kept_before") or uploaded_before(Path(result["path"]))):
             result.update(unknown="fidelity", labels=result["skipped"])
 
 
@@ -171,6 +329,37 @@ def open_forms_for_skipped_again(results: list[dict], earlier: list[dict]) -> No
                 break
 
 
+def with_waiting_forms(results: list[dict], earlier: list[dict]) -> list[dict]:
+    """An upload's results, after the earlier ones that still wait: an open form, or accounts Add them
+    offers. The same file uploaded again, once or more, gets no second form: its new result takes the
+    old one's place, under the old file's name, so what was typed there stays. One that imports now
+    needs no form any more. When another file took a form over (open_forms_for_skipped_again), the
+    old one goes back to its offer, so saving that form imports it again too."""
+    kept, new = [], list(results)
+    for old in earlier:
+        if not old.get("unknown") and not old.get("skipped"):
+            continue
+        key = old.get("form_key", old["file"])
+        heir = next((result for result in results if old.get("unknown") and result.get("form_key") == key), None)
+        again = sorted((result for result in new if same_upload(old, result)), key=lambda result: result is not heir)
+        new = [result for result in new if result not in again[1:] or not result.get("unknown")]
+        if again and again[0].get("unknown") and old.get("unknown") and not heir:
+            new.remove(again[0])
+            old = {**old, **again[0], "file": old["file"], "path": old["path"]}
+        elif again and (again[0].get("unknown") or "error" not in again[0]):
+            continue
+        elif heir:  # a key of its own, since the new file's form has the old one
+            old = {name: value for name, value in old.items() if name != "unknown"} | {"form_key": heir["file"]}
+        kept.append(old)
+    return [*kept, *new]
+
+
+def same_upload(one: dict, other: dict) -> bool:
+    """Whether two results are for saved copies of the same file, the download time aside."""
+    first, second = (Path(result.get("path") or config.EXPORTS_DIR / result["file"]) for result in (one, other))
+    return first.is_file() and second.is_file() and without_download_time(first) == without_download_time(second)
+
+
 def recategorize_after(results: list[dict]) -> list[dict]:
     """Re-run the rules after a load, adding a rules.csv or categories.toml problem to the results."""
     try:
@@ -190,7 +379,7 @@ INBOX_SETTLE_SECONDS = 5
 # A lock older than this was left by an import that died; it is taken over.
 INBOX_LOCK_SECONDS = 600
 LOCK_NAME = ".importing"
-# A takeover guard older than this was left by a session that died mid-takeover; it is cleared.
+# A claim on a lock older than this was left by a session that died removing it; the next number is taken.
 TAKEOVER_GUARD_SECONDS = 30
 HELD = "held"  # files the page couldn't import by itself, each with <name>.why.txt beside it
 
@@ -265,38 +454,81 @@ def create_lock(lock: Path) -> str | None:
     return written
 
 
-def take_over_stale(lock: Path, moment: float) -> str | None:
-    """Take over a lock seen to be stale: return the new lock's token, or None when another session
-    is doing it or the lock turns out to be fresh. Takeovers are one at a time: a guard file beside
-    the lock (its name plus .takeover) is created with O_EXCL, and only its holder judges the lock's
-    age again, removes it if still stale, creates its own and lets the guard go. A session that can't
-    get the guard gives up, so no session ever removes a lock a faster one has just made. A guard
-    older than TAKEOVER_GUARD_SECONDS was left by a session that died inside the takeover and is
-    cleared; a rare pair of sessions clearing the same dead guard at once could still both go on."""
-    guard = lock.with_name(lock.name + ".takeover")
-    for _ in range(2):
+def read_lock(lock: Path) -> tuple[str, float]:
+    """What tells this lock from every other, and when it was made: its token, or for one whose maker
+    died before writing it, its time to the nanosecond. Both come from one open file, so they are of
+    the same lock."""
+    with open(lock, "rb") as file:
+        token, status = file.read(), os.fstat(file.fileno())
+    return token.decode("utf-8", errors="replace") or f"no token, made {status.st_mtime_ns}", status.st_mtime
+
+
+def claims_on(lock: Path, token: str) -> str:
+    """How the names of the claims on the lock with this token start: hidden, as the lock is."""
+    return f"{lock.name}.{hashlib.sha256(token.encode()).hexdigest()[:32]}."
+
+
+def claim_lock(lock: Path, token: str) -> Path | None:
+    """The one right to remove the lock with this token: a claim file made with O_EXCL, or None when
+    another session has it. A claim older than TAKEOVER_GUARD_SECONDS was left by a session that
+    died; it stays, and the next number is taken, so two sessions that both find it can't both go on."""
+    for number in itertools.count():
+        claim = lock.with_name(f"{claims_on(lock, token)}{number}")
         try:
-            os.close(os.open(guard, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
+            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            return claim
         except FileExistsError:
             try:
-                if time.time() - guard.stat().st_mtime <= TAKEOVER_GUARD_SECONDS:
+                if time.time() - claim.stat().st_mtime <= TAKEOVER_GUARD_SECONDS:
                     return None
-                guard.unlink()
-            except FileNotFoundError:
-                pass  # let go just now: try once more
-    else:
-        return None
+            except OSError:
+                return None  # cleared just now: that session is done with the lock
+
+
+def clear_claims(lock: Path, token: str, others: bool = False) -> None:
+    """Remove the claims on the lock with this token, once it is gone; or with `others`, for the
+    session that holds it, those on every lock before it."""
+    with suppress(OSError):
+        for path in lock.parent.glob(f"{lock.name}.*"):
+            if path.name.startswith(claims_on(lock, token)) != others:
+                with suppress(OSError):
+                    path.unlink()
+
+
+def remove_lock(lock: Path, token: str) -> bool:
+    """Remove the lock if it is still the one with this token, whether to release or to take it over,
+    and return whether that one is gone. Only the session with the claim on that token removes it,
+    after reading the lock again; a token is never used twice, so a late session never removes a
+    newer lock, unless it stood still for TAKEOVER_GUARD_SECONDS between making its claim and the
+    removing. One that can't be removed (open in another program on Windows, say) stays."""
+    claim = claim_lock(lock, token)
+    if claim is None:
+        return False
     try:
-        try:
-            if moment - lock.stat().st_mtime <= INBOX_LOCK_SECONDS:
-                return None  # a fresh lock, made since it was seen as stale: never touched
+        if read_lock(lock)[0] == token:
             lock.unlink()
-        except FileNotFoundError:
-            pass  # released or taken over already: the create below decides
-        return create_lock(lock)
-    finally:
-        guard.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        with suppress(OSError):
+            claim.unlink()  # this session's own, and it is done
+        return False
+    clear_claims(lock, token)
+    return True
+
+
+def take_over_stale(lock: Path, moment: float) -> str | None:
+    """Take over a lock seen to be stale: return the new lock's token, or None when another session
+    is doing it, the lock turns out to be fresh, or it can't be read or removed (see remove_lock)."""
+    try:
+        token, made = read_lock(lock)
+    except FileNotFoundError:
+        return create_lock(lock)  # released or taken over already: the create decides
+    except OSError:
+        return None
+    if moment - made <= INBOX_LOCK_SECONDS:
+        return None  # a fresh lock, made since it was seen as stale: never touched
+    return create_lock(lock) if remove_lock(lock, token) else None
 
 
 @contextmanager
@@ -305,7 +537,7 @@ def inbox_lock(inbox: Path, now: float | None = None):
     O_EXCL, so two sessions can't both take it. A lock older than INBOX_LOCK_SECONDS, by its
     file's time (a process id means nothing after a container restart), is taken over, one session
     at a time (see take_over_stale). The lock holds a token of its own, and is released only if it
-    still does: one taken over from this session is another's by then, and is left alone."""
+    still does (see remove_lock): one taken over from this session is another's by then, and is left alone."""
     lock = inbox / LOCK_NAME
     moment = time.time() if now is None else now
     written = create_lock(lock)
@@ -320,14 +552,12 @@ def inbox_lock(inbox: Path, now: float | None = None):
     if written is None:
         yield False
         return
+    clear_claims(lock, written, others=True)  # left by sessions that died: the locks they were on are gone
     try:
         yield True
     finally:
-        try:
-            if lock.read_text(encoding="utf-8") == written:
-                lock.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            pass  # left behind, it is taken over once it is INBOX_LOCK_SECONDS old
+        with suppress(OSError):  # left behind, it is taken over once it is INBOX_LOCK_SECONDS old
+            remove_lock(lock, written)
 
 
 def why_held(result: dict) -> str:
@@ -336,6 +566,9 @@ def why_held(result: dict) -> str:
     if result.get("skipped"):
         return ("Its other accounts imported; these aren't among yours yet: " + ", ".join(result["skipped"])
                 + ". Open the page and click Add them (a form opens at the top of the page), or Try held files again.\n")
+    if result.get("unknown") == "account":
+        return ("More than one account could have this file: open the page and click Try held files again, "
+                "then say there which one it is.\n")
     if result.get("unknown"):
         return "This file needs teaching: open the page and click Try held files again, then teach it there.\n"
     return f"The page couldn't import this file: {result.get('error', 'no reason given')}\n"
@@ -375,7 +608,9 @@ def import_inbox(inbox: Path | None = None, now: float | None = None, settled: I
     """Import every file waiting in the inbox exactly as an upload is imported: saved to
     EXPORTS_DIR under a timestamped name, loaded, then the rules re-run once. A file leaves the
     inbox only after its load returned, so a crash leaves it there for the next check (re-importing
-    adds nothing twice). One the loader rejects, or that needs teaching, moves to inbox/held/.
+    adds nothing twice). One the loader rejects, or that needs teaching, moves to inbox/held/. A file
+    whose copy is already in EXPORTS_DIR (one that couldn't be removed, or a held one tried again) is
+    loaded from that copy, not saved again.
 
     Returns {"busy": True} when another session is importing, else {"busy": False, "results": [...]},
     one result per file as import_files gives, each with "inbox" (its name in the inbox, or in
@@ -392,9 +627,12 @@ def import_inbox(inbox: Path | None = None, now: float | None = None, settled: I
         imported_at = datetime.now().astimezone().isoformat(timespec="seconds")  # one run, as one upload is
         for path in inbox_files(folder, now, settled):
             try:
-                saved = save_upload(path.name, path.read_bytes())
+                kept = kept_copy(path)
+                saved = kept or save_upload(path.name, path.read_bytes())
                 saved_files.append(saved)
-                [result] = load.load_files([saved], imported_at=imported_at)
+                result = load_or_ask(saved, imported_at)
+                if kept:
+                    result["kept_before"] = True
             except Exception as error:  # noqa: BLE001: one bad file must not stop every check after it
                 result = {"file": path.name, "error": f"it couldn't be imported ({type(error).__name__}: {error})"}
             result["inbox"] = path.name
@@ -447,7 +685,7 @@ def add_rule(pattern: str, category: str, match: str = "contains", rules_path: P
         line = io.StringIO()
         csv.DictWriter(line, fieldnames=header, lineterminator="\n", extrasaction="ignore").writerow(values)
         trial = trial_path(path)
-        trial.write_text(current + line.getvalue(), encoding="utf-8")
+        trial.write_text((current + line.getvalue()).replace("\n", line_end(path)), encoding="utf-8", newline="")
         try:
             new_rule = read(trial)[-1]
         except categorize.RulesError as error:
@@ -510,6 +748,9 @@ CATEGORIES_HEADER = """# Categories of your own, added on the page. You can edit
 # A spending category counts as spending (the ring, Budget vs actual, the income statement's
 # expenses); an income category counts as income. The built-in categories are in config.py.
 """
+# What the page writes after a header it adds.
+SUB_NOTE = "# subcategories: a parent = its subcategories, which count toward the parent"
+SOURCE_NOTE = "# the bank's own category = the one a new rule is offered"
 
 
 def category_name(name: str) -> str:
@@ -529,36 +770,168 @@ def kind_of_yours(name: str, yours: dict[str, list[str]]) -> str:
 def save_categories(yours: dict[str, list[str]], mappings: dict[str, dict[str, str]] | None = None,
                     subs: dict[str, list[str]] | None = None) -> None:
     """Write your categories to categories.toml through a trial file that must read cleanly, then
-    reload them in place, so every picker on the page offers them at once. The banks' category
-    mappings and the subcategories in the file are kept, or replaced by `mappings` or `subs` when given."""
+    reload them in place, so every picker on the page offers them at once. The file's comments and
+    layout are kept, and so are the banks' category mappings and the subcategories in it, unless
+    `mappings` adds or changes some, or `subs` replaces them."""
     with WRITE_LOCK:
         write_categories(yours, mappings, subs)
 
 
+def change_names(table, key: str, names: list[str]) -> None:
+    """Change a list of names in a tomlkit table, entry by entry, into `names`, so the comments and
+    layout of what stays are kept. A list tomlkit can't change cleanly is written anew, without its comments."""
+    def reads_right(array) -> bool:
+        try:
+            written = tomllib.loads(f"names = {array.as_string()}\n")["names"]
+        except tomllib.TOMLDecodeError:
+            return False
+        return [category_name(name) for name in written] == names
+
+    array = table[key]
+    now = [category_name(name) for name in array]
+    if len(now) == len(names):
+        for index, name in enumerate(names):
+            if now[index] != name:
+                array[index] = name
+    else:
+        for index in reversed(range(len(now))):
+            if now[index] not in names:
+                del array[index]
+        new = [name for name in names if name not in now]
+        text, last = array.as_string(), array[-1].as_string() if array else ""
+        array.extend(new)
+        if new and last and not reads_right(array):
+            # tomlkit leaves out the comma between a last entry with a comment under it and a new one
+            for found in reversed(list(re.finditer(re.escape(last), text))):  # a comment may name the entry too
+                array = tomlkit.value("[]")
+                with suppress(tomlkit.exceptions.TOMLKitError):
+                    array = tomlkit.value(f"{text[:found.end()]},{text[found.end():]}")
+                array.extend(new)
+                if reads_right(array):
+                    table[key] = array
+                    return
+            array = table[key]
+    if not reads_right(array):
+        array.clear()
+        array.extend(names)
+
+
+def with_entry(text: str, tables: tuple[str, ...], key: str, value) -> str:
+    """categories.toml's text with a key it doesn't have yet, at the top or in a table. It goes on a
+    line of its own under the last entry there, so a comment further down stays above what it is
+    about; a table that isn't there yet goes at the end; and a file that writes the table another
+    way (inline, or as dotted keys) gets it that way. The first of these that reads back right counts."""
+    meant = inner = tomllib.loads(text)
+    for name in tables:
+        inner = inner.setdefault(name, {})
+    inner[key] = value
+    line = f"{budget.toml_value(key) if tables else key} = {budget.toml_value(value)}\n"
+
+    def under_the_last() -> str:
+        document = table = tomlkit.parse(text)
+        for name in tables:
+            table = table[name]
+        entries = [entry for entry in table.values() if tables or not isinstance(entry, dict)]
+        if entries or tables:
+            (entries[-1] if entries else table).trivia.trail += line
+            return tomlkit.dumps(document)
+        start = re.search(r"(?m)^[ \t]*\[", text).start()  # only tables: above the first one and its comment
+        above, gap, comment = text[:start].rpartition("\n\n")
+        return (f"{above}\n{line}\n{comment}" if gap else f"{line}\n{comment}") + text[start:]
+
+    def new_table() -> str:
+        return f"{text.rstrip(chr(10))}\n\n[{'.'.join(tables)}]  {SUB_NOTE if tables == ('sub',) else SOURCE_NOTE}\n{line}"
+
+    def tomlkits_way() -> str:
+        document = table = tomlkit.parse(text)
+        for name in tables:
+            if name not in table:
+                table[name] = tomlkit.inline_table()
+            table = table[name]
+        table[key] = tomlkit.value(budget.toml_value(value))
+        return tomlkit.dumps(document)
+
+    for way in (under_the_last, new_table, tomlkits_way):
+        try:
+            written = way()
+            if tomllib.loads(written) == meant:
+                return written
+        except (ValueError, KeyError, AttributeError):  # not TOML, or not a form this way can change
+            continue
+    raise config.CategoriesError(f"categories.toml is written in a way the page can't add {key!r} to, so nothing was "
+                                 "saved. Add it by hand, then click Re-run rules.")
+
+
+def with_categories(text: str, yours: dict[str, list[str]], mappings: dict[str, dict[str, str]],
+                    subs: dict[str, list[str]]) -> str:
+    """categories.toml's text changed to hold these categories, mappings and subcategories, keeping
+    its comments, its order and the way it writes everything that stays. Names are compared as
+    config reads them; of two keys it reads as one name, the last counts, as there."""
+    text = text if text.endswith("\n") else text + "\n"
+    document = tomlkit.parse(text)
+    new: list[tuple] = []  # what isn't there yet: (tables, key, value)
+    for kind in config.CATEGORY_KINDS:
+        if kind in document:
+            change_names(document, kind, yours[kind])
+        elif yours[kind]:
+            new.append(((), kind, yours[kind]))
+    table = document.get("sub", {})
+    written, had = {category_name(key): key for key in table}, len(table)
+    for top, children in subs.items():
+        if top in written:
+            change_names(table, written[top], children)
+        elif children:
+            new.append((("sub",), top, children))
+    for key in list(table):
+        if not subs.get(category_name(key)) and tomllib.loads(text)["sub"][key]:
+            change_names(table, key, [])
+            if "#" not in table[key].as_string():  # else the empty list stays, for its comments
+                del table[key]
+    for bank, entries in mappings.items():
+        table = document.get("source_categories", {}).get(bank, {})
+        written = {key.strip(): key for key in table}
+        for theirs, mine in entries.items():
+            if theirs not in written:
+                new.append((("source_categories", bank), theirs, mine))
+            elif category_name(table[written[theirs]]) != mine:
+                budget.set_toml_value(table, written[theirs], mine)
+    emptied = had and not document["sub"]
+    text = tomlkit.dumps(document)
+    if emptied:
+        document = tomlkit.parse(text)
+        table = document.get("sub")
+        if (isinstance(table, tomlkit.items.Table) and not table and "#" not in table.as_string()
+                and table.trivia.comment in ("", SUB_NOTE)):  # no comment of yours goes with it
+            del document["sub"]
+            text = tomlkit.dumps(document)
+    for tables, key, value in new:
+        text = with_entry(text, tables, key, value)
+    return text
+
+
 def write_categories(yours: dict[str, list[str]], mappings: dict[str, dict[str, str]] | None,
                      subs: dict[str, list[str]] | None = None) -> None:
-    """save_categories' work, under its lock. The subcategories in the file are kept, or replaced
-    by `subs` when given."""
+    """save_categories' work, under its lock. The trial must read back exactly what was meant."""
+    path = config.CATEGORIES_PATH
     if mappings is None:
-        mappings = config.read_source_categories(config.CATEGORIES_PATH)
+        mappings = config.read_source_categories(path)
     if subs is None:
-        subs = config.read_subcategories(config.CATEGORIES_PATH, yours)
-    text = CATEGORIES_HEADER + "".join(f"{kind} = {budget.toml_value(yours[kind])}\n" for kind in config.CATEGORY_KINDS)
-    if any(subs.values()):
-        text += ("\n[sub]  # subcategories: a parent = its subcategories, which count toward the parent\n"
-                 + "".join(f"{budget.toml_value(top)} = {budget.toml_value(children)}\n"
-                           for top, children in subs.items() if children))
-    for bank, table in mappings.items():
-        if table:
-            text += (f"\n[source_categories.{bank}]  # the bank's own category = the one a new rule is offered\n"
-                     + "".join(f"{budget.toml_value(theirs)} = {budget.toml_value(mine)}\n" for theirs, mine in table.items()))
+        subs = config.read_subcategories(path, yours)
+    text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+    if not text.strip():
+        text = CATEGORIES_HEADER + "".join(f"{kind} = []\n" for kind in config.CATEGORY_KINDS)
+    text = with_categories(text, yours, mappings, subs)
 
-    def check(path: Path) -> None:
-        config.read_categories(path)
-        config.read_source_categories(path)
-        config.read_subcategories(path)
+    def filled(tables: dict) -> dict:
+        return {name: table for name, table in tables.items() if table}
 
-    replace_checked(config.CATEGORIES_PATH, text, check)
+    def check(trial: Path) -> None:
+        read = config.read_categories(trial), filled(config.read_source_categories(trial)), config.read_subcategories(trial)
+        if read != (yours, filled(mappings), filled(subs)):
+            raise config.CategoriesError("categories.toml didn't read back the way the page meant to write it, so nothing "
+                                         "was saved. Look it over and make the change again.")
+
+    replace_checked(path, text, check)
     config.reload_categories()
 
 
@@ -743,14 +1116,14 @@ def write_split_file(existing: dict[str, list[dict]], path: Path) -> None:
     """Write splits.csv from {row id: lines} (as read_splits gives them), through a trial file that
     must read cleanly."""
     out = io.StringIO()
-    writer = csv.DictWriter(out, fieldnames=categorize.SPLIT_COLUMNS, lineterminator="\n", extrasaction="ignore")
+    writer = csv.DictWriter(out, fieldnames=categorize.SPLIT_COLUMNS, lineterminator=line_end(path), extrasaction="ignore")
     writer.writeheader()
     for split_id, split_lines in existing.items():
         for number, entry in enumerate(split_lines, start=1):
             amount = entry.get("raw_amount", "") if entry["amount"] is None else f"{entry['amount']:.2f}"
             writer.writerow({"id": split_id, "line": number, "category": entry["category"],
                              "amount": amount, "memo": entry["memo"]})
-    replace_checked(path, out.getvalue(), categorize.read_splits)
+    replace_checked(path, out.getvalue(), categorize.read_splits, as_is=True)  # a memo's own line ends stay
 
 
 def save_split(row_id: str, lines: list[dict], splits_path: Path | None = None) -> None:
@@ -880,8 +1253,8 @@ def save_typed_receipt(row_id: str, lines: list[dict], tax=0, shipping=0, discou
                            for kind, cents in extras.items() if cents)]
         if link:
             saved[0]["attachment"] = link
+        existing = categorize.read_splits()  # before the receipt is written: a file that can't be read stops it
         receipts.set_typed(row_id, saved)
-        existing = categorize.read_splits()
         if existing.pop(row_id, None) is not None:
             write_split_file(existing, config.SPLITS_PATH)
     rerun_rules()
@@ -925,7 +1298,8 @@ def read_unknown(path: Path) -> dict:
 
 
 def layout_from(fields: dict, header: list[str], account: str) -> dict:
-    """A layout in the shape the loader reads, from the teaching form's choices."""
+    """A layout in the shape the loader reads, from the teaching form's choices alone (learn_layout
+    adds what the file shows)."""
     one_column = fields["mode"] == "amount"
     return {
         "name": fields["name"].strip(), "headers": [formats.header_key(cell) for cell in header if cell.strip()],
@@ -937,12 +1311,73 @@ def layout_from(fields: dict, header: list[str], account: str) -> dict:
     }
 
 
+def rows_under(path: Path, header: list[str]) -> tuple[list[list[str]], int]:
+    """A CSV's rows, and the index of this header row among them."""
+    rows = list(csv.reader(io.StringIO(load.read_text(path), newline="")))
+    return rows, next(index for index, row in enumerate(rows) if row == header)
+
+
+def learn_layout(path: Path, fields: dict, header: list[str], account: str) -> dict:
+    """The layout to save for a file: the form's choices, with what this file shows of how the bank
+    writes it, decided here once for every later file. That is whether the day comes first in its
+    dates (fields' "day_first" when the file can't tell), and which of its debit and credit columns
+    are usually written with a minus sign (fields' "written_with_minus" for one it can't tell). A
+    column without any amounts, whose sign the fields don't know either, is saved as "sign_not_seen".
+    Raises load.LoadError when no row has a date."""
+    (rows, index), layout = rows_under(path, header), layout_from(fields, header, account)
+    date_column, amount_columns = load.date_and_amounts(header, layout["name"], layout)
+    order = load.day_order(rows, index, date_column)
+    layout["day_first"] = bool(fields.get("day_first")) if order is None else order
+    if not layout["amount"]:
+        dated = [row for _, row, _ in load.dated_rows(rows, index, date_column, amount_columns, layout["day_first"])]
+        shown = {side: load.written_with_minus(dated, column) for side, column in zip(("debit", "credit"), amount_columns)}
+        before, known = fields.get("written_with_minus") or [], fields.get("written_with_minus") is not None
+        layout["written_with_minus"] = [side for side, minus in shown.items() if (side in before if minus is None else minus)]
+        empty = [side for side, column in zip(("debit", "credit"), amount_columns)
+                 if not any(load.parse_number(load.cell(row, column)) for row in dated)]
+        layout["sign_not_seen"] = [side for side in empty if not known or side in fields.get("sign_not_seen", [])]
+    return layout
+
+
+def day_question(path: Path, header: list[str], date_name: str) -> dict | None:
+    """When a file's dates don't tell whether the month or the day comes first, what the form asks
+    with: {"example": one of its dates, "month_first" and "day_first": that date read each way}, best
+    one where the two differ. None when they do tell."""
+    rows, index = rows_under(path, header)
+    column = load.column_positions(header)[date_name]
+    if load.day_order(rows, index, column) is not None:
+        return None
+    read = [{"example": text.strip(), "month_first": load.parse_date(text), "day_first": load.parse_date(text, day_first=True)}
+            for text in (load.cell(row, column) for row in rows[index + 1:]) if formats.SLASHED_DAY.match(text)]
+    both = [entry for entry in read if entry["month_first"] and entry["day_first"]]
+    return next((entry for entry in both if entry["month_first"] != entry["day_first"]), (both or read)[0])
+
+
+def taught_fields(path: Path) -> dict | None:
+    """What an account's layout starts from when its file has a layout taught for another account, or
+    Bank of America's or Amex's columns (built_in_layout): the file's "header" and first "rows", that
+    layout's columns as the teaching form's "fields", and the "spending_is" guessed from this file, and the "accounts" that have a layout for it. None when
+    no layout matches the file any more."""
+    layouts = formats.read_formats()["csv"]
+    found = read_known(path, layouts)
+    if found is None:
+        return None
+    rows, index, institution, layout = found
+    if layout is None and institution not in load.BUILT_IN_ACCOUNTS:
+        return None
+    layout = layout or built_in_layout(institution, rows[index])
+    header, below = rows[index], [row for row in rows[index + 1:] if any(cell.strip() for cell in row)]
+    fields = {key: layout[key] for key in ("name", "date", "amount", "debit", "credit", "description", "written_with_minus",
+                                         "sign_not_seen")}
+    cells = formats.filled_cells(header, below).get(layout["amount"], [])
+    return {"header": header, "rows": below[:8], "accounts": taught_accounts(layouts, layout["headers"]), "spending_is": formats.usual_sign(cells, cell_amount),
+            "fields": {**fields, "mode": "amount" if layout["amount"] else "debit and credit"}}
+
+
 def preview_layout(path: Path, fields: dict, header: list[str], limit: int = 6) -> list[dict]:
     """The first transactions a layout would store from the file, before anything is saved.
     Raises load.LoadError when a chosen column doesn't hold amounts."""
-    rows = list(csv.reader(io.StringIO(load.read_text(path), newline="")))
-    index = next(i for i, row in enumerate(rows) if row == header)
-    return load.parse_layout(rows, index, layout_from(fields, header, "(preview)"))[:limit]
+    return load.parse_layout(*rows_under(path, header), learn_layout(path, fields, header, "(preview)"))[:limit]
 
 
 def your_accounts() -> dict[str, dict]:
@@ -953,9 +1388,10 @@ def your_accounts() -> dict[str, dict]:
 
 def account_key(name: str, taken: Iterable[str] = ()) -> str:
     """A key for a new account, from its name and not one already taken, by an account or by one
-    of `taken`: "Chase Freedom" becomes chase_freedom, or chase_freedom_2."""
+    of `taken`: "Chase Freedom" becomes chase_freedom, or chase_freedom_2. The page's own choices
+    have the keys new (a new account) and total (net worth), so no account gets those."""
     base = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "account"
-    used = set(config.ACCOUNTS) | set(taken)
+    used = {"new", "total", *config.ACCOUNTS, *taken}
     key, number = base, 2
     while key in used:
         key, number = f"{base}_{number}", number + 1
@@ -1031,13 +1467,24 @@ def transfer_block(accounts: list[str], hints: dict[str, str] | None = None) -> 
     return text
 
 
-def replace_checked(path: Path, text: str, check) -> None:
+def line_end(path: Path) -> str:
+    """How the file's first line ends, Windows' way or not; this computer's way when there is none."""
+    first, newline, _ = path.read_bytes().partition(b"\n") if path.exists() else (b"", b"", b"")
+    if not newline:
+        return os.linesep
+    return "\r\n" if first.endswith(b"\r") else "\n"
+
+
+def replace_checked(path: Path, text: str, check, as_is: bool = False) -> None:
     """Write text to path through a trial file that `check` must read without an error first, so a
     bad addition never replaces a good file. The trial is removed either way, and an error names
-    the real file, not the trial."""
+    the real file, not the trial. The lines end as the file's own do (line_end), or with `as_is`,
+    as they do in text."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if not as_is:
+        text = text.replace("\r\n", "\n").replace("\n", line_end(path))
     trial = trial_path(path)
-    trial.write_text(text, encoding="utf-8")
+    trial.write_text(text, encoding="utf-8", newline="")
     try:
         check(trial)
     except Exception as error:
@@ -1046,11 +1493,20 @@ def replace_checked(path: Path, text: str, check) -> None:
     trial.replace(path)
 
 
+def cap_for(kind: str, cap: str | None) -> str | None:
+    """The yearly limit an account's deposits count toward: an HSA's is always hsa, a retirement
+    account's the one chosen in the form (RETIREMENT_CAPS), and no other kind has one."""
+    if kind == "retirement" and cap not in RETIREMENT_CAPS:
+        raise config.AccountsError(f"A retirement account's cap is 401k, roth or none, not {cap!r}")
+    return {"hsa": "hsa", "retirement": cap}.get(kind)
+
+
 @locked
-def add_account(name: str, kind: str, institution: str, paid_from: str | None = None, payment_hint: str = "") -> str:
-    """Add an account to accounts.toml, starting one when there is none yet (accounts_text), and
-    for a card, the transfer pair with the account that pays it. Returns the new key; the accounts
-    are reloaded in place."""
+def add_account(name: str, kind: str, institution: str, paid_from: str | None = None, payment_hint: str = "",
+                cap: str | None = None) -> str:
+    """Add an account to accounts.toml, starting one when there is none yet (accounts_text), with
+    the limit it counts toward (cap_for) and, for a card, the transfer pair with the account that
+    pays it. Returns the new key; the accounts are reloaded in place."""
     if kind not in KINDS:
         raise config.AccountsError(f"kind must be one of {', '.join(KINDS)}")
     if paid_from and paid_from not in your_accounts():
@@ -1058,7 +1514,8 @@ def add_account(name: str, kind: str, institution: str, paid_from: str | None = 
                                    "Choose another, or None of these and add it later.")
     key = account_key(name)
     text = accounts_text().rstrip("\n") + "\n" + account_block(
-        {"key": key, "name": name.strip(), "institution": institution.strip().lower(), "kind": kind})
+        {"key": key, "name": name.strip(), "institution": institution.strip().lower(), "kind": kind,
+         "cap": cap_for(kind, cap)})
     if paid_from:
         text += transfer_block([paid_from, key], {paid_from: payment_hint.strip().upper()} if payment_hint.strip() else None)
     replace_checked(config.ACCOUNTS_PATH, text, config.read_accounts)
@@ -1089,12 +1546,16 @@ def add_to_formats(block: str) -> None:
     replace_checked(config.FORMATS_PATH, current + block, formats.read_formats)
 
 
-def teach_csv(path: Path, fields: dict, header: list[str], account: str) -> list[dict]:
-    """Save a CSV layout for the file, then import it; returns load's result."""
-    layout = layout_from(fields, header, account)
-    lines = ["[[csv]]"] + [f"{key} = {budget.toml_value(value)}" for key, value in layout.items() if value]
+def add_layout(layout: dict) -> None:
+    """Append one CSV layout to formats.toml, less the fields it doesn't have."""
+    lines = ["[[csv]]"] + [f"{key} = {budget.toml_value(value)}" for key, value in layout.items() if value is not None]
     add_to_formats("\n".join(lines) + "\n")
-    return import_files([path])
+
+
+def teach_csv(path: Path, fields: dict, header: list[str], account: str) -> list[dict]:
+    """Save a CSV layout for the file, then import it to the account; returns load's result."""
+    add_layout(learn_layout(path, fields, header, account))
+    return import_files([path], account)
 
 
 def teach_receipt(path: Path, fields: dict, header: list[str]) -> list[dict]:
@@ -1168,8 +1629,7 @@ def fidelity_choices(choices: dict[str, dict]) -> dict[str, dict]:
             raise config.AccountsError(f"The account {label!r} needs a name.")
         if choice["kind"] not in FIDELITY_KINDS:
             raise config.AccountsError(f"A Fidelity account is one of {', '.join(FIDELITY_KINDS)}")
-        if choice["kind"] == "retirement" and choice.get("cap") not in RETIREMENT_CAPS:
-            raise config.AccountsError(f"A retirement account's cap is 401k, roth or none, not {choice.get('cap')!r}")
+        cap_for(choice["kind"], choice.get("cap"))  # refuses a limit that doesn't exist
     return choices
 
 
@@ -1184,16 +1644,18 @@ def teach_fidelity(path: Path, choices: dict[str, dict], matched: Iterable[str] 
     (unclaimed_accounts), added back under its key so its rows are found again. Either way the
     Account, uppercased, joins the account's fidelity_names, which match only a whole Account. An
     HSA's cap is hsa. Each account added is paired as a transfer with your other Fidelity accounts
-    that pairs_with_fidelity. `matched` is the accounts the files' other rows matched, kept if this
-    starts accounts.toml (accounts_text). All of it is one write to accounts.toml, checked before it
-    replaces the old."""
+    that pairs_with_fidelity, and one added back also brings the example's pairs between it and
+    accounts of yours, Bank of America's included (example_pairs). `matched` is the accounts the
+    files' other rows matched, kept if this starts accounts.toml (accounts_text). All of it is one
+    write to accounts.toml, checked before it replaces the old."""
     write_fidelity(choices, matched)
     return import_files([path, *again])
 
 
 @locked
 def write_fidelity(choices: dict[str, dict], matched: Iterable[str]) -> None:
-    """teach_fidelity's write to accounts.toml."""
+    """teach_fidelity's write to accounts.toml. The example's pairs come first, in the example's order,
+    since pairs are matched top to bottom; then the pairs with no hint it doesn't have."""
     choices = fidelity_choices(choices)
     unclaimed = unclaimed_accounts()
     text = accounts_text(keep=matched)
@@ -1216,10 +1678,16 @@ def write_fidelity(choices: dict[str, dict], matched: Iterable[str]) -> None:
             name, kind = choice["name"].strip(), choice["kind"]
             key = account_key(name, taken={*present, *added, *unclaimed})
             fields = {"key": key, "name": name, "institution": "fidelity", "kind": kind,
-                      "cap": {"hsa": "hsa", "retirement": choice.get("cap")}.get(kind)}
+                      "cap": cap_for(kind, choice.get("cap"))}
         added[fields["key"]] = {**fields, "fidelity_names": [normalize(label)]}
     blocks = [account_block(fields) for fields in added.values()]
     paired = {frozenset(pair["accounts"]) for pair in tomllib.loads(text).get("transfer", [])}
+    back = [key for key in added if key in unclaimed]
+    came = [pair for key in back for pair in example_pairs(key, {*present, *back})]
+    for pair in example_setup()[1]:
+        if pair in came and frozenset(pair["accounts"]) not in paired:
+            paired.add(frozenset(pair["accounts"]))
+            blocks.append(transfer_block(pair["accounts"], pair.get("hints")))
     movable = [key for key, entry in {**present, **added}.items() if pairs_with_fidelity(entry)]
     for key in (key for key in added if key in movable):
         for other in movable:
@@ -1232,7 +1700,8 @@ def write_fidelity(choices: dict[str, dict], matched: Iterable[str]) -> None:
 
 def example_pairs(key: str, accounts: Iterable[str]) -> list[dict]:
     """The example's [[transfer]] entries, as written, between its account `key` and one of
-    `accounts`: the pairs that come with that account when it's added back (teach_built_in)."""
+    `accounts`: the pairs that come with that account when it's added back (teach_built_in,
+    teach_fidelity)."""
     _, pairs = example_setup()
     accounts = set(accounts)
     return [pair for pair in pairs if key in pair["accounts"]
@@ -1252,7 +1721,7 @@ def teach_built_in(path: Path, institution: str, name: str = "", paid_from: str 
     as add_account's do. All of it is one write to accounts.toml, checked before it replaces the
     old. An account already there (another form added it) is left as it is."""
     write_built_in(institution, name, paid_from, payment_hint)
-    return import_files([path, *again])
+    return import_files([path, *again], load.BUILT_IN_ACCOUNTS[institution])
 
 
 @locked
@@ -1375,6 +1844,9 @@ def save_net_worth_start(day: date | None) -> bool:
         raise config.AccountsError("The history can't start after today.")
     text = your_accounts_text()
     document = tomlkit.parse(text)
+    if day is None and "start" not in document.get("net_worth", {}):  # taken out by hand since the page read it
+        config.reload_accounts()
+        return True
     if day is None:
         # Only the header and the start line go, as text: tomlkit would drop the comments after them too.
         written, found = re.subn(r"(?m)^[ \t]*\[net_worth\][ \t]*(?:#.*)?\n((?:[ \t]*(?:#.*)?\n)*)[ \t]*start[ \t]*=.*(?:\n|$)",

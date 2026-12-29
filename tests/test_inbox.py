@@ -3,6 +3,7 @@ once. See docs/spec.md, Easier updates and finer detail. Every file and row is m
 
 import os
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -15,6 +16,7 @@ import config
 import db
 import load
 import queries
+from test_holdings import positions
 
 DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 
@@ -198,9 +200,7 @@ def test_another_session_importing_leaves_the_files_alone():
 
 def test_a_lock_left_by_an_import_that_died_is_taken_over():
     drop("activity.csv", AMEX_PLAIN)
-    lock = config.INBOX_DIR / actions.LOCK_NAME
-    lock.write_text("long ago", encoding="utf-8")
-    os.utime(lock, (time.time() - actions.INBOX_LOCK_SECONDS - 60,) * 2)
+    lock = stale_lock()
     outcome = actions.import_inbox()
     assert outcome["busy"] is False and outcome["results"][0]["rows_new"] == 2
     assert not lock.exists()
@@ -238,30 +238,181 @@ def test_two_sessions_that_saw_the_same_stale_lock_cannot_both_take_it_over():
     with actions.inbox_lock(config.INBOX_DIR) as second:
         assert not second
     assert lock.read_text(encoding="utf-8") == first
-    assert not (config.INBOX_DIR / (actions.LOCK_NAME + ".takeover")).exists()
+    assert beside(lock) == []
 
 
-def test_a_session_that_cant_get_the_takeover_guard_leaves_the_lock_alone():
+def beside(lock) -> list[str]:
+    """The inbox lock's helper files: the claims on it."""
+    return sorted(path.name for path in lock.parent.glob(lock.name + ".*"))
+
+
+def test_a_session_that_cant_get_the_claim_leaves_the_lock_alone():
     lock = stale_lock()
-    guard = config.INBOX_DIR / (actions.LOCK_NAME + ".takeover")
-    guard.write_text("", encoding="utf-8")  # another session is mid-takeover
+    assert actions.claim_lock(lock, "long ago")  # another session is mid-takeover
     assert actions.take_over_stale(lock, time.time()) is None
     assert lock.read_text(encoding="utf-8") == "long ago"
     with actions.inbox_lock(config.INBOX_DIR) as mine:
         assert not mine
 
 
-def test_a_takeover_guard_left_by_a_dead_session_is_cleared():
+def age(path, seconds: float) -> None:
+    os.utime(path, (time.time() - seconds - 5,) * 2)
+
+
+def test_claims_left_by_dead_sessions_are_passed_over_and_cleared():
     lock = stale_lock()
-    guard = config.INBOX_DIR / (actions.LOCK_NAME + ".takeover")
-    guard.write_text("", encoding="utf-8")
-    os.utime(guard, (time.time() - actions.TAKEOVER_GUARD_SECONDS - 5,) * 2)
+    for _ in range(2):
+        age(actions.claim_lock(lock, "long ago"), actions.TAKEOVER_GUARD_SECONDS)
+    orphan = actions.claim_lock(lock, "a lock long gone")
+    assert len(beside(lock)) == 3 and actions.inbox_files() == []
+    with actions.inbox_lock(config.INBOX_DIR) as mine:
+        assert mine and not orphan.exists()
+    assert beside(lock) == [] and not lock.exists()
+
+
+class Died(BaseException):
+    """A session ended where it was."""
+
+
+def test_two_sessions_that_saw_the_same_dead_takeover_never_both_go_on(monkeypatch):
+    """A third session died mid-takeover. The late session sees that, and stops there until the
+    first one, which saw it too, is about to remove the stale lock; the late one then finishes first."""
+    lock = stale_lock()
+
+    def die(path, missing_ok=False):
+        raise Died
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", die)
+        with pytest.raises(Died):
+            actions.take_over_stale(lock, time.time())
+    left = beside(lock)
+    assert len(left) == 1
+    age(lock.parent / left[0], actions.TAKEOVER_GUARD_SECONDS)
+
+    late_saw_it, first_at_the_lock, late_done = threading.Event(), threading.Event(), threading.Event()
+    tokens: dict[str, str | None] = {}
+    real_stat, real_unlink = Path.stat, Path.unlink
+
+    def stat(path, **kwargs):
+        status = real_stat(path, **kwargs)
+        if path.name == left[0] and threading.current_thread() is late and not late_saw_it.is_set():
+            late_saw_it.set()
+            assert first_at_the_lock.wait(30)
+        return status
+
+    def unlink(path, missing_ok=False):
+        if path == lock and threading.current_thread() is first:
+            first_at_the_lock.set()
+            assert late_done.wait(30)
+        real_unlink(path, missing_ok=missing_ok)
+
+    def late_session():
+        try:
+            tokens["late"] = actions.take_over_stale(lock, time.time())
+        finally:
+            late_done.set()
+
+    def first_session():
+        assert late_saw_it.wait(30)
+        try:
+            tokens["first"] = actions.take_over_stale(lock, time.time())
+        finally:
+            first_at_the_lock.set()
+
+    late, first = threading.Thread(target=late_session), threading.Thread(target=first_session)
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    for session in (late, first):
+        session.start()
+    for session in (late, first):
+        session.join(60)
+    held = [token for token in tokens.values() if token]
+    assert len(tokens) == 2 and len(held) == 1, tokens
+    assert lock.read_text(encoding="utf-8") == held[0] and beside(lock) == []
+
+
+def test_a_release_during_a_takeover_never_removes_the_new_lock(monkeypatch):
+    """An import that ran past INBOX_LOCK_SECONDS has read its own token, and another session takes
+    the lock over just before it is removed."""
+    config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    lock = config.INBOX_DIR / actions.LOCK_NAME
+    real_unlink, taken = Path.unlink, []
+
+    def unlink(path, missing_ok=False):
+        if path == lock and not taken:
+            taken.append(None)  # once: the takeover removes the lock too
+            age(lock, actions.INBOX_LOCK_SECONDS)
+            taken[0] = actions.take_over_stale(lock, time.time())
+        real_unlink(path, missing_ok=missing_ok)
+
     with actions.inbox_lock(config.INBOX_DIR) as mine:
         assert mine
-    assert not guard.exists() and not lock.exists()
+        monkeypatch.setattr(Path, "unlink", unlink)
+    assert len(taken) == 1
+    if taken[0]:  # the other session holds the inbox, so its lock must be there
+        assert lock.exists() and lock.read_text(encoding="utf-8") == taken[0]
+    assert taken == [None] and not lock.exists() and beside(lock) == []
 
 
-def test_a_session_that_finds_the_lock_gone_after_the_guard_takes_it_by_create():
+def test_a_release_leaves_the_lock_to_the_session_taking_it_over(monkeypatch):
+    config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    lock = config.INBOX_DIR / actions.LOCK_NAME
+    owner = actions.inbox_lock(config.INBOX_DIR)
+    assert owner.__enter__()
+    age(lock, actions.INBOX_LOCK_SECONDS)
+    real_unlink, released = Path.unlink, []
+
+    def unlink(path, missing_ok=False):
+        if path == lock and not released:
+            released.append(True)
+            owner.__exit__(None, None, None)
+            assert lock.exists()
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    token = actions.take_over_stale(lock, time.time())
+    assert released and token and lock.read_text(encoding="utf-8") == token and beside(lock) == []
+
+
+def test_a_stale_lock_with_nothing_in_it_is_taken_over():
+    lock = stale_lock()
+    lock.write_bytes(b"")  # its maker died between making it and writing it
+    age(lock, actions.INBOX_LOCK_SECONDS)
+    with actions.inbox_lock(config.INBOX_DIR) as mine:
+        assert mine and lock.read_bytes()
+    assert not lock.exists() and beside(lock) == []
+
+
+def test_a_stale_lock_that_cant_be_removed_stays_and_answers_busy(monkeypatch):
+    lock = stale_lock()
+    real_unlink = Path.unlink
+
+    def unlink(path, missing_ok=False):
+        if path == lock:
+            raise PermissionError(13, "open in another program")
+        real_unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        assert actions.import_inbox() == {"busy": True}
+        assert lock.read_text(encoding="utf-8") == "long ago" and beside(lock) == []
+    assert actions.import_inbox()["busy"] is False  # the next check takes it
+
+
+def test_a_release_that_fails_never_stops_the_page(monkeypatch):
+    lock = config.INBOX_DIR / actions.LOCK_NAME
+
+    def refuse(path, missing_ok=False):
+        raise PermissionError(13, "open in another program")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", refuse)
+        assert actions.import_inbox() == {"busy": False, "results": []}
+    assert lock.exists()
+
+
+def test_a_session_that_finds_the_lock_gone_takes_it_by_create():
     lock = stale_lock()
     lock.unlink()  # released between the age check and the takeover
     token = actions.take_over_stale(lock, time.time())
@@ -275,11 +426,9 @@ STARTUP_SECONDS = 300
 
 
 def _race(inbox, start, results, answered, done):
-    import actions as acts
-    from pathlib import Path
     for _ in range(5):
         start.wait(STARTUP_SECONDS)  # every session has loaded, so they start together whatever the machine's speed
-        with acts.inbox_lock(Path(inbox)) as mine:
+        with actions.inbox_lock(Path(inbox)) as mine:
             results.put(bool(mine))
             answered.wait(STARTUP_SECONDS)  # a holder lets go only once all six have answered, so a second True means two at once
         done.wait(STARTUP_SECONDS)  # every lock is let go before the round is looked at
@@ -330,15 +479,13 @@ def test_the_inbox_folder_can_live_elsewhere(tmp_path):
 
 
 def test_files_imported_from_the_inbox_together_show_as_one_import(monkeypatch):
-    import load as loader
-
-    real = loader.load_files
+    real = load.load_files
 
     def slow(paths, db_path=None, imported_at=None):
         time.sleep(1.1)  # each file takes over a second, as real ones may
         return real(paths, db_path, imported_at)
 
-    monkeypatch.setattr(loader, "load_files", slow)
+    monkeypatch.setattr(load, "load_files", slow)
     drop("a.csv", AMEX_PLAIN)
     drop("b.csv", AMEX_PLAIN.replace("CORNER CAFE", "OTHER CAFE"))
     actions.import_inbox()
@@ -489,28 +636,33 @@ def test_a_mapping_to_a_category_that_doesnt_exist_is_refused():
 # ---------------------------------------------------------------- on the page
 
 
-def test_the_page_imports_the_inbox_when_it_opens():
+def open_page(**state):
+    """The page, run once with this session state."""
     from streamlit.testing.v1 import AppTest
 
-    drop("activity.csv", AMEX_PLAIN)
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = AppTest.from_file(DASHBOARD, default_timeout=60)
+    for key, value in state.items():
+        page.session_state[key] = value
+    page.run()
     assert not page.exception
+    return page
+
+
+def test_the_page_imports_the_inbox_when_it_opens():
+    drop("activity.csv", AMEX_PLAIN)
+    page = open_page()
     assert actions.inbox_files() == [] and len(stored()) == 2
     assert any("Inbox: empty" in caption.value for caption in page.sidebar.caption)
 
 
 def test_the_sidebar_shows_the_inbox_path_as_typed(monkeypatch, tmp_path):
     """A Windows path has backslashes before underscores; markdown would drop them."""
-    from streamlit.testing.v1 import AppTest
-
     typed = tmp_path / "Bank-Files\\_inbox"
     typed.mkdir(parents=True)
     monkeypatch.setattr(config, "INBOX_DIR", typed)
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = open_page()
     [caption] = [c.value for c in page.sidebar.caption if c.value.startswith("Inbox:")]
-    assert queries.plain_markdown(typed) in caption
-    assert "Bank-Files\\\\\\_inbox" in caption
+    assert f"`` {typed} ``" in caption  # as code, which markdown leaves as typed
 
 
 # Three merchants: one with two rows, one a rule can suggest a category for, one with neither.
@@ -524,13 +676,9 @@ AMEX_TABLE = """Date,Description,Amount
 
 def table_page(rules: str = "pattern,category,match\nCOSTCO WHSE,groceries,contains\n"):
     """The page on AMEX_TABLE from the inbox, with rules.csv as given."""
-    from streamlit.testing.v1 import AppTest
-
     config.RULES_PATH.write_text(rules, encoding="utf-8")
     drop("activity.csv", AMEX_TABLE)
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
-    return page
+    return open_page()
 
 
 def tick(page, edits: dict[str, dict]) -> None:
@@ -542,7 +690,7 @@ def tick(page, edits: dict[str, dict]) -> None:
     key = f"rules_2026-10_0_{zlib.crc32('|'.join(loose['merchant']).encode())}"
     page.session_state[key] = {"edited_rows": by_row, "added_rows": [], "deleted_rows": []}
     page.run()
-    [save] = [button for button in page.button if button.label.startswith("Save ")]
+    [save] = [button for button in page.button if button.label.endswith("and re-run")]
     save.click().run()
     assert not page.exception
 
@@ -558,6 +706,55 @@ def test_the_page_saves_the_ticked_rows_of_the_rules_table():
     assert stored()["COSTCO GAS #0123 ANYTOWN IL"] == "groceries"
 
 
+def test_trying_held_files_again_and_saving_rules_leave_one_open_form_for_each():
+    drop("bank.csv", UNKNOWN)
+    actions.import_inbox()
+    drop("bank.csv", UNKNOWN.replace("SECRET", "OTHER"))
+    actions.import_inbox()  # held as "bank (2).csv", a name its saved copy doesn't have
+    actions.retry_held()
+    page = table_page()
+
+    def waiting() -> list[str]:
+        return sorted(result["inbox"] for result in page.session_state["import_results"] if result.get("unknown"))
+
+    assert waiting() == ["bank (2).csv", "bank.csv"]
+    [retry] = [button for button in page.sidebar.button if button.label == "Try held files again"]
+    retry.click().run()
+    assert not page.exception
+    assert waiting() == ["bank (2).csv", "bank.csv"]
+    tick(page, {"CORNER CAFE CHICAGO IL": {"save": True, "category": "dining"}})
+    assert waiting() == ["bank (2).csv", "bank.csv"]
+    assert page.subheader[0].value == "Teach these 2 files"
+
+
+def test_a_file_that_cannot_leave_the_inbox_has_one_result_however_often_it_is_checked(monkeypatch):
+    real = Path.unlink
+
+    def stuck(self, missing_ok=False):
+        if self == config.INBOX_DIR / "activity.csv":
+            raise PermissionError(13, "Permission denied")
+        return real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stuck)
+    page = table_page()
+    assert [result["rows_new"] for result in page.session_state["import_results"]] == [4]
+    [check] = [button for button in page.sidebar.button if button.label == "Check inbox"]
+    check.click().run()
+    assert not page.exception
+    assert [result["rows_new"] for result in page.session_state["import_results"]] == [0]  # the new result, not both
+
+
+def test_a_positions_file_the_inbox_had_already_kept_opens_its_form():
+    """A held file tried again, from its one saved copy, still names an account that isn't yours."""
+    drop("Portfolio_Positions_Nov-07-2026.csv", positions())
+    [first] = actions.import_inbox()["results"]
+    assert first["skipped"] and "unknown" not in first
+    actions.retry_held()
+    [again] = actions.import_inbox()["results"]
+    assert again["unknown"] == "fidelity" and again["labels"] == first["skipped"]
+    assert len(list(config.EXPORTS_DIR.iterdir())) == 1
+
+
 def test_the_page_says_a_ticked_row_needs_a_category():
     page = table_page()
     tick(page, {"CORNER CAFE CHICAGO IL": {"save": True}})
@@ -567,8 +764,6 @@ def test_the_page_says_a_ticked_row_needs_a_category():
 
 def test_the_inbox_error_shows_the_path_and_the_os_text_as_typed(monkeypatch, tmp_path):
     """A Windows path has backslashes before underscores, and an OS message may hold markup; markdown would eat them."""
-    from streamlit.testing.v1 import AppTest
-
     def refused(*args, **kwargs):
         raise PermissionError(13, "Permission_denied [x]")
 
@@ -577,8 +772,7 @@ def test_the_inbox_error_shows_the_path_and_the_os_text_as_typed(monkeypatch, tm
     monkeypatch.setattr(config, "INBOX_DIR", typed)
     monkeypatch.setattr(os, "open", refused)
     drop("activity.csv", AMEX_PLAIN)
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = open_page()
     [error] = [e.value for e in page.sidebar.error if "can't be used" in e.value]
     assert queries.plain_markdown(typed) in error and "Bank-Files\\\\\\_inbox" in error
     assert queries.plain_markdown("Permission_denied [x]") in error
@@ -600,18 +794,16 @@ def test_a_file_the_inbox_cant_remove_says_so_and_the_rest_carry_on(monkeypatch)
     results = actions.import_inbox()["results"]
     assert "couldn't be removed" in results[0]["inbox_error"] and "inbox_error" not in results[1]
     assert "OTHER CAFE CHICAGO IL" in stored()
+    [again] = actions.import_inbox()["results"]  # the next visit tries it again, from the copy already kept
+    assert again["file"] == results[0]["file"] and again["rows_duplicate"] == 2
+    assert len(list(config.EXPORTS_DIR.iterdir())) == 2
 
 
 def test_the_inbox_warning_shows_the_file_name_and_os_text_as_typed():
     """The message holds a file name and the OS's words; markdown would read ![x](...) and _ in them as markup."""
-    from streamlit.testing.v1 import AppTest
-
     name = "my_file ![x](https://example.com/p.png).csv"
     message = f"{name} couldn't be removed in the inbox (Permission_denied [x]); check the folder's permissions"
-    page = AppTest.from_file(DASHBOARD, default_timeout=60)
-    page.session_state["import_results"] = [{"file": name, "inbox_error": message}]
-    page.run()
-    assert not page.exception
+    page = open_page(import_results=[{"file": name, "inbox_error": message}])
     [warning] = [w.value for w in page.sidebar.warning if "couldn't be removed" in w.value]
     assert warning == queries.plain_markdown(message)
     assert "![x](" not in warning and "my\\_file" in warning

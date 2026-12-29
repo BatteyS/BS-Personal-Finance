@@ -183,7 +183,7 @@ def test_an_import_from_a_module_older_than_its_file_offers_a_restart(tmp_path, 
     monkeypatch.delitem(sys.modules, "receipts")
     page = open_page(tmp_path, monkeypatch).run()
     assert not page.exception and stale_panel(page)
-    assert "cannot import name 'rule_matches' from 'categorize'" in page.caption[0].value
+    assert "cannot import name 'rule\\_matches' from 'categorize'" in page.caption[0].value
 
 
 def test_a_module_older_than_the_page_s_frame_offers_a_restart(tmp_path, monkeypatch):

@@ -13,7 +13,11 @@ origin/main needs no checkout), so an export is a commit and not whatever is on 
 writes the release's label into VERSION in the target, which a copy with no git history to read
 (the container) shows as its version.
 
-Before anything is written, every file that would be shared is checked for:
+An export goes into a missing or empty folder, or into a clone of the public repo with nothing
+uncommitted in the files git tracks, since it overwrites and deletes those. It refuses a checkout of
+this repository and a clone that holds no earlier export.
+
+Before anything is written, every file that would be shared, its name included, is checked for:
 
   * email addresses, apart from example.com ones and GitHub's noreply ones;
   * US phone numbers, apart from 555 ones;
@@ -23,9 +27,9 @@ Before anything is written, every file that would be shared is checked for:
     private tests/accounts.samples.toml, apart from ones the example files use too and Fidelity's
     own names for its kinds of account (FIDELITY_STOCK_NAMES);
   * your salary, the other amounts you typed under [income] and [hsa], and those of your lines and
-    adjustments, in data/budget.toml, from $1,000 up. Left out: the [tax] figures, which are the
-    law's, and under [income] and [hsa] an IRS limit (config.CAPS) or a whole thousand up to
-    $10,000, which any code holds;
+    adjustments, in data/budget.toml, from $1,000 up, also with a $ in front or .00 behind. Left
+    out: the [tax] figures, which are the law's, and under [income] and [hsa] an IRS limit
+    (config.CAPS) or a whole thousand up to $10,000, which any code holds;
   * your server's address, from data/server.url, and the domain it is in;
   * this Mac's tailnet address and names, from data/phone.json, if the data folder still has one
     from phone access (removed 18 Dec 2026), so an old one can never ship.
@@ -37,8 +41,8 @@ When neither has accounts.toml or budget.toml, as in CI or a fresh copy of the p
 check still passes (there is nothing personal there to read) but says what it didn't look for. An
 export stops then and writes nothing.
 
-A hit stops it and names the file, the line and what was found. On real data, run it in your own
-terminal: it reads the data folder.
+A hit stops it and names the file, the line (or "its name") and what was found. On real data,
+run it in your own terminal: it reads the data folder.
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ import argparse
 import fnmatch
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -97,7 +102,7 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Retina image in the Desktop app's iconset (icon.py).
 SAFE_EMAIL = re.compile(r"@example\.(com|org|net)$|^git@github\.com$|@users\.noreply\.github\.com$|"
                         r"^noreply@anthropic\.com$|@\dx\.png$", re.I)
-PHONE_NUMBER = re.compile(r"(?<![\d.])\(?(\d{3})\)?[ .-](\d{3})[ .-]\d{4}(?![\d.])")
+PHONE_NUMBER = re.compile(r"(?<![\d.])\(?(\d{3})(?:\)[ .-]?|[ .-])(\d{3})[ .-]\d{4}(?!\d|\.\d)")
 # An address on a home network: 10.*, 172.16-31.*, 192.168.*, Tailscale's 100.64-127.*, and IPv6's fc and fd.
 OCTET = r"\.(?:25[0-5]|2[0-4]\d|1\d\d|\d\d?)"
 HOME_ADDRESS = re.compile(
@@ -110,28 +115,30 @@ def is_engine(path: str) -> bool:
     return path not in PRIVATE and any(fnmatch.fnmatch(path, pattern) for pattern in ENGINE)
 
 
-def git(*args: str) -> str:
+def git(*args: str, errors: str = "strict") -> str:
     # UTF-8, not the platform's: Windows would decode git's output as cp1252 and fail on a file's text.
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-                          check=True).stdout
+                          errors=errors, check=True).stdout
+
+
+def git_paths(*args: str) -> list[str]:
+    """What a git command given -z lists. Without -z git quotes a name that isn't plain ASCII."""
+    return [entry for entry in git(*args, errors="surrogateescape").split("\0") if entry]
 
 
 def tree_files(ref: str) -> dict[str, str]:
     """Every path in a commit's tree, with its mode ("100644", or "100755" for an executable)."""
     found = {}
-    for line in git("ls-tree", "-r", ref).splitlines():
-        meta, _, path = line.partition("\t")
+    for entry in git_paths("ls-tree", "-r", "-z", ref):
+        meta, _, path = entry.partition("\t")
         found[path] = meta.split()[0]
     return found
 
 
-def engine_files(untracked: bool = False, ref: str = "HEAD") -> list[str]:
-    """The shared files in a commit's tree (HEAD unless ref says otherwise); or, when asked, the
-    shared files of the working copy, untracked ones that aren't ignored included."""
-    if untracked:
-        listed = git("ls-files").splitlines() + git("ls-files", "--others", "--exclude-standard").splitlines()
-        return sorted({path for path in listed if is_engine(path) and (ROOT / path).is_file()})
-    return sorted(path for path in tree_files(ref) if is_engine(path))
+def engine_files() -> list[str]:
+    """The shared files of the working copy, untracked ones that aren't ignored included."""
+    listed = git_paths("ls-files", "-z") + git_paths("ls-files", "-z", "--others", "--exclude-standard")
+    return sorted({path for path in listed if is_engine(path) and (ROOT / path).is_file()})
 
 
 def account_terms(path: Path) -> list[str]:
@@ -144,11 +151,14 @@ def account_terms(path: Path) -> list[str]:
 
 
 def amount_patterns(value: float) -> list[str]:
-    """How an amount of $1,000 or more might be written: 2150, 2,150, 2_150, with or without cents."""
+    """How an amount of $1,000 or more might be written: 2150, 2,150, 2_150, and with its cents when it
+    has any (2,150.5 as well as 2,150.50). amount_pattern adds the $ and the .00."""
+    value = round(value, 2)
     whole = int(value)
     forms = {f"{whole}", f"{whole:,}", f"{whole:_}"}
     if value != whole:
-        forms |= {f"{value:.2f}", f"{value:,.2f}"}
+        cents = f"{value:.2f}".partition(".")[2]
+        forms |= {f"{form}.{part}" for form in forms for part in (cents, cents.rstrip("0")) if part}
     return sorted(forms)
 
 
@@ -229,6 +239,7 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
     """(what it is, pattern) for everything that would identify this copy's owner, read from
     their own files."""
     found: list[tuple[str, str]] = []
+    amounts: set[str] = set()
     for key in ("name", "email"):
         value = subprocess.run(["git", "config", f"user.{key}"], cwd=ROOT, capture_output=True, text=True,
                                encoding="utf-8", errors="replace").stdout.strip()
@@ -243,7 +254,7 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
     for budget in data_files(config.BUDGET_PATH, main):
         for amount in budget_amounts(config.load_toml(budget, ValueError)):
             if amount >= 1_000:
-                found += [("an amount in your budget", form) for form in amount_patterns(amount)]
+                amounts.update(amount_patterns(amount))
     for server in data_files(SERVER, main):
         found += [("your server's address", term) for term in server_terms(server.read_text("utf-8-sig", "replace"))]
     for phone in data_files(PHONE, main):
@@ -256,44 +267,53 @@ def personal_terms() -> list[tuple[str, re.Pattern]]:
         if access.get("login"):
             found.append(("your Tailscale login", str(access["login"])))
     unique = {(label, term) for label, term in found if len(term) >= 3}
-    return [(label, term_pattern(term)) for label, term in sorted(unique)]
+    return ([(label, term_pattern(term)) for label, term in sorted(unique)]
+            + [("an amount in your budget", amount_pattern(form)) for form in sorted(amounts)])
 
 
 def term_pattern(term: str) -> re.Pattern:
     """A term as a whole word, without regard to case. Underscores and hyphens count as breaks
     between words, so a name inside a snake_case identifier is found too, and a space in the term
     matches a space, underscore or hyphen: "Rainy Day" finds test_from_rainy_day."""
-    body = r"[ _-]".join(re.escape(part) for part in term.split(" "))
+    body = r"[ _-]".join(re.escape(part) for part in term.split())
     return re.compile(rf"(?<![A-Za-z0-9$]){body}(?![A-Za-z0-9]|[,.]\d)", re.I)
 
 
+def amount_pattern(form: str) -> re.Pattern:
+    """An amount as a whole number, also with a dollar sign in front ($2,150) or zero cents behind it
+    (2,150.00), but not as part of a longer one (12,150 or 2,150.75)."""
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(form)}(?:\.0+)?(?![A-Za-z0-9]|[,.]\d)")
+
+
+def found_in(line: str, terms: list[tuple[str, re.Pattern]]) -> list[str]:
+    """What one line, or a file's name, holds of personal data."""
+    found = ["an email address" for address in EMAIL.findall(line) if not SAFE_EMAIL.search(address)]
+    found += ["a phone number" for match in PHONE_NUMBER.finditer(line) if match.group(2) != "555"]
+    if HOME_ADDRESS.search(line):
+        found.append("a home-network address")
+    return found + [label for label, pattern in terms if pattern.search(line)]
+
+
 def scan(texts: dict[str, str], terms: list[tuple[str, re.Pattern]]) -> list[str]:
-    """Every line that carries personal data, as 'path:line: what was found'."""
+    """Every file name and line that carries personal data, as 'path: its name: what was found' and
+    'path:line: what was found'."""
     hits = []
     for path, text in texts.items():
+        hits += [f"{path}: its name: {what}" for what in found_in(path, terms)]
         if path in NOT_SCANNED:
             continue
         allowed = ALLOWED_LINES.get(path)
         for number, line in enumerate(text.splitlines(), start=1):
             if allowed and allowed.search(line):
                 continue
-            for address in EMAIL.findall(line):
-                if not SAFE_EMAIL.search(address):
-                    hits.append(f"{path}:{number}: an email address")
-            for match in PHONE_NUMBER.finditer(line):
-                if match.group(2) != "555":
-                    hits.append(f"{path}:{number}: a phone number")
-            if HOME_ADDRESS.search(line):
-                hits.append(f"{path}:{number}: a home-network address")
-            for label, pattern in terms:
-                if pattern.search(line):
-                    hits.append(f"{path}:{number}: {label}")
+            hits += [f"{path}:{number}: {what}" for what in found_in(line, terms)]
     return hits
 
 
 def committed_texts(files: list[str], ref: str = "HEAD") -> dict[str, str]:
-    """Each file as it stands in a commit."""
-    return {path: git("show", f"{ref}:{path}") for path in files}
+    """Each file as it stands in a commit, to be checked. A picture or a font isn't UTF-8, so what
+    can't be decoded is replaced, as --check does; export copies the bytes themselves."""
+    return {path: git("show", f"{ref}:{path}", errors="replace") for path in files}
 
 
 def tracked_in(target: Path) -> list[str] | None:
@@ -307,6 +327,18 @@ def tracked_in(target: Path) -> list[str] | None:
     listed = subprocess.run(["git", f"--git-dir={target / '.git'}", f"--work-tree={target}", "ls-files", "-z"], cwd=target,
                             capture_output=True, text=True, encoding="utf-8", errors="surrogateescape")
     return [path for path in listed.stdout.split("\0") if path] if listed.returncode == 0 else None
+
+
+def refusal(target: Path, tracked: list[str]) -> str | None:
+    """Why no export may go into the git clone target, which tracks these files; None when one may."""
+    if updates.main_checkout(target).resolve() == updates.main_checkout(ROOT).resolve():
+        return "is a checkout of this repository"
+    if "export_public.py" not in tracked:
+        return "is a git clone with no earlier export in it (no export_public.py)"
+    changes = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=target, capture_output=True)
+    if changes.returncode != 0 or changes.stdout.strip():
+        return "has changes that are not committed"
+    return None
 
 
 def remove_stale(target: Path, stale: list[str]) -> None:
@@ -325,10 +357,10 @@ def remove_stale(target: Path, stale: list[str]) -> None:
 
 
 def export(target: Path, ref: str = "HEAD", label: str | None = None) -> int:
-    """Check, then write the engine files of a commit into target, a clone of the public repo or a
-    missing or empty folder, removing the files its git tracks that the export no longer has. What
-    git doesn't track there (a data folder, .venv), .git and VERSION are left alone; with a label,
-    VERSION is written."""
+    """Check, then write the engine files of a commit into target, a clone of the public repo with
+    nothing uncommitted or a missing or empty folder, removing the files its git tracks that the
+    export no longer has. What git doesn't track there (a data folder, .venv), .git and VERSION are
+    left alone, and stops the export where it would write; with a label, VERSION is written."""
     if ref == "HEAD" and git("status", "--porcelain", "--untracked-files=no").strip():
         print("Commit or stash your changes first: an export is a commit, not what's on disk.", file=sys.stderr)
         return 1
@@ -337,29 +369,40 @@ def export(target: Path, ref: str = "HEAD", label: str | None = None) -> int:
         print(f"Not exported: {target} is neither an empty folder nor the top of a git clone. Nothing there was changed.",
               file=sys.stderr)
         return 1
+    if tracked and (why := refusal(target, tracked)):
+        print(f"Not exported: {target} {why}. Nothing there was changed.", file=sys.stderr)
+        return 1
     if missing := unchecked():
         print(f"Not exported. {unchecked_note(missing)}", file=sys.stderr)
         return 1
-    modes = tree_files(ref)
+    commit = git("rev-parse", "--verify", f"{ref}^{{commit}}").strip()  # once: a fetch can move the ref meanwhile
+    modes = tree_files(commit)
     files = sorted(path for path in modes if is_engine(path))
-    texts = committed_texts(files, ref)
+    texts = committed_texts(files, commit)
     hits = scan(texts, personal_terms())
     if hits:
         print("Not exported: these lines carry personal data.", *hits, sep="\n  ", file=sys.stderr)
+        return 1
+    top = target.resolve()
+    written = [*files, *([VERSION_FILE] if label else [])]
+    if clash := [path for path in written if (path not in tracked and os.path.lexists(target / path))
+                 or not (target / path).resolve().is_relative_to(top)]:
+        print(f"Not exported: {target} has files of its own, or links, where the export would write: {', '.join(clash)}. "
+              "Nothing there was changed.", file=sys.stderr)
         return 1
     target.mkdir(parents=True, exist_ok=True)
     remove_stale(target, [path for path in tracked if path not in texts and path != VERSION_FILE])
     for path in files:
         destination = target / path
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_bytes(subprocess.run(["git", "show", f"{ref}:{path}"], cwd=ROOT,
+        destination.write_bytes(subprocess.run(["git", "show", f"{commit}:{path}"], cwd=ROOT,
                                                capture_output=True, check=True).stdout)
         destination.chmod(0o755 if modes[path] == "100755" else 0o644)  # keeps install.sh executable
     if label:
         (target / VERSION_FILE).write_text(label + "\n")
-    commit = git("rev-parse", "--short", ref).strip()
+    short = git("rev-parse", "--short", commit).strip()
     named = f", labeled {label}" if label else ""
-    print(f"Exported {len(files)} files from {ref} ({commit}) to {target}{named}. Read the diff there, then commit and push."
+    print(f"Exported {len(files)} files from {ref} ({short}) to {target}{named}. Read the diff there, then commit and push."
           f"{no_server_note()}")
     return 0
 
@@ -372,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", help="the release's label, written into VERSION in the target")
     args = parser.parse_args(argv)
     if args.check:
-        files = engine_files(untracked=True)
+        files = engine_files()
         hits = scan({path: (ROOT / path).read_text(encoding="utf-8", errors="replace") for path in files},
                     personal_terms())
         missing = unchecked()

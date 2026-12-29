@@ -224,12 +224,17 @@ def test_finance_shows_no_balances_before_the_start(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- the page
 
 
-def the_page(monkeypatch, db_path: Path):
+def the_page(monkeypatch, db_path: Path, start: date | None = None, mode: str | None = None):
     from streamlit.testing.v1 import AppTest
 
     own_accounts(monkeypatch)
+    if start:
+        actions.save_net_worth_start(start)
     monkeypatch.setattr(config, "DB_PATH", db_path)
-    return AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = AppTest.from_file(DASHBOARD, default_timeout=60)
+    if mode:
+        page.query_params["mode"] = mode
+    return page.run()
 
 
 def test_the_page_saves_a_start_and_shows_everything_again(tmp_path, monkeypatch):
@@ -252,12 +257,7 @@ def test_one_point_gets_an_axis_from_zero_and_no_estimated_band(tmp_path, monkey
     today = date.today()
     path = database(tmp_path, readings=(("fidelity_brokerage", today.isoformat(), 4100.0),
                                         ("fidelity_household", today.isoformat(), 6050.0)))
-    own_accounts(monkeypatch)
-    actions.save_net_worth_start(today)
-    monkeypatch.setattr(config, "DB_PATH", path)
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = the_page(monkeypatch, path, start=today)
     assert not page.exception
     spec = json.loads(next(iter(page.tabs[1].get("plotly_chart"))).proto.spec)
     assert spec["layout"]["yaxis"]["rangemode"] == "tozero" and "Estimated" not in json.dumps(spec["layout"].get("annotations"))
@@ -270,14 +270,7 @@ def test_one_point_gets_an_axis_from_zero_and_no_estimated_band(tmp_path, monkey
 def test_finance_mode_says_that_balances_start_later(tmp_path, monkeypatch):
     path = database(tmp_path, rows=(row("a", "bofa_checking", "2026-03-05", -10.0, "dining", None),),
                     readings=(("bofa_checking", "2026-03-31", 100.0),))
-    own_accounts(monkeypatch)
-    actions.save_net_worth_start(date.today())
-    monkeypatch.setattr(config, "DB_PATH", path)
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60)
-    page.query_params["mode"] = "finance"
-    page = page.run()
+    page = the_page(monkeypatch, path, start=date.today(), mode="finance")
     assert not page.exception
     assert any("Balances start on" in info.value for info in page.info)
 
@@ -312,14 +305,8 @@ def test_the_cash_flow_page_shows_that_note(tmp_path, monkeypatch):
     path = database(tmp_path, rows=(row("a", "bofa_checking", before.isoformat(), -10.0, "dining", None),
                                     row("b", "bofa_checking", last.isoformat(), -10.0, "dining", None)),
                     readings=(("bofa_checking", last.isoformat(), 100.0),))
-    own_accounts(monkeypatch)
-    actions.save_net_worth_start(before.replace(day=1))  # both of this period's ends are on or after it
-    monkeypatch.setattr(config, "DB_PATH", path)
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60)
-    page.query_params["mode"] = "finance"
-    page = page.run()
+    # both of this period's ends are on or after it
+    page = the_page(monkeypatch, path, start=before.replace(day=1), mode="finance")
     assert not page.exception
     [note] = [info.value for info in page.info if "Balances start on" in info.value]
     assert "change in card balances" in note and "totals" in note
@@ -349,6 +336,15 @@ def test_a_start_written_another_way_is_still_taken_out(monkeypatch):
     assert actions.save_net_worth_start(None) and config.NET_WORTH_START is None
 
 
+@pytest.mark.parametrize("left", ["", "\n[net_worth]\n"])
+def test_showing_everything_again_takes_a_start_already_removed_by_hand(monkeypatch, left):
+    text = own_accounts(monkeypatch) + left
+    config.ACCOUNTS_PATH.write_text(text, encoding="utf-8")
+    start_on(monkeypatch)  # as the page still has it
+    assert actions.save_net_worth_start(None) and config.NET_WORTH_START is None
+    assert config.ACCOUNTS_PATH.read_text(encoding="utf-8") == text
+
+
 def test_a_broken_accounts_file_is_named_and_not_written(monkeypatch):
     text = own_accounts(monkeypatch) + "[oops\n"
     config.ACCOUNTS_PATH.write_text(text, encoding="utf-8")
@@ -361,12 +357,7 @@ def test_the_tab_says_which_day_a_zero_for_an_emptied_account_takes(tmp_path, mo
     today = date.today()
     path = database(tmp_path, readings=(("fidelity_brokerage", today.isoformat(), 4100.0),
                                         ("fidelity_401k", (today - timedelta(days=20)).isoformat(), 800.0)))
-    own_accounts(monkeypatch)
-    actions.save_net_worth_start(today)
-    monkeypatch.setattr(config, "DB_PATH", path)
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = the_page(monkeypatch, path, start=today)
     [hint] = [caption.value for caption in page.caption if "Still counted" in caption.value]
     assert f"already empty on {statements.day_words(today)}" in hint and "with that date" in hint
 

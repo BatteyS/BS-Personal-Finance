@@ -25,4 +25,4 @@ Once a month, Fidelity, Bank of America and Amex CSV exports go in and one verdi
 
 ## Changes
 
-Changes reach `main` through pull requests. The build phases in `docs/spec.md` are all built; the checks the user still has to run are in its section on checks. New work starts from an item in the open list (`~/code/notes/open/Personal-Finance.md`). Every PR numbered x5 or x0 is exported to the public copy as `BS-Personal-Finance-v1.<PR number>`: the private `export_due.py` hook says when and makes the export (it reads the data folder, so a session never runs it), and `CLAUDE.local.md` holds the procedure for the rest.
+The public copy, BS-Personal-Finance, is written by an export from a private repository: a change made in it by hand is lost with the next export unless it is made there too.

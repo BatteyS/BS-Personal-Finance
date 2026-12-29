@@ -12,6 +12,7 @@ from pathlib import Path
 import config
 import db
 import load
+import pytest
 
 
 BOFA = """\
@@ -264,6 +265,49 @@ def test_a_file_whose_every_amount_row_has_an_unreadable_date_is_refused_not_imp
     assert stored(db_path) == []
 
 
+def test_rows_with_an_unreadable_date_are_left_out_and_named(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
+    text = "Date,Description,Amount\n10/04/2026,COFFEE,5.00\n15 Oct 26!,TEA,2.50\n,,\nDisclaimer text,,\n"
+    path = write(tmp_path, "activity.csv", text)
+    [result] = load.load_files([path])
+    assert (result["rows_read"], result["left_out"]) == (1, [{"row": 3, "date": "15 Oct 26!"}])
+    assert load.main([str(path)]) == 0
+    assert capsys.readouterr().err == ("activity.csv: 1 row was left out, because this app can't read its date: "
+                                       "row 3 ('15 Oct 26!').\n")
+    [whole] = load.load_files([write(tmp_path, "whole.csv", AMEX)])
+    assert "left_out" not in whole
+
+
+def test_only_the_first_left_out_rows_are_named():
+    words = load.left_out_words([{"row": number, "date": "?"} for number in range(2, 9)])
+    assert words == ("7 rows were left out, because this app can't read their dates: row 2 ('?'), row 3 ('?'), "
+                     "row 4 ('?'), row 5 ('?'), row 6 ('?') and 2 more.")
+
+
+def test_a_total_row_is_not_named_unless_every_row_is_without_a_date(tmp_path):
+    db_path = tmp_path / "finance.db"
+    text = "Date,Description,Amount\n10/04/2026,COFFEE,5.00\nTotal,,5.00\n"
+    [result] = load.load_files([write(tmp_path, "activity.csv", text)], db_path)
+    assert result["rows_read"] == 1 and "left_out" not in result
+    [result] = load.load_files([write(tmp_path, "later.csv", text.replace("Total", "Pending"))], db_path)
+    assert result["left_out"] == [{"row": 3, "date": "Pending"}]  # money that moves, on a day not known yet
+    [result] = load.load_files([write(tmp_path, "pending.csv", "Date,Description,Amount\nPending,COFFEE,5.00\n")], db_path)
+    assert result["error"] == "row 2: the date 'Pending' is not one this app reads"
+
+
+def test_bank_of_america_amex_and_fidelity_always_have_the_month_first(tmp_path):
+    """A day above 12 in first place is a mistake there: that row is left out, the others aren't turned round."""
+    texts = {"stmt.csv": "Date,Description,Amount,Running Bal.\n05/10/2026,COFFEE,-5.00,100.00\n25/10/2026,TEA,-2.00,98.00\n",
+             "amex.csv": "Date,Description,Amount\n05/10/2026,COFFEE,5.00\n25/10/2026,TEA,2.00\n",
+             "history.csv": "Run Date,Account,Action,Amount\n05/10/2026,Joint WROS,COFFEE,-5.00\n25/10/2026,Joint WROS,TEA,-2.00\n"}
+    db_path = tmp_path / "finance.db"
+    for result in load.load_files([write(tmp_path, name, text) for name, text in texts.items()], db_path):
+        assert result["left_out"] == [{"row": 3, "date": "25/10/2026"}], result
+    assert [row[1] for row in stored(db_path)] == ["2026-05-10"] * 3
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT as_of FROM balances").fetchall() == [("2026-05-10",)]
+
+
 def test_an_amount_that_is_not_finite_is_refused_with_its_row(tmp_path):
     for bad in ("nan", "inf", "-Infinity", "1e999"):
         text = f"Date,Description,Amount\n10/04/2026,COFFEE,{bad}\n"
@@ -300,10 +344,11 @@ def test_a_broken_bofa_file_says_what_is_wrong_before_asking_for_its_account(tmp
     assert result["error"] == "row 2: the amount 'abc' is not a number" and "unknown" not in result
 
 
-def test_the_accounts_table_follows_config(tmp_path):
+def test_the_accounts_table_follows_config(tmp_path, monkeypatch):
     db_path = tmp_path / "finance.db"
     db.connect(db_path).close()
-    with closing(db.connect(db_path)) as connection:  # a second connect rewrites, never duplicates
+    without_bofa_and_amex(monkeypatch)
+    with closing(db.connect(db_path)) as connection:  # the accounts differ now, so this connect writes them again
         rows = connection.execute("SELECT name, institution, kind, cap_key FROM accounts ORDER BY name").fetchall()
     assert rows == sorted(
         (name, spec["institution"], spec["kind"], spec["cap_key"]) for name, spec in config.ACCOUNTS.items()
@@ -332,3 +377,81 @@ def test_a_folder_loads_its_ofx_and_qfx_files_too(tmp_path, capsys):
     empty.mkdir()
     assert load.main([str(empty)]) == 1
     assert capsys.readouterr().err == "no export files found\n"
+
+
+def test_an_order_history_from_outside_the_exports_folder_is_refused_not_called_new(tmp_path, capsys):
+    text = ("Order ID,Order Date,Ship Date,Product Name,Quantity,Unit Price,Total Owed,Order Status\n"
+            "111-A,2026-10-01,2026-10-03,BLUE WIDGET,1,10.00,10.00,Closed\n")
+    assert load.main([str(write(tmp_path, "orders.csv", text))]) == 1
+    assert "copy it there first" in capsys.readouterr().err
+    with closing(db.connect()) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM imports").fetchone() == (0,)
+    config.EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    assert load.main([str(write(config.EXPORTS_DIR, "orders.csv", text))]) == 0
+
+
+# ---------------------------------------------------------------- how a bank writes its file
+
+
+def test_a_file_not_saved_as_utf_8_keeps_its_accents(tmp_path):
+    path = tmp_path / "activity.csv"
+    path.write_bytes("Date,Description,Amount\n10/04/2026,JOE\u2019S CAF\u00c9,5.00\n".encode("cp1252"))
+    load.load_files([path], tmp_path / "finance.db")
+    assert [row[4] for row in stored(tmp_path / "finance.db")] == ["JOE\u2019S CAF\u00c9"]
+
+
+def test_an_amount_in_brackets_is_negative():
+    assert load.parse_amount("(45.10)", 2) == -45.1 and load.parse_amount("$(1,045.10)", 2) == -1045.1
+
+
+def test_the_plain_three_columns_beside_one_amex_never_has_are_not_amex():
+    plain = {"date", "description", "amount"}
+    assert load.detect_institution(plain) == load.detect_institution({*plain, "card member"}) == "amex"
+    assert load.detect_institution({*plain, "reference"}) == "amex"
+    for others in {"balance"}, {"reference", "balance"}, {"account #", "balance"}:
+        assert load.detect_institution(plain | others) is None
+
+
+@pytest.mark.parametrize("text", ["-12,50", "-1.234,56", "1,2345.00", "12,34,567.00", "1,234.567,8", "0,123"])
+def test_a_comma_that_does_not_separate_thousands_is_refused_never_read_past(tmp_path, text):
+    [result] = load.load_files([write(tmp_path, "stmt.csv", "Date,Description,Amount,Running Bal.\n"
+                                      f'10/04/2026,COFFEE,"{text}",0.00\n')], tmp_path / "finance.db")
+    assert result["error"] == f"row 2: the amount {text!r} is not a number"
+    assert load.parse_number(text) is None  # shares and prices too
+
+
+@pytest.mark.parametrize(("text", "number"), [("-1,234.56", -1234.56), ("$1,234,567", 1234567.0), ("($1,234.50)", -1234.5),
+                                              ("-$12.00", -12.0), ("1,234.", 1234.0), (" 7 ", 7.0), ("$", None), ("", None)])
+def test_an_amount_with_thousands_or_without_reads_as_it_did(text, number):
+    assert load.parse_amount(text, 2) == number
+
+
+def test_a_row_with_an_unreadable_date_is_named_with_a_decimal_comma_too(tmp_path):
+    [result] = load.load_files([write(tmp_path, "stmt.csv", "Date,Description,Amount,Running Bal.\n"
+                                      '31.10.2026,COFFEE,"-12,50","0,00"\n')], tmp_path / "finance.db")
+    assert result["error"] == "row 2: the date '31.10.2026' is not one this app reads"
+
+
+@pytest.mark.parametrize("opened", ['10/05/2026,"BOOK NOOK,3.00', '10/05/2026,"BOOK NOOK,3.00\n10/06/2026,"A" B,1.00'])
+def test_a_quote_never_closed_refuses_the_file_instead_of_swallowing_its_rows(tmp_path, opened):
+    text = f"Date,Description,Card Member,Amount\n10/04/2026,COFFEE,X,5.00\n{opened}\n10/07/2026,TEA,X,2.50\n"
+    if '"A"' in opened:  # that quote closes the first one, and the text goes on
+        text = text.replace("TEA", '"TEA')
+    [result] = load.load_files([write(tmp_path, "activity.csv", text)], tmp_path / "finance.db")
+    assert "a quote opened there is never closed" in result["error"]
+    assert stored(tmp_path / "finance.db") == []
+
+
+@pytest.mark.parametrize("cell", ['"A" B', 'A "B', '"A ""B"""', '"TWO\nLINES"'])
+@pytest.mark.parametrize("end", ["\n", "", "\r\n"])
+def test_quotes_that_are_closed_or_inside_a_cell_still_load(tmp_path, cell, end):
+    text = f"Date,Description,Card Member,Amount\n10/04/2026,{cell},X,5.00\n10/07/2026,TEA,X,2.50{end}"
+    [result] = load.load_files([write(tmp_path, "activity.csv", text)], tmp_path / "finance.db")
+    assert result["rows_new"] == 2
+
+
+def test_the_command_line_leaves_a_file_that_may_not_be_amex_to_the_page(tmp_path, capsys):
+    config.ACCOUNTS_PATH.write_text("", encoding="utf-8")
+    path = write(tmp_path, "export.csv", "Date,Description,Amount\n10/04/2026,GROCERY,-50.00\n10/05/2026,TEA,-2.00\n")
+    assert load.main([str(path)]) == 1
+    assert "import it on the page, which asks" in capsys.readouterr().err

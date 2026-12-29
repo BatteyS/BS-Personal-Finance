@@ -36,6 +36,7 @@ set -u
 
 REPO_URL=${PF_REPO_URL:-https://github.com/BatteyS/BS-Personal-Finance.git}
 README_URL="https://github.com/BatteyS/BS-Personal-Finance#get-started"
+UV_VERSION=0.13.6   # the uv fetched where there is none; install.ps1 and the Dockerfile name the same
 APP_NAME="Personal Finance"
 APP_ID="io.github.batteys.bs-personal-finance"
 URL_SCHEME="bs-personal-finance"   # the Desktop app answers bs-personal-finance://launch
@@ -57,31 +58,33 @@ show_log_tail() {
   printf '\n  The end of %s:\n' "$LOG"
   tail -n 15 "$LOG" 2>/dev/null | sed 's/^/    /'
 }
-# Piped in from curl, stdin is the script itself, so waiting for Return reads /dev/tty.
-wait_for_return() {
-  if [ -r /dev/tty ]; then printf '%s' "$1"; read -r _ </dev/tty; fi
-}
 
 DIR=
 OPEN=1
 LINK=
 UPDATED=
+# Options after the one line above: bash -c hands the script the first of them as $0.
+case $0 in -h|--?*) set -- "$0" "$@" ;; esac
 while [ $# -gt 0 ]; do
   case $1 in
     --dir) [ $# -ge 2 ] || die "--dir needs a folder after it."; DIR=$2; shift ;;
     --no-open) OPEN= ;;
     --link) [ $# -ge 2 ] || die "--link needs the app after it."; LINK=$2; shift ;;
-    -h|--help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help)
+      if [ -f "$0" ]; then sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+      else echo "The options are --dir FOLDER, --no-open and --link APP. More: $README_URL"; fi
+      exit 0 ;;
     *) die "$1 isn't an option. The options are --dir FOLDER, --no-open and --link APP." ;;
   esac
   shift
 done
 
-# A copy of this tracker: a folder with the dashboard and this installer in it.
+# A copy of this tracker: a folder with the dashboard and the launcher in it.
 is_copy() { [ -f "$1/dashboard.py" ] && [ -f "$1/launch.sh" ]; }
 
 # Run from inside a copy (sh install.sh), that copy is used.
-here=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)
+here=
+case $0 in -h|--*) ;; *) here=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P) ;; esac
 if [ -z "$DIR" ] && [ -n "$here" ] && is_copy "$here"; then
   DIR=$here
 fi
@@ -94,7 +97,8 @@ preflight() {
   [ "$(uname -s)" = Darwin ] || die "This installer is for macOS. On Linux, follow Get started in README.md: $README_URL"
   [ "$(id -u)" != 0 ] || die "Run it as yourself, without sudo. Everything goes into your own home folder."
   mkdir -p "$(dirname "$LOG")" 2>/dev/null
-  : >"$LOG" 2>/dev/null || LOG=/dev/null
+  # In a shell of its own: run by sh, a failed redirection on ":" ends the shell it happens in.
+  ( : >"$LOG" ) 2>/dev/null || LOG=/dev/null
   version=$(sw_vers -productVersion 2>/dev/null)
   major=${version%%.*}
   case $major in ''|*[!0-9]*) major=0 ;; esac
@@ -149,38 +153,38 @@ ensure_uv() {
     ok "$("$UV" --version 2>/dev/null) at $UV"
     return
   fi
-  note "Installing uv from astral.sh..."
-  curl -LsSf https://astral.sh/uv/install.sh 2>>"$LOG" | sh >>"$LOG" 2>&1
+  note "Installing uv $UV_VERSION from astral.sh..."
+  curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" 2>>"$LOG" | sh >>"$LOG" 2>&1
   find_uv || { show_log_tail; die "uv didn't install: see above."; }
   ok "$("$UV" --version 2>/dev/null) at $UV"
 }
 
 # ---------------------------------------------------------------- the copy
 
-# Bring a copy that's already there up to date: a fast-forward of main, and only when it's on main
-# with no changes of yours, so nothing of yours is ever written over (updates.py does the same).
+# Bring a copy that's already there up to date with updates.py, which never writes over anything of
+# yours. The newest one, from the repository: the copy's own may be from before December 2026, when
+# the repository's history was replaced, and couldn't follow it.
 update_copy() {
   [ -d "$DIR/.git" ] || return 0
-  branch=$(git -C "$DIR" rev-parse --abbrev-ref HEAD 2>/dev/null)
-  if [ "$branch" != main ]; then
-    note "It's on the branch $branch, not main, so it wasn't updated."
-    return 0
+  before=$(git -C "$DIR" rev-parse HEAD 2>/dev/null)
+  said=
+  if newest=$(mktemp -d "${TMPDIR:-/tmp}/personal-finance-update.XXXXXX"); then
+    if GIT_TERMINAL_PROMPT=0 quiet git -C "$DIR" fetch --quiet origin main &&
+       git -C "$DIR" show origin/main:updates.py >"$newest/updates.py" 2>>"$LOG"; then
+      said=$(cd "$DIR" && "$UV" run --quiet --no-project "$newest/updates.py" update "$DIR" 2>>"$LOG")
+    fi
+    rm -rf "$newest"
   fi
-  if [ -n "$(git -C "$DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-    note "It has changes of yours to its files, so it wasn't updated."
-    return 0
-  fi
-  before=$(git -C "$DIR" rev-parse HEAD)
-  if ! GIT_TERMINAL_PROMPT=0 quiet git -C "$DIR" pull --ff-only --quiet origin main; then
+  if [ -z "$said" ]; then
     note "It couldn't be brought up to date just now (see $LOG); it works as it is."
     return 0
   fi
-  if [ "$(git -C "$DIR" rev-parse HEAD)" = "$before" ]; then
-    ok "already up to date: $(git -C "$DIR" log -1 --format=%s)"
-  else
-    UPDATED=yes
-    ok "brought up to date: $(git -C "$DIR" log -1 --format=%s)"
-  fi
+  printf '%s\n' "$said" >>"$LOG"
+  [ "$(git -C "$DIR" rev-parse HEAD 2>/dev/null)" = "$before" ] || UPDATED=yes
+  case $said in
+    Updated*|Already*) ok "${said%% Restart the page*}" ;;   # restart_page sees to that
+    *) note "$said" ;;
+  esac
 }
 
 # A page started before the update still runs the old code: stop it, so it starts again on the new.
@@ -328,11 +332,13 @@ ensure_app() {
 }
 
 # Finance inbox on the Desktop: a link to data/inbox, where a saved export imports by itself when
-# the page opens. Something else by that name is left as it is.
+# the page opens. Something else by that name is left as it is, a link of the user's own too: only
+# one to a copy's data/inbox, or one that leads nowhere, is made anew.
 ensure_inbox_link() {
   link="$DESKTOP/Finance inbox"
   mkdir -p "$DIR/data/inbox"
-  if [ -e "$link" ] && [ ! -L "$link" ]; then
+  case $(readlink "$link") in */data/inbox) inbox_link=yes ;; *) inbox_link= ;; esac
+  if [ -e "$link" ] && [ -z "$inbox_link" ]; then
     note "$link is something else, so the inbox has no Desktop link. It is $DIR/data/inbox."
     return 0
   fi

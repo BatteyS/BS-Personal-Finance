@@ -7,21 +7,32 @@ exports/
 *.sqlite3
 
 # A CSV is bank data until proven otherwise. Tracked exceptions: the scrubbed samples that
-# scrub.py writes, and the starter rules.
-*.csv
+# scrub.py writes, and the starter rules. Banks do write .CSV, and git on Linux minds upper and
+# lower case: [cC] takes both.
+*.[cC][sS][vV]
 !/rules.example.csv
 !/item_rules.example.csv
+/samples/*
+!/samples/README.md
 !/samples/*.scrubbed.csv
 
 # The budget holds real salary and spending figures; only the example is tracked.
 budget.toml
 
-# Other formats the banks export.
-*.xls
-*.xlsx
-*.ofx
-*.qfx
-*.qbo
+# Your accounts, added categories and taught layouts, which belong in the data folder. The tests' own
+# accounts are made up.
+accounts.toml
+!/tests/accounts.toml
+categories.toml
+formats.toml
+
+# Other formats the banks export, and an order history as Amazon sends it.
+*.[xX][lL][sS]
+*.[xX][lL][sS][xX]
+*.[oO][fF][xX]
+*.[qQ][fF][xX]
+*.[qQ][bB][oO]
+*.[zZ][iI][pP]
 
 # Python and uv
 __pycache__/

@@ -22,7 +22,7 @@ def test_the_engine_is_shared_and_private_files_are_not():
 def test_the_tracked_engine_files_include_the_code_and_leave_out_the_rest():
     if not (export_public.ROOT / ".git").exists():
         pytest.skip("not a git checkout")
-    files = export_public.engine_files(untracked=True)
+    files = export_public.engine_files()
     assert {"config.py", "dashboard.py", "README.md", "LICENSE", "accounts.example.toml"} <= set(files)
     assert not [path for path in files if path.startswith(("samples/", "docs/", "data/"))]
 
@@ -30,8 +30,6 @@ def test_the_tracked_engine_files_include_the_code_and_leave_out_the_rest():
 def test_every_root_python_file_is_in_the_engine_or_kept_private():
     """The server image and the launchers run these files, so one left out of ENGINE ships a copy that
     breaks (hosts.py, which the Dockerfile's CMD runs, was once phone.py's)."""
-    import subprocess
-
     if not (export_public.ROOT / ".git").exists():
         pytest.skip("not a git checkout")
     tracked = subprocess.run(["git", "ls-files", "*.py", "*.pyw"], cwd=export_public.ROOT, capture_output=True,
@@ -48,8 +46,6 @@ def test_an_export_reads_a_commits_tree_with_its_modes():
         pytest.skip("not a git checkout")
     modes = export_public.tree_files("HEAD")
     assert modes["install.sh"] == "100755" and modes["dashboard.py"] == "100644"
-    committed = export_public.engine_files(ref="HEAD")
-    assert "dashboard.py" in committed and "docs/spec.md" not in committed
     assert export_public.committed_texts(["pyproject.toml"], "HEAD")["pyproject.toml"].startswith("[project]")
 
 
@@ -97,6 +93,28 @@ def test_emails_and_phone_numbers_are_found_but_safe_ones_pass():
     assert export_public.scan(texts, []) == ["c.md:1: an email address", "d.md:1: a phone number"]
 
 
+@pytest.mark.parametrize("written", ["(312)867-" + "5309", "(312) 867-" + "5309", "(312)-867-" + "5309", "312.867." + "5309",
+                                     "+1 (312)867." + "5309"])
+@pytest.mark.parametrize("after", ["", ".", ". Or write", ", or", ")"])
+def test_a_phone_number_is_found_with_no_space_after_the_bracket_and_at_the_end_of_a_sentence(written, after):
+    assert export_public.scan({"a.md": f"call {written}{after}\n"}, []) == ["a.md:1: a phone number"]
+
+
+@pytest.mark.parametrize("fine", ["3128675309", "312-867-53091", "312.867.5309.1", "312.867.5309.12", "(312)555-0100.", "1312-867-5309"])
+def test_a_number_that_is_not_written_as_a_phone_number_passes(fine):
+    assert export_public.scan({"a.md": f"see {fine}\n"}, []) == []
+
+
+def test_a_files_name_is_checked_as_its_lines_are():
+    terms = [("an account", export_public.term_pattern("Rainy Day"))]
+    texts = {"tests/rainy_day.py": "nothing\n", "assets/312-867-" + "5309.svg": "", "deploy/" + address(10, 1, 1, 1) + ".conf": "",
+             "assets/pat.jones" + "@" + "mail.test.svg": "", "assets/icon@2x.png": "", "tests/test_load.py": "rainy day\n"}
+    assert export_public.scan(texts, terms) == [
+        "tests/rainy_day.py: its name: an account", "assets/312-867-" + "5309.svg: its name: a phone number",
+        "deploy/" + address(10, 1, 1, 1) + ".conf: its name: a home-network address",
+        "assets/pat.jones" + "@" + "mail.test.svg: its name: an email address", "tests/test_load.py:1: an account"]
+
+
 def test_the_fidelity_names_the_page_learned_are_personal_terms_too(tmp_path):
     path = tmp_path / "accounts.toml"
     path.write_text('[[account]]\nkey = "a"\nname = "Rainy Day"\nfidelity_label = "STORMY"\n'
@@ -110,10 +128,7 @@ def test_fidelitys_own_names_for_its_accounts_are_never_personal(tmp_path, monke
     path = tmp_path / "accounts.toml"
     path.write_text('[[account]]\nkey = "a"\nname = "Individual - TOD"\ninstitution = "fidelity"\nkind = "brokerage"\n'
                     'fidelity_names = ["INDIVIDUAL  - TOD", "RAINY DAY FUND"]\n', encoding="utf-8")
-    monkeypatch.setattr(export_public.config, "ACCOUNTS_PATH", path)
-    monkeypatch.setattr(export_public.config, "BUDGET_PATH", tmp_path / "budget.toml")  # never the data folder's
-    monkeypatch.setattr(export_public, "PHONE", tmp_path / "phone.json")
-    monkeypatch.setattr(export_public, "SAMPLE_ACCOUNTS", tmp_path / "none.toml")
+    personal_folder(tmp_path, monkeypatch)
     terms = [label for label, _ in export_public.personal_terms() if label.startswith("an account")]
     found = export_public.scan({"t.py": "# Individual - TOD\n# the rainy day fund\n"}, export_public.personal_terms())
     assert terms == ["an account in accounts.toml"] and found == ["t.py:2: an account in accounts.toml"]
@@ -125,10 +140,7 @@ def test_an_old_phone_json_in_the_data_folder_still_keeps_its_names_out_of_an_ex
 
     path = tmp_path / "phone.json"
     path.write_text(json.dumps({"host": "mymac.example-tailnet.ts.net", "login": "pat@example.org", "port": 8501}))
-    monkeypatch.setattr(export_public, "PHONE", path)
-    monkeypatch.setattr(export_public.config, "ACCOUNTS_PATH", tmp_path / "accounts.toml")
-    monkeypatch.setattr(export_public.config, "BUDGET_PATH", tmp_path / "budget.toml")
-    monkeypatch.setattr(export_public, "SAMPLE_ACCOUNTS", tmp_path / "none.toml")
+    personal_folder(tmp_path, monkeypatch)
     labels = {label for label, _ in export_public.personal_terms()}
     assert {"your Mac's tailnet address", "your Mac's name on your tailnet", "your tailnet's name",
             "your Tailscale login"} <= labels
@@ -138,9 +150,10 @@ def test_an_old_phone_json_in_the_data_folder_still_keeps_its_names_out_of_an_ex
     assert not {label for label, _ in export_public.personal_terms() if "Mac" in label or "tailnet" in label}
 
 
-def test_a_term_is_found_inside_snake_case_names_and_across_spaces():
+@pytest.mark.parametrize("term", ["Rainy Day", "Rainy  Day"])
+def test_a_term_is_found_inside_snake_case_names_and_across_spaces(term):
     texts = {"t.py": "def test_from_rainy_day_account():\n# rainy-day\n# rainyday is another word\n"}
-    found = export_public.scan(texts, [("an account", export_public.term_pattern("Rainy Day"))])
+    found = export_public.scan(texts, [("an account", export_public.term_pattern(term))])
     assert found == ["t.py:1: an account", "t.py:2: an account"]
 
 
@@ -152,7 +165,27 @@ def test_the_copyright_line_may_name_its_holder():
 
 def test_an_amount_is_looked_for_in_the_ways_it_might_be_written():
     assert export_public.amount_patterns(2150) == ["2,150", "2150", "2_150"]
-    assert "2,150.50" in export_public.amount_patterns(2150.5)
+    with_cents = export_public.amount_patterns(2150.5)
+    assert {"2,150.50", "2150.50", "2_150.50", "2,150.5", "2150.5", "2150"} <= set(with_cents)
+
+
+@pytest.mark.parametrize("written", ["2150", "2,150", "2_150", "$2,150", "$2150", "-$2,150", "US$2,150", "2,150.00", "2150.0",
+                                     "$2,150.00", "2_150.00", "**$2,150**", "rent=$2,150.", "$2,150, then", "`2150.00`/month"])
+def test_an_amount_is_found_with_a_dollar_sign_and_with_zero_cents(written):
+    terms = [("an amount", export_public.amount_pattern(form)) for form in export_public.amount_patterns(2150)]
+    assert set(export_public.scan({"a.md": f"{written}\n"}, terms)) == {"a.md:1: an amount"}
+
+
+@pytest.mark.parametrize("other", ["12,150", "$12,150.00", "21500", "2,150,000", "$2,150.75", "2150.005", "2,150.01", "x2150", "2150px"])
+def test_an_amount_inside_another_number_or_word_passes(other):
+    terms = [("an amount", export_public.amount_pattern(form)) for form in export_public.amount_patterns(2150)]
+    assert export_public.scan({"a.md": f"{other}\n"}, terms) == []
+
+
+@pytest.mark.parametrize("written", ["$2,150.50", "2150.5", "$2,150.5", "2_150.50"])
+def test_an_amount_with_cents_is_found_too(written):
+    terms = [("an amount", export_public.amount_pattern(form)) for form in export_public.amount_patterns(2150.5)]
+    assert set(export_public.scan({"a.md": f"{written}\n"}, terms)) == {"a.md:1: an amount"}
 
 
 def personal_folder(tmp_path, monkeypatch):
@@ -188,7 +221,7 @@ def test_no_shared_file_holds_a_home_network_address():
     if not (export_public.ROOT / ".git").exists():
         pytest.skip("not a git checkout")
     texts = {path: (export_public.ROOT / path).read_text(encoding="utf-8", errors="replace")
-             for path in export_public.engine_files(untracked=True)}
+             for path in export_public.engine_files()}
     assert export_public.scan(texts, []) == []
 
 
@@ -222,9 +255,10 @@ def test_every_amount_typed_in_the_budget_is_looked_for(tmp_path, monkeypatch):
         "commuter_benefit_cap_monthly = 75\n[hsa]\nlimit = 8_765\nemployer = 1_000\nextra = 15_000\n"
         "[tax]\nillinois_exemption = 2_925\n"
         '[[line]]\nitem = "Rent"\nmonthly = 3_210\n[[adjustment]]\nitem = "Rent"\nadd = -4_321\n', encoding="utf-8")
-    looked_for = ["91,000", "13_370", "1,234.50", "8765", "3210", "4,321", "15_000"]
+    looked_for = ["91,000", "13_370", "1,234.50", "8765", "3210", "4,321", "15_000",
+                  "$91,000", "$1,234.50", "$3,210.00", "3210.00", "-$4,321"]
     # An IRS limit, a small whole thousand, the law's own figure, and one under $1,000.
-    left_out = ["7_500", "chown 1000:1000", "2_925", "75"]
+    left_out = ["7_500", "chown 1000:1000", "2_925", "75", "$7,500.00", "$1,000"]
     texts = {"t.py": "".join(f"{text}\n" for text in looked_for + left_out)}
     assert export_public.scan(texts, export_public.personal_terms()) == [
         f"t.py:{line}: an amount in your budget" for line in range(1, len(looked_for) + 1)]

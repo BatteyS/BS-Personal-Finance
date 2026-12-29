@@ -59,6 +59,7 @@ class Outcome:
     state: str  # "sent", "waiting" (it goes again) or "refused"
     text: str
     final: bool = False  # refused for what it holds: sending it again would not help
+    unreachable: bool = False  # no connection, or no answer in time: another message would fare no better
 
 
 def enabled() -> bool:
@@ -116,7 +117,10 @@ def read_export(path: Path) -> Export:
             continue
         if config.ACCOUNTS[account]["kind"] not in config.INVESTMENT_KINDS:
             continue  # cash management works as a bank account: it stays here
-        value = load.parse_amount(value_text, number)
+        value = load.parse_number(value_text)
+        if value is None:  # Finance left the account out, and the desk would take the day without it as the whole
+            raise Unsendable(f"a positions file of this day has a Current value this app can't read (row {number}).")
+        value = round(value, 2)
         cost = load.parse_number(cell(row, "Cost basis total"))
         holding = {
             "symbol": cell(row, "Symbol").rstrip("*").strip(),
@@ -158,8 +162,9 @@ def is_cusip(text: str) -> bool:
 
 
 def message(day: str, accounts: dict[str, list[dict]]) -> dict:
-    """The message, built afresh. A ticker, an option symbol or a CUSIP passes; "Pending activity" is PENDING;
-    anything else is OTHER1, OTHER2 and so on, so no free text leaves."""
+    """The message, built afresh. A ticker, an option symbol or a CUSIP passes (an all-digit one never gets here:
+    _check takes it for an account number); "Pending activity" is PENDING; anything else is OTHER1, OTHER2 and so
+    on, so no free text leaves."""
     others: dict[str, str] = {}
 
     def symbol(text: str) -> str:
@@ -233,8 +238,10 @@ def _post(body: dict) -> Outcome:
                            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         response = connection.getresponse()
         status, answered = response.status, response.read(65536)
-    except (OSError, http.client.HTTPException, ValueError):
-        return Outcome("waiting", RETRY_WORDS)
+    except (ConnectionResetError, BrokenPipeError, http.client.HTTPException, ValueError):
+        return Outcome("waiting", RETRY_WORDS)  # it is there, and gave no proper answer to this message
+    except OSError:
+        return Outcome("waiting", RETRY_WORDS, unreachable=True)
     finally:
         connection.close()
     try:
@@ -266,13 +273,19 @@ def _deliver(state: dict, day: str) -> Outcome:
 
 
 def send_pending() -> dict[str, Outcome]:
-    """Try every waiting day again: what the page does when it opens and on Send now."""
+    """Try every waiting day again: what the page does when it opens and on Send now. Once analyst-desk
+    can't be reached, the later days wait untried, since each try would take its whole timeout."""
     if not enabled():
         return {}
     with LOCK:
         try:
             state = _read_state()
-            outcomes = {day: _deliver(state, day) for day in sorted(state["pending"])}
+            outcomes: dict[str, Outcome] = {}
+            outcome = None
+            for day in sorted(state["pending"]):
+                if outcome is None or not outcome.unreachable:
+                    outcome = _deliver(state, day)
+                outcomes[day] = outcome
             if outcomes:
                 _write_state(state)
         except Exception as error:  # noqa: BLE001: the page calls this while it is drawn

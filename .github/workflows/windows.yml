@@ -1,8 +1,9 @@
 # The Windows install, for real, on GitHub's Windows runner, whenever what it's made of changes, on
 # any branch.
 # install.ps1 runs three ways: from the checkout with -File in Windows PowerShell 5.1, then as the
-# one line runs it (its text into iex) in PowerShell 7, which clones this checkout into
-# %USERPROFILE%\personal-finance and opens the page, then the same in 5.1, which finds it all done.
+# one line runs it (its text into iex, in the PowerShell that's open) in PowerShell 7, which clones
+# this checkout into %USERPROFILE%\personal-finance and opens the page, then the same in 5.1, which
+# finds it all done. Both times that PowerShell's own settings must be as before.
 # Then what it made is checked: the link under HKCU, both shortcuts and the icon, the page's
 # connection count, --stop, and the link opening the page as a browser would. The runner is an
 # administrator with git already there, so winget, MinGit and a plain user's run are left to a real
@@ -13,9 +14,9 @@ name: windows
 on:
   push:
     branches: ['**']
-    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tests/test_windows.py, .github/workflows/windows.yml]
+    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tokens.py, assets/tokens.css, pyproject.toml, uv.lock, tests/test_windows.py, tests/test_updates.py, .github/workflows/windows.yml]
   pull_request:
-    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tests/test_windows.py, .github/workflows/windows.yml]
+    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tokens.py, assets/tokens.css, pyproject.toml, uv.lock, tests/test_windows.py, tests/test_updates.py, .github/workflows/windows.yml]
 
 # Read-only: no job here writes to the repository or its pull requests.
 permissions:
@@ -44,15 +45,19 @@ jobs:
       - name: As the one line runs it, in PowerShell 7, into a fresh copy
         run: |
           $env:PF_REPO_URL = "$PWD"
-          pwsh -NoProfile -ExecutionPolicy Bypass -c "Get-Content -Raw install.ps1 | iex"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $ErrorActionPreference = $ProgressPreference = 'Continue'; $env:GIT_TERMINAL_PROMPT = 'as before'
+          Get-Content -Raw install.ps1 | iex
+          if ("$ErrorActionPreference $ProgressPreference $env:GIT_TERMINAL_PROMPT" -ne 'Continue Continue as before') { throw 'a setting changed' }
+          try { $null = $NeverSet } catch { throw 'strict mode is still on' }
 
       - name: Again, in Windows PowerShell 5.1, which finds it done
         shell: powershell
         run: |
           $env:PF_REPO_URL = "$PWD"
-          powershell -ExecutionPolicy Bypass -c "Get-Content -Raw install.ps1 | iex"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $ErrorActionPreference = $ProgressPreference = 'Continue'; $env:GIT_TERMINAL_PROMPT = 'as before'
+          Get-Content -Raw install.ps1 | iex
+          if ("$ErrorActionPreference $ProgressPreference $env:GIT_TERMINAL_PROMPT" -ne 'Continue Continue as before') { throw 'a setting changed' }
+          try { $null = $NeverSet } catch { throw 'strict mode is still on' }
 
       - name: The link, the shortcuts and the icon
         run: |

@@ -21,6 +21,7 @@ from datetime import date
 STATEMENT = re.compile(r"<(STMTRS|CCSTMTRS|INVSTMTRS)>(.*?)</\1>", re.S | re.I)
 TRANSACTION = re.compile(r"<STMTTRN>(.*?)</STMTTRN>", re.S | re.I)
 ACCOUNT = re.compile(r"<(?:BANKACCTFROM|CCACCTFROM|INVACCTFROM)>.*?<ACCTID>\s*([^<\r\n]+)", re.S | re.I)
+CDATA = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)  # XML's way to write a text without escaping its & and <
 KINDS = {"STMTRS": "bank", "CCSTMTRS": "credit card", "INVSTMTRS": "investment"}
 POSITION_LIST = re.compile(r"<INVPOSLIST>(.*?)</INVPOSLIST>", re.S | re.I)
 POSITION = re.compile(r"<INVPOS>(.*?)</INVPOS>", re.S | re.I)
@@ -31,7 +32,7 @@ WHOLE_THOUSANDS = re.compile(r"[-+]?[1-9]\d{0,2},\d{3}")  # "-1,234": its comma 
 
 
 class OfxError(ValueError):
-    """A file that is OFX but holds a value the loader must refuse rather than skip."""
+    """A file that is OFX but holds a transaction the loader can't read, which it must refuse rather than skip."""
 
 
 def is_ofx(text: str) -> bool:
@@ -59,21 +60,18 @@ def ofx_date(text: str) -> str | None:
 
 def ofx_number(text: str) -> float | None:
     """A number as OFX writes it, which some institutions do with a comma for the decimal point;
-    None if it isn't one."""
-    cleaned = text.strip().replace(",", ".") if text.count(",") == 1 and "." not in text else text.strip().replace(",", "")
+    None if it isn't one. With both signs, the last is the decimal point: "1,234.56", "1.234,56"."""
+    cleaned = text.strip()
+    if "." in cleaned and cleaned.rfind(",") > cleaned.rfind("."):
+        cleaned = cleaned.replace(".", "").replace(",", ".")
+    elif "." not in cleaned and cleaned.count(",") == 1:
+        cleaned = cleaned.replace(",", ".")
+    cleaned = cleaned.replace(",", "")
     try:
         value = float(cleaned)
     except ValueError:
         return None
     return value if math.isfinite(value) else None  # "NaN", "inf", "1e999" aren't numbers here
-
-
-def is_unusable_number(text: str) -> bool:
-    """Whether text reads as a float but not a finite one: "NaN", "inf", "1e999"."""
-    try:
-        return not math.isfinite(float(text.strip().replace(",", "")))
-    except ValueError:
-        return False
 
 
 def ofx_amount(text: str) -> float | None:
@@ -93,56 +91,73 @@ def securities(text: str) -> dict[str, dict]:
     return found
 
 
-def positions(body: str, named: dict[str, dict]) -> list[dict] | None:
+def positions(body: str, named: dict[str, dict]) -> tuple[list[dict] | None, list[str]]:
     """An investment statement's holdings as {symbol, description, quantity, price, value,
     cost_basis}: one per position, then the uninvested cash when there is any, or when there is
     nothing else, so an account that holds nothing still reads zero. None when the statement has
     no INVPOSLIST, which says nothing about what the account holds (a download of activity only).
-    OFX has no cost basis, so it is always None."""
+    OFX has no cost basis, so it is always None.
+
+    With them, the names of the holdings whose value can't be read. When there are any, the
+    holdings are None too: the rest would add up to less than the account holds."""
     listed = POSITION_LIST.search(body)
     if listed is None:
-        return None
-    held = []
+        return None, []
+    held, unread = [], []
     for block in POSITION.findall(listed.group(1)):
         value = ofx_amount(field(block, "MKTVAL"))
-        if value is None:
-            continue
         unique_id = SECURITY_ID.search(block)
         security_id = unique_id.group(1).strip() if unique_id else ""
         security = named.get(security_id, {})
+        if value is None:
+            unread.append(security.get("ticker") or security.get("name") or security_id or "an unnamed holding")
+            continue
         held.append({"symbol": security.get("ticker") or security_id, "description": security.get("name", ""),
                      "quantity": ofx_number(field(block, "UNITS")), "price": ofx_number(field(block, "UNITPRICE")),
                      "value": value, "cost_basis": None})
     balance = BALANCE.search(body)
-    cash = (ofx_amount(field(balance.group(1), "AVAILCASH")) if balance else None) or 0.0
+    says_cash = balance and "<AVAILCASH>" in balance.group(1).upper()  # without the tag, there is none to count
+    cash = ofx_amount(field(balance.group(1), "AVAILCASH")) if says_cash else 0.0
+    if cash is None:
+        unread.append("Cash")
+    if unread:
+        return None, unread
     if cash or not held:
         held.append({"symbol": "", "description": "Cash", "quantity": None, "price": None, "value": cash,
                      "cost_basis": None})
-    return held
+    return held, []
+
+
+def transaction(block: str) -> dict:
+    """One STMTTRN as {date, amount, description}. Raises OfxError, naming it, when its date or its
+    amount is missing or can't be read: left out, its money would be missing without a word."""
+    date_text, amount_text = field(block, "DTPOSTED"), field(block, "TRNAMT")
+    posted, amount = ofx_date(date_text), ofx_amount(amount_text)
+    name, memo = html.unescape(field(block, "NAME")), html.unescape(field(block, "MEMO"))  # &amp; is a &
+    called = repr(name or memo or field(block, "TRNTYPE") or "(no name)")
+    if amount is None:
+        raise OfxError(f"the amount {amount_text!r} of the transaction {posted or 'undated'} {called} is not a number")
+    if posted is None:
+        raise OfxError(f"the date {date_text!r} of the transaction {called} is not one this app reads")
+    description = name if not memo or memo.upper() in name.upper() else f"{name} {memo}".strip()
+    return {"date": posted, "amount": amount, "description": description or field(block, "TRNTYPE")}
 
 
 def statements(text: str) -> list[dict]:
     """Each statement in the file: its kind, its account number, and its transactions as
-    {date, amount, description}. A transaction with no date or amount is left out. An investment
-    statement also has "as_of", the day its DTASOF names (None without one), and "positions", what
-    positions() finds; any other statement's positions are None."""
+    {date, amount, description}. Raises OfxError for one that can't be read. An investment
+    statement also has "as_of", the day its DTASOF names (None without one), and "positions" and
+    "unread", what positions() finds; any other statement's are None and empty.
+    A statement that is in the file twice, equal in full, counts once."""
+    text = CDATA.sub(lambda block: html.escape(block[1]), text)  # escaped, as the file's other texts are
     named = securities(text)
     found = []
-    for kind, body in STATEMENT.findall(text):
+    for kind, body in dict.fromkeys(STATEMENT.findall(text)):
         account = ACCOUNT.search(body)
-        rows = []
-        for block in TRANSACTION.findall(body):
-            date, amount = ofx_date(field(block, "DTPOSTED")), ofx_amount(field(block, "TRNAMT"))
-            name, memo = html.unescape(field(block, "NAME")), html.unescape(field(block, "MEMO"))  # &amp; is a &
-            if amount is None and is_unusable_number(field(block, "TRNAMT")):
-                raise OfxError(f"the amount {field(block, 'TRNAMT')!r} of the transaction {date or 'undated'} "
-                               f"{name or field(block, 'TRNTYPE')!r} is not a number")
-            if date is None or amount is None:
-                continue
-            description = name if not memo or memo.upper() in name.upper() else f"{name} {memo}".strip()
-            rows.append({"date": date, "amount": amount + 0.0, "description": description or field(block, "TRNTYPE")})
         investment = kind.upper() == "INVSTMTRS"
+        held, unread = positions(body, named) if investment else (None, [])
         found.append({"kind": KINDS[kind.upper()], "account_number": account.group(1).strip() if account else "",
-                      "transactions": rows, "as_of": ofx_date(field(body, "DTASOF")) if investment else None,
-                      "positions": positions(body, named) if investment else None})
+                      "transactions": [transaction(block) for block in TRANSACTION.findall(body)],
+                      "as_of": ofx_date(field(body, "DTASOF")) if investment else None,
+                      "positions": held, "unread": unread})
     return found

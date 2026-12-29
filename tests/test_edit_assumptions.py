@@ -63,6 +63,40 @@ def test_new_brackets_keep_the_list_one_pair_to_a_line_with_its_comment(tmp_path
     assert budget.load(path)["tax"]["federal_brackets"] == brackets
 
 
+COMMENTED = """[tax]
+federal_brackets = [
+    [0, 0.10],         # ten
+    [10_000, 0.12],    # twelve
+    [50_000, 0.22],    # twenty-two
+    [100_000, 0.24],   # twenty-four
+]
+"""
+
+
+@pytest.mark.parametrize(("brackets", "pairs"), [
+    pytest.param([[0, 0.1], [50_000, 0.22], [100_000, 0.24]],
+                 ["[0, 0.10],         # ten", "[50_000, 0.22],    # twenty-two", "[100_000, 0.24],   # twenty-four"],
+                 id="one removed"),
+    pytest.param([[0, 0.1], [10_000, 0.12], [30_000, 0.15], [50_000, 0.22], [100_000, 0.24]],
+                 ["[0, 0.10],         # ten", "[10_000, 0.12],    # twelve", "[30_000, 0.15],", "[50_000, 0.22],    # twenty-two",
+                  "[100_000, 0.24],   # twenty-four"],
+                 id="one added"),
+    pytest.param([[0, 0.1], [51_000, 0.22], [102_000, 0.24], [200_000, 0.32]],
+                 ["[0, 0.10],         # ten", "[51_000, 0.22],    # twenty-two", "[102_000, 0.24],   # twenty-four", "[200_000, 0.32],"],
+                 id="new amounts, one removed and one added"),
+    pytest.param([[0, 0.1], [10_000, 0.12], [55_000, 0.25], [100_000, 0.24]],
+                 ["[0, 0.10],         # ten", "[10_000, 0.12],    # twelve", "[55_000, 0.25],    # twenty-two",
+                  "[100_000, 0.24],   # twenty-four"],
+                 id="both numbers of one changed"),
+    pytest.param([[0, 0.1], [50_000, 0.24], [60_000, 0.12]],
+                 ["[0, 0.10],         # ten", "[50_000, 0.24],    # twenty-two", "[60_000, 0.12],   # twenty-four"],
+                 id="a rate that moved past another bracket"),
+])
+def test_a_brackets_comment_stays_with_its_bracket(brackets, pairs):
+    text = budget.with_inputs(COMMENTED, {"tax": {"federal_brackets": brackets}})
+    assert text == "[tax]\nfederal_brackets = [\n" + "".join(f"    {pair}\n" for pair in pairs) + "]\n"
+
+
 def test_the_editor_takes_percents_as_percents_and_sorts_the_brackets():
     answers = {("income", "salary"): 72_000.0, ("income", "hdhp_premium_monthly"): 47.5,
                ("tax", "social_security_rate"): 6.2, ("employer_match", "rate"): 50.0}
@@ -177,6 +211,52 @@ def test_a_byte_order_mark_does_not_stop_a_save(tmp_path):
     assert actions.save_pay_schedule({"401k": 24, "hsa": 24, "roth": 12}, ["hsa"])
     assert budget.load(path)["income"]["salary"] == 72_000
     assert config.read_accounts(config.ACCOUNTS_PATH)["contributions_per_year"]["401k"] == 24
+
+
+def save_a_line(path) -> None:
+    plan = budget.load(path)
+    rows = budget.line_editor_rows(plan, "Housing")
+    rows[0]["monthly"] = 1_650.0
+    assert actions.save_budget(budget.edited_group_lines(plan, "Housing", rows), plan)
+
+
+@pytest.mark.parametrize("save", [
+    lambda path: actions.save_budget_inputs({"income": {"salary": 72_000}, "tax": {"federal_brackets": [[0, 0.1], [12_000, 0.2]]}}),
+    save_a_line,
+])
+def test_a_save_keeps_the_file_s_line_ends(tmp_path, save):
+    path = budget_file(tmp_path)
+    plain = path.read_bytes().replace(b"\r\n", b"\n")
+    path.write_bytes(plain)
+    save(path)
+    saved = path.read_bytes()
+    assert saved != plain and b"\r" not in saved
+    path.write_bytes(plain.replace(b"\n", b"\r\n"))
+    save(path)
+    assert path.read_bytes() == saved.replace(b"\n", b"\r\n")  # the same save, and every line end Windows'
+
+
+def test_accounts_and_rules_keep_windows_line_ends():
+    for path, text in ((config.ACCOUNTS_PATH, config.ACCOUNTS_PATH.read_bytes()),
+                       (config.RULES_PATH, b"pattern,category,match\nCOSTCO,groceries,contains\n")):
+        path.write_bytes(text.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    assert actions.save_pay_schedule({"401k": 24, "hsa": 24, "roth": 12}, ["hsa"])
+    actions.add_account("Corner bank", "cash", "corner")
+    actions.add_rule("CORNER CAFE", "dining")
+    for path in (config.ACCOUNTS_PATH, config.RULES_PATH):
+        assert b"\n" not in path.read_bytes().replace(b"\r\n", b"")
+    assert config.RULES_PATH.read_bytes().endswith(b"contains\r\nCORNER CAFE,dining,contains\r\n")
+
+
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_a_memo_with_line_ends_of_its_own_keeps_them(tmp_path, end):
+    path = tmp_path / "splits.csv"
+    path.write_bytes(f"id,line,category,amount,memo{end}".encode())
+    lines = [{"category": "dining", "amount": -5.0, "memo": memo} for memo in ("one\r\ntwo", "one\ntwo", "plain")]
+    actions.write_split_file({"r1": lines}, path)
+    assert path.read_bytes().decode() == end.join([
+        "id,line,category,amount,memo", 'r1,1,dining,-5.00,"one\r\ntwo"', 'r1,2,dining,-5.00,"one\ntwo"',
+        "r1,3,dining,-5.00,plain", ""])
 
 
 # ---------------------------------------------------------------- on the page

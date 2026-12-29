@@ -2,9 +2,10 @@
 
     uv run hosts.py    # print them on one line, for STREAMLIT_SERVER_ALLOWED_HOSTS
 
-Streamlit answers a request only when its Host header names one of server.allowedHosts, and has no
-way to add a name from outside, so launch.sh and the Dockerfile pass the whole list: those in
-.streamlit/config.toml, then each name a server's deploy gives in FINANCE_ALLOWED_HOSTS.
+Streamlit opens the page's live connection (its WebSocket, which carries all the page shows) only when
+the request's Host header names one of server.allowedHosts; static files and the health check answer
+any name. It has no way to add a name from outside, so launch.sh and the Dockerfile pass the whole
+list: those in .streamlit/config.toml, then each name a server's deploy gives in FINANCE_ALLOWED_HOSTS.
 """
 
 from __future__ import annotations
@@ -18,9 +19,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 def allowed_hosts(environ=None) -> list[str]:
-    """The names the page answers (server.allowedHosts): those in .streamlit/config.toml, then each
-    name FINANCE_ALLOWED_HOSTS gives (separated by spaces or commas; a server's deploy sets it).
-    Streamlit has no way to add to the list from outside, so launch.sh passes the whole of it."""
+    """That whole list, no name twice; FINANCE_ALLOWED_HOSTS is separated by spaces or commas."""
     with (ROOT / ".streamlit" / "config.toml").open("rb") as file:
         hosts = list(tomllib.load(file)["server"]["allowedHosts"])
     hosts += (environ if environ is not None else os.environ).get("FINANCE_ALLOWED_HOSTS", "").replace(",", " ").split()

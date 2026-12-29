@@ -12,8 +12,9 @@ the data rows:
 - amounts are rounded to whole dollars and keep their format; a non-zero amount never rounds
   to zero, and both legs of a transfer round to the same value, so they still match;
 - balance columns become zero;
-- account-number columns have every digit replaced;
-- Card Member names become REDACTED;
+- account-number and card-number columns have every digit replaced;
+- names in a column of people (Card Member, Cardholder, Member Name, Account Holder, Purchased By)
+  become REDACTED;
 - dates, prices, merchant text, Fidelity actions and account labels are kept;
 - an amount or balance in a format the script doesn't know ("234.56 CR", "1,234.56-") becomes zero.
 
@@ -24,9 +25,11 @@ names, symbols and descriptions are kept, so the file still shows a parser its s
 
 Everywhere else too: bare numbers outside the data rows (BofA's summary block) become zero, and so
 does money written inside text ("$45", "1,234.56");
-the names in BofA's INDN: field, Zelle payments (whatever the bank's wording, but
-not a name in the memo after "for") and wire beneficiaries, and every --redact phrase, become REDACTED; and any run of five or more digits, or
-four digits that are not a year, becomes a stand-in of the same length. Within one run the same
+the names in the INDN: and IND NAME: fields, Zelle payments (whatever the bank's wording, but
+not a name in the memo after "for") and wire beneficiaries, and every --redact phrase, become REDACTED,
+also with other spaces, a hyphen or an underscore between the phrase's words; and any run of five or
+more digits, four digits that are not a year, or seven or more digits in groups (123-45-6789, 123 45 6789,
+"(312) 555-0123") that are not a date, become a stand-in of the same length. Within one run the same
 digits always get the same stand-in, so distinct accounts and references stay distinct.
 
 An Amazon order history (Order History.csv, before December 2026 Retail.OrderHistory*.csv, alone or
@@ -35,7 +38,8 @@ the address, gift, tracking and carrier columns are dropped (header and cells); 
 keeps its column but each value becomes CARD, BANK, OTHER (gift card, points, rewards) or UNKNOWN;
 each product name becomes "ITEM <n>" (the same name, the same n) unless --keep-items is passed;
 order ids keep their shape but their digits are replaced, the same id always by the same stand-in;
-amounts are rounded as above. Each order-history member becomes <member name>.scrubbed.csv.
+amounts are rounded as above. Each order-history member becomes <member name>.scrubbed.csv, with a
+number after the name when the zip holds two of one name.
 
 A file is refused, and nothing is written for it, when no header row or no data rows can be
 found. The script prints counts, never values. Read every output before you share it.
@@ -70,19 +74,28 @@ MONEY = re.compile(r"(?<=[$\u20ac\u00a3])(\s*[-+(]?\s*)(?:\d[\d,]*(?:\.\d+)?|\.\
                    r"|(?<![\d.,])()(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d*\.\d{2})(?![\d%]|[.,]\d)")
 DATE = re.compile(r"^\s*(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})\s*$")
 DIGITS = re.compile(r"\d+")
+# Digits with a hyphen, a dot or a bracket between them, as in "123-45-6789". A space joins them only
+# after an area code, "(312) 555-0123": two dates or two amounts can stand beside each other. So a
+# space or an en dash counts only in the shape of an SSN, a phone, an account or a card number, first here.
+DIGIT_GROUPS = re.compile(r"(?<!\d)(?<!\d[/.,-])(?:\d{3}[ \u2013]\d\d[ \u2013]\d{4}|\d{3}\)?[ \u2013]\d{3}[ \u2013]\d{3,4}"
+                          r"|\d{4}(?:[ \u2013]\d{4}){3}|\d{4}[ \u2013]\d{6}[ \u2013]\d{5})(?!\d|[/.,-]\d)"
+                          r"|\d+(?:(?:(?<=\(\d{3})\) |[-.()]{1,2})\d+)*")
+# What may be a day in a file's name: "2026-10-31", "10-31-2026", "20261031".
+NAME_DAY = re.compile(r"(?<!\d)(?:\d{4}([-.])\d{1,2}\1\d{1,2}|\d{1,2}([-.])\d{1,2}\2\d{4}|\d{8})(?!\d)")
 YEAR = re.compile(r"(19|20)\d\d")
 # A column of dates, by its normalized header: "Run Date", "VALUEDATE", "Date Posted". Not "Updated
 # Balance", nor another word that only ends in the same letters.
 DATE_HEADER = re.compile(r"(?<!up)(?<!man)(?<!vali)(?<!candi)(?<!consoli)date(?!d\b)")
 # Names inside bank descriptions. Each pattern's first group is kept and the name after it
 # becomes REDACTED:
-#   BofA ACH:  "... INDN:JANE EXAMPLE CO ID:123 WEB"
+#   ACH:       "... INDN:JANE EXAMPLE CO ID:123 WEB", "... IND NAME:JANE EXAMPLE TRN: 123"
 #   Wires:     "... BNF:1/ACME ID:123 ...", "... /ACC/Jane Example", "... ORIG:JANE EXAMPLE ID:..."
-NEXT_FIELD = r"(?=\s+[A-Z]+(?: [A-Z]+)?:|$)"
+# DOTALL: a cell can hold a line break, and the name before it has to go all the same.
 NAME_FIELDS = [
-    re.compile(r"(INDN:)\s*.*?" + NEXT_FIELD, re.IGNORECASE),
-    re.compile(r"((?:BNF|ORIG):\s*).*?(?=\s+ID:|$)", re.IGNORECASE),  # the name runs up to " ID:"
-    re.compile(r"(/ACC/).*?(?=\s+[A-Z]+:|$)", re.IGNORECASE),
+    # Only a known label ends the name: before any other, the label's words can't be told from a surname.
+    re.compile(r"((?:INDN|IND\s+NAME):)\s*.*?(?=\s+(?:(?:CO |IND )?ID|TRN):|$)", re.IGNORECASE | re.DOTALL),
+    re.compile(r"((?:BNF|ORIG):\s*).*?(?=\s+ID:|$)", re.IGNORECASE | re.DOTALL),  # the name runs up to " ID:"
+    re.compile(r"(/ACC/).*?(?=\s+[A-Z]+:|$)", re.IGNORECASE | re.DOTALL),
 ]
 # Every bank words a Zelle payment its own way ("Zelle payment to JANE EXAMPLE for rent; Conf# abc",
 # "Zelle Transfer Conf# abc; EXAMPLE, JANE", "ZEL*JANE EXAMPLE", "Payment to Jane Example via Zelle"),
@@ -170,11 +183,11 @@ def column_role(header: str) -> str:
         return "keep"
     if DATE_HEADER.search(name):
         return "date"
-    if re.search(r"\bbal|balance", name):
+    if re.search(r"\bbal|balance|\brunning total\b", name):
         return "zero"
-    if re.search(r"\baccount (number|no\b|#)|\bacct\b", name):
+    if re.search(r"\b(account|card) (number|no\b|#)|\bacct\b", name):
         return "account number"
-    if "card member" in name:
+    if re.search(r"card ?member|card ?holder|account ?holder|member name|purchased by", name):
         return "person"
     if re.search(r"\b(amount|quantity|commission|fees?|interest|debits?|credits?|withdrawals?|deposits?)\b", name):
         return "round"
@@ -260,40 +273,71 @@ def redact_zelle(text: str) -> str:
     return "".join(kept) + gap
 
 
+def redact_phrases(text: str, redact: list[str]) -> str:
+    """Replace every phrase in `redact` with REDACTED, whatever spaces, hyphens, dots or underscores join its words."""
+    for phrase in redact:
+        text = re.sub(r"[\s_.-]+".join(map(re.escape, phrase.split())), REDACTED, text, flags=re.IGNORECASE)
+    return text
+
+
 def redact_names(text: str, redact: list[str], counts: Counter[str]) -> str:
     """Replace the names in a bank description, and every phrase in `redact`, with REDACTED."""
     redacted = redact_zelle(text)
     for pattern in NAME_FIELDS:
         redacted = pattern.sub(r"\g<1>" + REDACTED, redacted)
-    for phrase in redact:
-        redacted = re.sub(re.escape(phrase), REDACTED, redacted, flags=re.IGNORECASE)
+    redacted = redact_phrases(redacted, redact)
     if redacted != text:
         counts["names redacted"] += 1
     return redacted
 
 
-def mask_text(text: str, redact: list[str], stand_ins: dict[str, str], counts: Counter[str]) -> str:
-    """Redact names, then replace digit runs that could identify someone. Years are kept."""
-    def replace(match: re.Match[str]) -> str:
-        digits = match.group(0)
+def mask_digits(text: str, stand_ins: dict[str, str], counts: Counter[str]) -> str:
+    """Replace digit runs, and longer numbers written in groups, that could identify someone. Years and
+    dates are kept. A number gets the same stand-in with and without its hyphens."""
+    def replace_run(match: re.Match[str]) -> str:
+        digits = match[0]
         if len(digits) < 4 or (len(digits) == 4 and YEAR.fullmatch(digits)):
             return digits
         counts["numbers masked"] += 1
         return stand_in(digits, stand_ins)
 
-    return DIGITS.sub(replace, redact_names(text, redact, counts))
+    def replace_groups(match: re.Match[str]) -> str:
+        digits = re.sub(r"\D", "", match[0])
+        if match[0] == digits or len(digits) < 7:
+            return DIGITS.sub(replace_run, match[0])
+        if is_written_date(match[0]):
+            return match[0]
+        counts["numbers masked"] += 1
+        replacement = iter(stand_in(digits, stand_ins))
+        return re.sub(r"\d", lambda _: next(replacement), match[0])
+
+    return DIGIT_GROUPS.sub(replace_groups, text)
+
+
+def mask_text(text: str, redact: list[str], stand_ins: dict[str, str], counts: Counter[str]) -> str:
+    """Redact names, then replace the numbers that could identify someone."""
+    return mask_digits(redact_names(text, redact, counts), stand_ins, counts)
+
+
+def is_day(text: str, layouts: tuple[str, ...]) -> bool:
+    """Whether `text` is a day of 1900 to 2099 in one of the strptime layouts."""
+    for layout in layouts:
+        try:
+            return 1900 <= datetime.strptime(text, layout).year <= 2099
+        except ValueError:
+            continue
+    return False
 
 
 def is_compact_date(digits: str) -> bool:
     """Whether eight digits are a day of 1900 to 2099, written 20261031 or 10312026."""
-    for layout, year in (("%Y%m%d", digits[:4]), ("%m%d%Y", digits[4:])):
-        if len(digits) == 8 and YEAR.fullmatch(year):
-            try:
-                datetime.strptime(digits, layout)
-                return True
-            except ValueError:
-                continue
-    return False
+    return len(digits) == 8 and (is_day(digits, ("%Y%m%d",)) or is_day(digits, ("%m%d%Y",)))
+
+
+def is_written_date(text: str) -> bool:
+    """Whether the text is one day and nothing else: 2026-10-31, 10-31-2026, 31-10-2026, or with dots."""
+    return any(is_day(text, tuple(layout.replace("-", mark) for layout in ("%Y-%m-%d", "%m-%d-%Y", "%d-%m-%Y")))
+               for mark in "-.")
 
 
 def scrubbed_name(stem: str, redact: list[str], stand_ins: dict[str, str]) -> str:
@@ -304,13 +348,13 @@ def scrubbed_name(stem: str, redact: list[str], stand_ins: dict[str, str]) -> st
     for phrase in sorted((phrase.split() for phrase in redact if phrase.strip()), key=lambda words: -len(" ".join(words))):
         stem = re.sub(r"[\s_.-]*".join(map(re.escape, phrase)), REDACTED, stem, flags=re.IGNORECASE)
 
-    def replace(match: re.Match[str]) -> str:
-        after_one_letter = re.search(r"(?:(?<![A-Za-z])[A-Za-z]|(?<=[a-z])[A-Z])$", stem[:match.start()])
-        if is_compact_date(match[0]) and not after_one_letter:
-            return match[0]
-        return mask_text(match[0], [], stand_ins, Counter())
-
-    return f"{DIGITS.sub(replace, stem)}.scrubbed.csv"
+    name, position = "", 0
+    for day in NAME_DAY.finditer(stem):
+        after_one_letter = re.search(r"(?:(?<![A-Za-z])[A-Za-z]|(?<=[a-z])[A-Z])$", stem[:day.start()])
+        if is_written_date(day[0]) or (is_compact_date(day[0]) and not after_one_letter):
+            name += mask_digits(stem[position:day.start()], stand_ins, Counter()) + day[0]
+            position = day.end()
+    return f"{name}{mask_digits(stem[position:], stand_ins, Counter())}.scrubbed.csv"
 
 
 def mask_account_number(cell: str, stand_ins: dict[str, str], counts: Counter[str]) -> str:
@@ -321,21 +365,34 @@ def mask_account_number(cell: str, stand_ins: dict[str, str], counts: Counter[st
     return DIGITS.sub(lambda match: stand_in(match.group(0), stand_ins), cell)
 
 
+def scrub_words(text: str, redact: list[str], stand_ins: dict[str, str], counts: Counter[str]) -> str:
+    """Scrub free text: names and phrases are redacted, money becomes zero, long numbers get a stand-in."""
+    return mask_digits(zero_money(redact_names(text, redact, counts), counts), stand_ins, counts)
+
+
+def scrub_header(header: list[str], redact: list[str], stand_ins: dict[str, str], counts: Counter[str]) -> list[str]:
+    """The header row without the phrases in `redact`, money or long numbers; its other words name the columns."""
+    return [mask_digits(zero_money(redact_phrases(cell, redact), counts), stand_ins, counts) for cell in header]
+
+
 def scrub_data_cell(
     cell: str, role: str, redact: list[str], step: int, stand_ins: dict[str, str], counts: Counter[str]
 ) -> str:
     """Scrub one cell of a data row according to its column's role."""
-    if role == "keep" or not cell.strip():
+    if not cell.strip():
         return cell
+    if role == "keep":
+        return cell if NUMBER.match(cell) else mask_text(cell, redact, stand_ins, counts)
     if role == "date":  # money all the same in a column such as "Interest year to date"
-        if is_compact_date(cell.strip()):
-            return cell
-        return zero_figures(cell, counts) if LONE_FIGURE.fullmatch(cell) else zero_money(cell, counts)
+        day = re.match(r"\s*(\d{8})(?!\d)", cell)
+        if day and is_compact_date(day[1]):
+            return day[0] + scrub_words(cell[day.end():], redact, stand_ins, counts)
+        return zero_figures(cell, counts) if LONE_FIGURE.fullmatch(cell) else scrub_words(cell, redact, stand_ins, counts)
     if role == "person":
         counts["names redacted"] += 1
         return REDACTED
     if role == "account number":
-        return mask_account_number(cell, stand_ins, counts)
+        return mask_account_number(redact_names(cell, redact, counts), stand_ins, counts)
     if NUMBER.match(cell):
         if role in ("zero", "label"):
             return zero_number(cell, counts)
@@ -343,7 +400,7 @@ def scrub_data_cell(
             return round_amount(cell, step, counts)
     elif role in ("zero", "round") and DIGITS.search(cell) and not DATE.match(cell):
         return zero_figures(redact_names(cell, redact, counts), counts)
-    return mask_text(zero_money(redact_names(cell, redact, counts), counts), [], stand_ins, counts)
+    return scrub_words(cell, redact, stand_ins, counts)
 
 
 def scrub_loose_cell(cell: str, redact: list[str], stand_ins: dict[str, str], counts: Counter[str]) -> str:
@@ -352,7 +409,7 @@ def scrub_loose_cell(cell: str, redact: list[str], stand_ins: dict[str, str], co
         return zero_number(cell, counts)
     if LONE_FIGURE.fullmatch(cell):
         return zero_figures(cell, counts)
-    return mask_text(zero_money(redact_names(cell, redact, counts), counts), [], stand_ins, counts)
+    return scrub_words(cell, redact, stand_ins, counts)
 
 
 def is_data_row(row: list[str], header: list[str], date_column: int | None) -> bool:
@@ -439,7 +496,7 @@ def scrub_amazon_text(
 
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\r\n" if "\r\n" in text else "\n")
-    writer.writerow([header[i] for i in keep])
+    writer.writerow(scrub_header([header[i] for i in keep], phrases, stand_ins, counts))
     for row in rows[1:]:
         counts["data rows"] += 1
         writer.writerow([scrub_cell(i, row[i]) if i < len(row) else "" for i in keep])
@@ -454,8 +511,7 @@ def scrub_text(
 ) -> tuple[str, Counter[str]]:
     """Scrub one export's text. Returns the scrubbed text and counts of what changed."""
     rows = list(csv.reader(io.StringIO(text, newline="")))
-    first = next((row for row in rows if any(cell.strip() for cell in row)), None)
-    if first is not None and is_amazon_header(first):
+    if is_amazon_text(text):
         return scrub_amazon_text(text, redact, step, stand_ins, keep_items, maps)
     found = find_header(rows)
     if found is None:
@@ -464,7 +520,7 @@ def scrub_text(
     header_index, layout = found
     header = rows[header_index]
     if layout == "positions":  # every number is a holding's value, price or size: all of them go
-        roles = ["account number" if column_role(name) == "account number" else
+        roles = [column_role(name) if column_role(name) in ("account number", "person") else
                  "label" if POSITIONS_LABEL.search(normalize_header(name)) else "zero" for name in header]
         date_column, beyond = None, "zero"
     else:
@@ -478,7 +534,7 @@ def scrub_text(
     writer = csv.writer(out, lineterminator="\r\n" if "\r\n" in text else "\n")
     for index, row in enumerate(rows):
         if index == header_index:
-            writer.writerow(row)
+            writer.writerow(scrub_header(row, phrases, stand_ins, counts))
         elif index > header_index and is_data_row(row, header, date_column):
             counts["data rows"] += 1
             writer.writerow([
@@ -486,20 +542,19 @@ def scrub_text(
                 for i, cell in enumerate(row)
             ])
         else:
-            writer.writerow([scrub_loose_cell(cell, phrases, stand_ins, counts) for cell in row])
+            people = {i for i, role in enumerate(roles) if role == "person"} if index > header_index and len(row) > 1 else set()
+            writer.writerow([
+                scrub_data_cell(cell, "person", phrases, step, stand_ins, counts) if i in people
+                else scrub_loose_cell(cell, phrases, stand_ins, counts) for i, cell in enumerate(row)
+            ])
     if counts["data rows"] == 0:
         hint = " (are the dates in an unusual format?)" if layout == "activity" else ""
         raise ValueError(f"found a header but no data rows{hint}")
     return out.getvalue(), counts
 
 
-def read_export(path: Path) -> tuple[str, str]:
-    """The file's text, and the encoding to write it back in (a UTF-8 byte-order mark is kept)."""
-    return decode_bytes(path.read_bytes())
-
-
 def decode_bytes(raw: bytes) -> tuple[str, str]:
-    """Decode a download's bytes and name the encoding to write it back in."""
+    """Decode a download's bytes and name the encoding to write it back in (a UTF-8 byte-order mark is kept)."""
     if raw.startswith(codecs.BOM_UTF8):
         return raw.decode("utf-8-sig"), "utf-8-sig"
     for encoding in ("utf-8", "cp1252"):
@@ -516,17 +571,28 @@ def exists_message(target: Path) -> str:
             "pass --force to replace it, or scrub both files in one run")
 
 
+def free_target(first: Path, taken: set[str]) -> Path:
+    """`first`, or its name with a number when this run has used it, and the name noted in `taken`, in lowercase:
+    some disks don't tell "A.csv" from "a.csv"."""
+    target, number = first, 1
+    while target.name.lower() in taken:
+        number += 1
+        target = first.with_name(f"{first.name.removesuffix('.scrubbed.csv')}-{number}.scrubbed.csv")
+    taken.add(target.name.lower())
+    return target
+
+
 def scrub_file(
     source: Path, out_dir: Path, redact: list[str], step: int, stand_ins: dict[str, str], force: bool = False,
-    keep_items: bool = False, maps: AmazonMaps | None = None,
+    keep_items: bool = False, maps: AmazonMaps | None = None, taken: set[str] | None = None,
 ) -> tuple[Path, Counter[str]]:
-    """Scrub `source` into out_dir, under its scrubbed_name. Never overwrites the input."""
-    target = out_dir / scrubbed_name(source.stem, redact, stand_ins)
+    """Scrub `source` into out_dir, under its scrubbed_name, numbered when `taken` has it. Never overwrites the input."""
+    target = free_target(out_dir / scrubbed_name(source.stem, redact, stand_ins), taken if taken is not None else set())
     if target.resolve() == source.resolve():
         raise ValueError("the output would overwrite the input")
     if target.exists() and not force:
         raise ValueError(exists_message(target))
-    text, encoding = read_export(source)
+    text, encoding = decode_bytes(source.read_bytes())
     try:
         scrubbed, counts = scrub_text(text, redact, step, stand_ins, keep_items, maps)
     except ValueError:
@@ -547,10 +613,11 @@ def is_amazon_text(text: str) -> bool:
 
 def scrub_zip(
     source: Path, out_dir: Path, redact: list[str], step: int, stand_ins: dict[str, str], force: bool = False,
-    keep_items: bool = False, maps: AmazonMaps | None = None,
+    keep_items: bool = False, maps: AmazonMaps | None = None, taken: set[str] | None = None,
 ) -> list[tuple[Path, Counter[str]]]:
     """Scrub every order-history member of an Amazon .zip, read in memory (nothing is
-    extracted), into out_dir, each under its scrubbed_name. Other members are ignored."""
+    extracted), into out_dir, each under its scrubbed_name, numbered when two have the same. Other
+    members are ignored. Nothing is written unless every one of them can be scrubbed."""
     maps = maps if maps is not None else AmazonMaps()
     results: list[tuple[Path, Counter[str]]] = []
     try:
@@ -562,26 +629,29 @@ def scrub_zip(
                    if not info.is_dir() and AMAZON_FILE.match(Path(info.filename.replace("\\", "/")).name)]
         if not members:
             raise ValueError("no Order History.csv or Retail.OrderHistory*.csv member found in the zip")
-        targets = []
+        targets: list[tuple[bytes, Path]] = []
+        taken = taken if taken is not None else set()
         for info in members:
             name = Path(info.filename.replace("\\", "/")).name
-            target = out_dir / scrubbed_name(Path(name).stem, redact, stand_ins)
+            target = free_target(out_dir / scrubbed_name(Path(name).stem, redact, stand_ins), taken)
             if target.exists() and not force:
                 raise ValueError(exists_message(target))
             if info.file_size > MAX_ZIP_MEMBER:
                 raise ValueError("an order-history member is too large to read")
             try:
-                targets.append((archive.read(info), target))  # all read before any is written
+                targets.append((archive.read(info), target))
             except (RuntimeError, EOFError, zlib.error, zipfile.BadZipFile) as error:
                 locked = info.flag_bits & 0x1
                 raise ValueError("the zip has a password: unpack it, then scrub the CSV files in it" if locked
                                  else f"can't read a file in the zip ({type(error).__name__})") from None
+        outputs = []
         for raw, target in targets:
             text, encoding = decode_bytes(raw)
-            scrubbed, counts = scrub_amazon_text(text, redact, step, stand_ins, keep_items, maps)
-            out_dir.mkdir(parents=True, exist_ok=True)
-            target.write_text(scrubbed, encoding=encoding, newline="")
-            results.append((target, counts))
+            outputs.append((target, encoding, *scrub_amazon_text(text, redact, step, stand_ins, keep_items, maps)))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for target, encoding, scrubbed, counts in outputs:  # written only now that every member is scrubbed
+        target.write_text(scrubbed, encoding=encoding, newline="")
+        results.append((target, counts))
     return results
 
 
@@ -604,15 +674,16 @@ def main(argv: list[str] | None = None) -> int:
 
     stand_ins: dict[str, str] = {}
     maps = AmazonMaps()
+    taken: set[str] = set()
     failed = False
     for source in args.files:
         try:
             if source.suffix.lower() == ".zip":
                 results = scrub_zip(source, args.out, args.redact, args.step, stand_ins, args.force,
-                                    args.keep_items, maps)
+                                    args.keep_items, maps, taken)
             else:
                 results = [scrub_file(source, args.out, args.redact, args.step, stand_ins, args.force,
-                                      args.keep_items, maps)]
+                                      args.keep_items, maps, taken)]
         except (OSError, ValueError, csv.Error) as error:
             print(f"{source.name}: not scrubbed: {error}", file=sys.stderr)
             failed = True

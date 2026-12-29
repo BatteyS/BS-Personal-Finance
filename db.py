@@ -81,8 +81,8 @@ CREATE TABLE IF NOT EXISTS receipts (
 );
 CREATE INDEX IF NOT EXISTS receipts_by_row ON receipts (matched_id);
 
--- One line per item of a matched receipt. subtotal is the item's own price (positive), amount its
--- share of the charge after tax, shipping and discounts are spread, signed as the matched row is
+-- One line per item of a matched receipt. subtotal is the item's own price (negative for a coupon or a
+-- return), amount its share of the charge after tax, shipping and discounts are spread, signed as the matched row is
 -- (so the view sums it directly), and the amounts of a receipt sum to its row's amount to the cent.
 -- Beyond the spec's columns: parent (amount's top-level category, as splits has), memo ("x3"), and
 -- ruled (1 when an item rule or a typed category chose category, 0 when it fell back to the row's

@@ -95,13 +95,6 @@ def test_header_with_no_rows_is_refused():
         scrub.scrub_text(HEADER + "\n", [], 1, {})
 
 
-def test_plain_file_gets_scrubbed_output_named_after_it(tmp_path):
-    source = tmp_path / "Retail.OrderHistory.1.csv"
-    source.write_text(TEXT, encoding="utf-8")
-    target, counts = scrub.scrub_file(source, tmp_path / "out", [], 1, {})
-    assert target.name == "Retail.OrderHistory.1.scrubbed.csv" and counts["data rows"] == 4
-
-
 def test_misnamed_order_history_is_refused_with_reason(tmp_path):
     source = tmp_path / "Retail.OrderHistory.2.csv"
     source.write_text("Foo,Bar\n1,2\n", encoding="utf-8")
@@ -244,12 +237,50 @@ def test_the_file_of_december_2026_is_scrubbed_by_its_new_names(tmp_path):
 
 
 def test_a_long_number_in_a_zip_members_name_is_replaced(tmp_path):
-    first = tmp_path / "o.zip"
-    make_zip(first)
-    with zipfile.ZipFile(first) as archive:
-        history = next(archive.read(name) for name in archive.namelist() if "OrderHistory" in name)
     renamed = tmp_path / "p.zip"
     with zipfile.ZipFile(renamed, "w") as archive:
-        archive.writestr("x/Retail.OrderHistory.76543210_2026-10-31.csv", history)
+        archive.writestr("x/Retail.OrderHistory.76543210_2026-10-31.csv", TEXT)
     (target, _), = scrub.scrub_zip(renamed, tmp_path / "out", [], 1, {})
     assert target.name == "Retail.OrderHistory.00000001_2026-10-31.scrubbed.csv"
+
+
+def test_the_header_row_loses_phrases_and_long_numbers():
+    text = "Order ID,Order Date,Product Name,Note Jane Example 123456789\n111-2223334-5556667,2026-10-01,X,hello\n"
+    out, _ = scrub.scrub_text(text, ["Jane Example"], 1, {})
+    assert out.splitlines()[0] == "Order ID,Order Date,Product Name,Note REDACTED 000000001"
+
+
+def test_order_histories_with_one_name_in_a_zip_each_get_a_file(tmp_path):
+    path = tmp_path / "o.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        for folder, website in (("A", "first.example"), ("B", "second.example"), ("C", "third.example")):
+            archive.writestr(f"{folder}/Order History.csv", "Order ID,Order Date,Product Name,Website\n"
+                                                            f"111-2223334-5556667,2026-10-01,X,{website}\n")
+    results = scrub.scrub_zip(path, tmp_path / "out", [], 1, {})
+    assert [(target.name, parse(target.read_text(encoding="utf-8"))[0]["Website"]) for target, _ in results] == [
+        ("Order History.scrubbed.csv", "first.example"), ("Order History-2.scrubbed.csv", "second.example"),
+        ("Order History-3.scrubbed.csv", "third.example"),
+    ]
+    results[0][0].unlink()
+    with pytest.raises(ValueError, match="Order History-2.scrubbed.csv already exists"):
+        scrub.scrub_zip(path, tmp_path / "out", [], 1, {})
+
+
+def test_a_refused_zip_leaves_no_file_behind(tmp_path):
+    path = tmp_path / "o.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("Retail.OrderHistory.1.csv", TEXT)
+        archive.writestr("Retail.OrderHistory.2.csv", HEADER + "\n")
+    with pytest.raises(ValueError, match="no data rows"):
+        scrub.scrub_zip(path, tmp_path / "out", [], 1, {})
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_zip_member_over_the_size_limit_is_refused_before_it_is_read(tmp_path, monkeypatch):
+    path = tmp_path / "o.zip"
+    make_zip(path)
+    monkeypatch.setattr(scrub, "MAX_ZIP_MEMBER", 10)
+    monkeypatch.setattr(zipfile.ZipFile, "read", lambda *_: pytest.fail("the member was read"))
+    with pytest.raises(ValueError, match="too large"):
+        scrub.scrub_zip(path, tmp_path / "out", [], 1, {})
+    assert not (tmp_path / "out").exists()

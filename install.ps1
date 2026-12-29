@@ -6,7 +6,10 @@ Start menu and on your Desktop: click it to open the page.
 .DESCRIPTION
 Paste this line into PowerShell (in the Start menu, type PowerShell) and press Enter:
 
-  powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/BatteyS/BS-Personal-Finance/main/install.ps1 | iex"
+  irm https://raw.githubusercontent.com/BatteyS/BS-Personal-Finance/main/install.ps1 | iex
+
+It runs in the window you have open and puts back the PowerShell settings it changes: a line that
+starts a second PowerShell to run a download can be refused by antivirus ("Access is denied").
 
 In a copy you already have, run it from that folder instead:
 
@@ -50,13 +53,17 @@ param(
 # This file stays ASCII: Windows PowerShell 5.1 reads a script file with no byte-order mark as the
 # PC's own code page.
 
+# All of it runs in a scope of its own, so a window it is pasted into keeps its settings. "script:"
+# would mean that window's variables there, so what a function finds goes into $Run.
+& {
+
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Windows PowerShell's progress bar slows downloads to a crawl
-$env:GIT_TERMINAL_PROMPT = '0'             # never stop to ask for a sign-in
 
 $RepoUrl = if ($env:PF_REPO_URL) { $env:PF_REPO_URL } else { 'https://github.com/BatteyS/BS-Personal-Finance.git' }
 $ReadmeUrl = 'https://github.com/BatteyS/BS-Personal-Finance#get-started'
+$UvVersion = '0.13.6'   # the uv fetched where there is none; install.sh and the Dockerfile name the same
 $AppName = 'Personal Finance'
 $UrlScheme = 'bs-personal-finance'   # the shortcuts' command also answers bs-personal-finance://launch
 $LinkKey = "HKCU:\Software\Classes\$UrlScheme"
@@ -64,21 +71,20 @@ $LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $H
 # Windows's own paths are written out, not joined: Join-Path refuses a drive this PC lacks, as a
 # test's C:\ on a Mac.
 $AppData = "$LocalAppData\$AppName"   # the logs and the icon, as ~/Library/Logs holds the Mac's
-$Log = "$AppData\Personal Finance install.log"
 $Icon = "$AppData\Personal Finance.ico"
 $MinGit = "$LocalAppData\Programs\MinGit"
 $Desktop = if ($env:PF_DESKTOP) { $env:PF_DESKTOP } else { [Environment]::GetFolderPath('Desktop') }
 $StartMenu = if ($env:PF_START_MENU) { $env:PF_START_MENU } else { [Environment]::GetFolderPath('Programs') }
 
-$Git = $null
-$Uv = $null
-$Updated = $false
+$Run = @{ Git = $null; Uv = $null; Updated = $false; Log = "$AppData\Personal Finance install.log" }
 $StopMarker = 'The Personal Finance install stopped.'   # what Stop-Install throws, once it has said why
 
 # Started for this alone (-File, or -c with the one line), the script's exit is the process's.
-# Pasted into a PowerShell window of yours, it returns instead, so the window stays open.
+# Pasted into a PowerShell window of yours (an editor's is started with -NoExit), it returns
+# instead, so the window stays open.
+$StartedWith = [Environment]::GetCommandLineArgs()
 $OwnProcess = [bool]$PSCommandPath -or
-    [bool]([Environment]::GetCommandLineArgs() | Where-Object { $_ -match '^[-/](c|command|e|ec|encodedcommand|f|file)$' })
+    ([bool]($StartedWith -match '^[-/](c|command|e|ec|encodedcommand|f|file)$') -and -not ($StartedWith -match '^[-/]noe'))
 
 # ------------------------------------------------------------------ output
 
@@ -87,14 +93,14 @@ function Write-Ok([string]$Text) { Write-Host '  ' -NoNewline; Write-Host 'ok' -
 function Write-Note([string]$Text) { Write-Host "        $Text" }
 
 function Write-InstallLog([string[]]$Lines) {
-    if ($script:Log -and $Lines) { Add-Content -LiteralPath $script:Log -Value $Lines -Encoding UTF8 }
+    if ($Run.Log -and $Lines) { Add-Content -LiteralPath $Run.Log -Value $Lines -Encoding UTF8 }
 }
 
 function Show-LogTail {
-    if (-not ($script:Log -and (Test-Path -LiteralPath $script:Log))) { return }
+    if (-not ($Run.Log -and (Test-Path -LiteralPath $Run.Log))) { return }
     Write-Host ''
-    Write-Host "  The end of $($script:Log):"
-    Get-Content -LiteralPath $script:Log -Tail 15 | ForEach-Object { Write-Host "    $_" }
+    Write-Host "  The end of $($Run.Log):"
+    Get-Content -LiteralPath $Run.Log -Tail 15 | ForEach-Object { Write-Host "    $_" }
 }
 
 # Stops the install, saying why and what to do. The lines after the first are shown as they are.
@@ -127,18 +133,27 @@ function Invoke-Logged([string]$FilePath, [string[]]$ArgumentList = @()) {
     }
 }
 
-# What a program prints on stdout, trimmed, or $null when it fails.
-function Get-Output([string]$FilePath, [string[]]$ArgumentList = @()) {
+# What a program prints on stdout, trimmed, whether it succeeds or not. Its stderr goes to the log.
+function Get-Said([string]$FilePath, [string[]]$ArgumentList = @()) {
     $saved = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = 1
     try {
-        $output = & $FilePath @ArgumentList 2>$null
-        if ($LASTEXITCODE -eq 0) { return ((@($output) -join "`n").Trim()) }
+        $output = & $FilePath @ArgumentList 2>&1 | ForEach-Object {
+            if ($_ -is [Management.Automation.ErrorRecord]) { Write-InstallLog "$_" } else { $_ }
+        }
+        return ((@($output) -join "`n").Trim())
     } catch {
+        return ''
     } finally {
         $ErrorActionPreference = $saved
     }
+}
+
+# The same, or $null when it fails.
+function Get-Output([string]$FilePath, [string[]]$ArgumentList = @()) {
+    $said = Get-Said $FilePath $ArgumentList
+    if ($LASTEXITCODE -eq 0) { return $said }
     return $null
 }
 
@@ -180,9 +195,9 @@ function Invoke-Preflight {
     $about = "$windows (build $($version.Build)), $(Get-Architecture), PowerShell $($PSVersionTable.PSVersion)"
     try {
         New-Item -ItemType Directory -Force -Path $AppData | Out-Null
-        Set-Content -LiteralPath $Log -Value "--- install.ps1, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $about" -Encoding UTF8
+        Set-Content -LiteralPath $Run.Log -Value "--- install.ps1, $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $about" -Encoding UTF8
     } catch {
-        $script:Log = $null
+        $Run.Log = $null
     }
     Write-Ok $about
     $principal = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -217,9 +232,14 @@ function Install-MinGit {
         $zip = Join-Path ([IO.Path]::GetTempPath()) $asset.name
         Write-InstallLog "Downloading $($asset.browser_download_url)"
         Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
-        if (Test-Path -LiteralPath $MinGit) { Remove-Item -LiteralPath $MinGit -Recurse -Force }
+        # Unpacked beside its folder, then renamed: Find-Git takes a git.exe in there for a whole git.
+        $new = "$MinGit.new"
+        foreach ($old in @($MinGit, $new)) {
+            if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+        }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $MinGit)
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $new)
+        Move-Item -LiteralPath $new -Destination $MinGit
         Remove-Item -LiteralPath $zip -Force
         Write-InstallLog "MinGit $($release.tag_name) is in $MinGit"
     } catch {
@@ -229,28 +249,28 @@ function Install-MinGit {
 
 function Install-Git {
     Write-Step '1. git'
-    $script:Git = Find-Git
-    if (-not $script:Git) {
+    $Run.Git = Find-Git
+    if (-not $Run.Git) {
         $winget = Find-Program 'winget.exe'
         if ($winget) {
             Write-Note 'Installing Git for Windows with winget, for you alone (a minute or two)...'
             $null = Invoke-Logged $winget @('install', '--id', 'Git.Git', '--exact', '--source', 'winget',
                 '--scope', 'user', '--silent', '--accept-package-agreements', '--accept-source-agreements',
                 '--disable-interactivity')
-            $script:Git = Find-Git
+            $Run.Git = Find-Git
         }
-        if (-not $script:Git) {
+        if (-not $Run.Git) {
             Write-Note 'Downloading MinGit, the small git for programs, from GitHub...'
             Install-MinGit
-            $script:Git = Find-Git
+            $Run.Git = Find-Git
         }
-        if (-not $script:Git) {
+        if (-not $Run.Git) {
             Show-LogTail
             Stop-Install "git didn't install: see above. Install Git for Windows from https://git-scm.com/download/win, then run this again."
         }
     }
-    Add-ToPath (Split-Path -Parent $script:Git)
-    Write-Ok "$(Get-Output $script:Git @('--version')) at $($script:Git)"
+    Add-ToPath (Split-Path -Parent $Run.Git)
+    Write-Ok "$(Get-Output $Run.Git @('--version')) at $($Run.Git)"
 }
 
 # ---------------------------------------------------------------------- uv
@@ -264,20 +284,43 @@ function Find-Uv {
     )
 }
 
+# Runs a maker's own installer in this program, in a runspace of its own, so its exit and its settings
+# stay out of this script, and no second PowerShell is started, which antivirus can refuse. It unpacks
+# with Expand-Archive, which Windows's default policy won't load: hence Bypass, for this process alone.
+function Invoke-Installer([string]$Url) {
+    Write-InstallLog "> irm $Url | iex"
+    $policy = $env:PSExecutionPolicyPreference
+    $env:PSExecutionPolicyPreference = 'Bypass'
+    $shell = [PowerShell]::Create()
+    try {
+        $said = @($shell.AddScript((Get-Installer $Url)).Invoke())
+        Write-InstallLog @(@($said) + @($shell.Streams.Information) + @($shell.Streams.Warning) + @($shell.Streams.Error) | ForEach-Object { "$_" })
+    } catch {
+        Write-InstallLog "$_"
+    } finally {
+        $shell.Dispose()
+        $env:PSExecutionPolicyPreference = $policy
+    }
+}
+
+# An installer's text, which some servers send as bytes.
+function Get-Installer([string]$Url) {
+    $text = Invoke-RestMethod -Uri $Url -UseBasicParsing
+    if ($text -is [byte[]]) { return [Text.Encoding]::UTF8.GetString($text) }
+    return "$text"
+}
+
 function Install-Uv {
     Write-Step '2. uv, which runs Python'
-    $script:Uv = Find-Uv
-    if (-not $script:Uv) {
-        Write-Note 'Installing uv from astral.sh...'
-        # Astral's own installer, in a PowerShell of its own so its exit can't end this one.
-        $shell = (Get-Process -Id $PID).Path
-        $null = Invoke-Logged $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-            'irm https://astral.sh/uv/install.ps1 | iex')
-        $script:Uv = Find-Uv
-        if (-not $script:Uv) { Show-LogTail; Stop-Install "uv didn't install: see above." }
+    $Run.Uv = Find-Uv
+    if (-not $Run.Uv) {
+        Write-Note "Installing uv $UvVersion from astral.sh..."
+        Invoke-Installer "https://astral.sh/uv/$UvVersion/install.ps1"
+        $Run.Uv = Find-Uv
+        if (-not $Run.Uv) { Show-LogTail; Stop-Install "uv didn't install: see above." }
     }
-    Add-ToPath (Split-Path -Parent $script:Uv)
-    Write-Ok "$(Get-Output $script:Uv @('--version')) at $($script:Uv)"
+    Add-ToPath (Split-Path -Parent $Run.Uv)
+    Write-Ok "$(Get-Output $Run.Uv @('--version')) at $($Run.Uv)"
 }
 
 # ---------------------------------------------------------------- the copy
@@ -287,36 +330,46 @@ function Test-Copy([string]$Folder) {
     (Test-Path -LiteralPath (Join-Path $Folder 'dashboard.py')) -and (Test-Path -LiteralPath (Join-Path $Folder 'launch.sh'))
 }
 
-# Bring a copy that's already there up to date: a fast-forward of main, and only when it's on main
-# with no changes of yours, so nothing of yours is ever written over (updates.py does the same).
+# Bring a copy that's already there up to date with updates.py, which never writes over anything of
+# yours. The newest one, from the repository: the copy's own may be from before December 2026, when
+# the repository's history was replaced, and couldn't follow it. It comes out of git in a zip, since
+# Windows PowerShell would write what git prints in an encoding of its own.
 function Update-Copy {
     if (-not (Test-Path -LiteralPath (Join-Path $Dir '.git'))) { return }
-    $branch = Get-Output $Git @('-C', $Dir, 'rev-parse', '--abbrev-ref', 'HEAD')
-    if ($branch -ne 'main') {
-        Write-Note "It's on the branch $branch, not main, so it wasn't updated."
+    $before = Get-Output $Run.Git @('-C', $Dir, 'rev-parse', 'HEAD')
+    $said = $null
+    $newest = Join-Path ([IO.Path]::GetTempPath()) "personal-finance-update-$PID"
+    try {
+        if (Test-Path -LiteralPath $newest) { Remove-Item -LiteralPath $newest -Recurse -Force }
+        $null = New-Item -ItemType Directory -Path $newest
+        if ((Invoke-Logged $Run.Git @('-C', $Dir, 'fetch', '--quiet', 'origin', 'main')) -and
+            (Invoke-Logged $Run.Git @('-C', $Dir, 'archive', '--format=zip', '-o', "$newest.zip", 'origin/main', 'updates.py'))) {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory("$newest.zip", $newest)
+            $said = Get-Said $Run.Uv @('--directory', $Dir, 'run', '--quiet', '--no-project', (Join-Path $newest 'updates.py'), 'update', $Dir)
+        }
+    } catch {
+        Write-InstallLog "$_"
+    } finally {
+        Remove-Item -LiteralPath $newest, "$newest.zip" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $said) {
+        Write-Note "It couldn't be brought up to date just now (see $($Run.Log)); it works as it is."
         return
     }
-    if (Get-Output $Git @('-C', $Dir, 'status', '--porcelain', '--untracked-files=no')) {
-        Write-Note "It has changes of yours to its files, so it wasn't updated."
-        return
-    }
-    $before = Get-Output $Git @('-C', $Dir, 'rev-parse', 'HEAD')
-    if (-not (Invoke-Logged $Git @('-C', $Dir, 'pull', '--ff-only', '--quiet', 'origin', 'main'))) {
-        Write-Note "It couldn't be brought up to date just now (see $Log); it works as it is."
-        return
-    }
-    $subject = Get-Output $Git @('-C', $Dir, 'log', '-1', '--format=%s')
-    if ((Get-Output $Git @('-C', $Dir, 'rev-parse', 'HEAD')) -eq $before) {
-        Write-Ok "already up to date: $subject"
+    Write-InstallLog $said
+    if ((Get-Output $Run.Git @('-C', $Dir, 'rev-parse', 'HEAD')) -ne $before) { $Run.Updated = $true }
+    if ($said -match '^(Updated|Already)') {
+        Write-Ok ($said -replace ' Restart the page.*$', '')   # Restart-Page sees to that
     } else {
-        $script:Updated = $true
-        Write-Ok "brought up to date: $subject"
+        Write-Note $said
     }
 }
 
 # A page started before the update still runs the old code: stop it, and the next start is new.
+# Before uv sync, since Windows won't replace a package's DLL that a running page has loaded.
 function Restart-Page {
-    if (-not $Updated) { return }
+    if (-not $Run.Updated) { return }
     $python = Join-Path $Dir '.venv\Scripts\python.exe'
     $launcher = Join-Path $Dir 'launch.pyw'
     if ((Test-Path -LiteralPath $python) -and (Test-Path -LiteralPath $launcher)) {
@@ -341,7 +394,7 @@ function Install-Copy {
             '', "  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/BatteyS/BS-Personal-Finance/main/install.ps1))) -Dir $HOME\some-other-folder")
     }
     if (-not (Test-Path -LiteralPath $Dir)) {
-        if (-not (Invoke-Logged $Git @('clone', '--quiet', $RepoUrl, $Dir))) {
+        if (-not (Invoke-Logged $Run.Git @('clone', '--quiet', $RepoUrl, $Dir))) {
             Show-LogTail
             Stop-Install "Couldn't download Personal Finance from $($RepoUrl): see above."
         }
@@ -349,13 +402,14 @@ function Install-Copy {
     } else {
         Write-Ok $Dir
         Update-Copy
+        Restart-Page
     }
     if (Test-Synced $Dir) {
         Write-Note 'This folder may be kept in OneDrive, which can move files to the cloud and'
         Write-Note "break the Python packages. A folder that isn't synced, like $HOME\personal-finance, is safer."
     }
     Write-Note 'Installing Python and the packages (a minute or two the first time)...'
-    if (-not (Invoke-Logged $Uv @('--directory', $Dir, 'sync'))) {
+    if (-not (Invoke-Logged $Run.Uv @('--directory', $Dir, 'sync'))) {
         Show-LogTail
         Stop-Install "The packages didn't install: see above."
     }
@@ -429,8 +483,8 @@ function Install-Shortcuts {
         }
     }
     # The app's own icon (icon.py), in place of Python's.
-    if (-not (Invoke-Logged $Uv @('--directory', $Dir, 'run', '--quiet', 'icon.py', '--ico', $Icon))) {
-        Write-Note "The icon couldn't be drawn (see $Log), so the shortcuts show Python's."
+    if (-not (Invoke-Logged $Run.Uv @('--directory', $Dir, 'run', '--quiet', 'icon.py', '--ico', $Icon))) {
+        Write-Note "The icon couldn't be drawn (see $($Run.Log)), so the shortcuts show Python's."
     }
     try {
         foreach ($link in $links) {
@@ -455,13 +509,14 @@ if (-not $Dir) { $Dir = Join-Path $HOME 'personal-finance' }
 $Dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir)
 
 $failed = $false
+$prompt = $env:GIT_TERMINAL_PROMPT
+$env:GIT_TERMINAL_PROMPT = '0'   # never stop to ask for a sign-in
 try {
     Write-Step 'Personal Finance'
     Invoke-Preflight
     Install-Git
     Install-Uv
     Install-Copy
-    Restart-Page
     Install-Shortcuts
 
     Write-Step 'Done'
@@ -486,7 +541,11 @@ try {
     if ($_.Exception.Message -ne $StopMarker) {
         # Something this script didn't foresee: say what, and where the rest is.
         Write-InstallLog @("$_", $_.ScriptStackTrace)
-        try { Stop-Install @("$_", "What it ran is in $Log.") } catch { }
+        try { Stop-Install @("$_", "What it ran is in $($Run.Log).") } catch { }
     }
+} finally {
+    $env:GIT_TERMINAL_PROMPT = $prompt
 }
 if ($failed -and $OwnProcess) { exit 1 }
+
+}

@@ -26,6 +26,7 @@ import pytest
 import config  # noqa: E402  (reads the two settings above)
 import export_public  # noqa: E402
 import fund_prices  # noqa: E402
+import updates  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
@@ -42,7 +43,7 @@ def use_accounts(monkeypatch, path: Path) -> None:
 
 
 @pytest.fixture(autouse=True)
-def test_accounts(monkeypatch, tmp_path):
+def test_accounts(monkeypatch, tmp_path, request):
     use_accounts(monkeypatch, HERE / "accounts.toml")
     # Never the main checkout's data folder either, which the personal-data check reads even from a
     # worktree: a made-up one that isn't there unless a test writes it.
@@ -53,6 +54,9 @@ def test_accounts(monkeypatch, tmp_path):
         raise OSError("no network in tests")
 
     monkeypatch.setattr(fund_prices, "fetch", no_answer)
+    # Nor does a page start fetch from git, as it does on main; test_updates.py checks made-up repositories.
+    if request.path.name != "test_updates.py":
+        monkeypatch.setattr(updates, "check", lambda root=None: None)
     # Every page start checks the inbox: a test's own, empty unless the test puts a file there.
     monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "inbox")
     # Never the data folder's database, rules, exports or budget, even for a test that forgets to

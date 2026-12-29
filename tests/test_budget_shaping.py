@@ -199,7 +199,7 @@ def test_the_year_picker_offers_this_year_next_year_and_any_year_an_adjustment_n
 
 def test_months_over_budget_are_found_across_the_years_with_the_pages_words(tmp_path):
     plan = plan_of(tmp_path, adjustment("Rent", list(range(1, 11)), "set = 9_000"))
-    surplus = budget.surplus_monthly(budget.line_items(plan))  # the usual month, still positive
+    surplus = budget.surplus_monthly(plan, budget.line_items(plan))  # the usual month, still positive
     over = budget.over_budget_months(plan, [2026, 2027])
     assert len(over) == 20 and [(year, month) for year, month, _ in over[:2]] == [(2026, 1), (2026, 2)]
     assert over[0][2] == round(7_500 - surplus, 2)
@@ -305,17 +305,22 @@ def test_class_rows_follow_the_files_classes_with_todays_labels_for_the_defaults
                                               "Surplus → taxable brokerage"]
 
 
-def test_the_surplus_total_is_read_from_the_lines_not_found_by_a_label(tmp_path):
+def test_the_surplus_is_the_surplus_lines_whatever_its_class_and_what_shares_it(tmp_path):
     lines = reclassed(BASE_LINES, {"Discretionary": "Surplusish"})
     plan = plan_of(tmp_path, class_tables("Necessary", "Surplusish", "Surplus"), lines=lines)
     frame = budget.line_items(plan)
-    assert budget.surplus_monthly(frame) == frame.set_index("item").loc["Unallocated", "monthly"]
+    assert budget.surplus_monthly(plan, frame) == frame.set_index("item").loc["Unallocated", "monthly"]
+    for number, classes in enumerate(({"Unallocated": "Discretionary"}, {"Roth IRA": "Surplus"})):
+        lines = [(g, i, classes.get(i, c), a) for g, i, c, a in BASE_LINES]
+        plan = plan_of(tmp_path, lines=lines, subfolder=f"moved{number}")
+        assert budget.surplus_monthly(plan, budget.line_items(plan)) == pytest.approx(
+            frame.set_index("item").loc["Unallocated", "monthly"])
 
 
 def test_your_saving_follows_the_saving_key_and_its_label_changes_with_it(tmp_path):
     plain = plan_of(tmp_path, subfolder="plain")
     lines = budget.line_items(plain)
-    surplus = budget.surplus_monthly(lines)
+    surplus = budget.surplus_monthly(plain, lines)
     default_label = "Your saving (401(k), HSA, Roth IRA and surplus)"
     counted_label = "Your saving (lines counted as saving, and surplus)"
     saving = budget.summary_by_class(plain, lines)[1].set_index("label")
@@ -330,7 +335,7 @@ def test_your_saving_follows_the_saving_key_and_its_label_changes_with_it(tmp_pa
     off = [(g, i, c, a + ("\nsaving = false" if i == "Roth IRA" else "")) for g, i, c, a in BASE_LINES]
     plan = plan_of(tmp_path, lines=off, subfolder="off")
     fewer = budget.summary_by_class(plan, budget.line_items(plan))[1].set_index("label")
-    assert fewer.loc[counted_label, "monthly"] == pytest.approx(10_000 / 12 + 250 + budget.surplus_monthly(budget.line_items(plan)))
+    assert fewer.loc[counted_label, "monthly"] == pytest.approx(10_000 / 12 + 250 + budget.surplus_monthly(plan, budget.line_items(plan)))
     assert budget.counts_as_saving({"group": "Food"}) is False
     assert budget.counts_as_saving({"group": "Food", "saving": True}) and budget.counts_as_saving({"group": "After-tax savings"})
 
@@ -491,8 +496,6 @@ def test_the_export_check_reads_each_adjustments_set_and_add(tmp_path, monkeypat
     path.write_text("[income]\nsalary = 90\n\n" + adjustment(GIFTS, [11], "set = 2_345") + "\n"
                     + adjustment("Travel", [6], "add = 1_999.5", year=2027) + "\n" + adjustment("Rent", [1], "percent = 1_500")
                     + "\n" + adjustment("Rent", [2], "add = 800"), encoding="utf-8")
-    monkeypatch.setattr(export_public.config, "BUDGET_PATH", path)
-    monkeypatch.setattr(export_public.config, "ACCOUNTS_PATH", tmp_path / "none.toml")
     monkeypatch.setattr(export_public, "PHONE", tmp_path / "phone.json")
     monkeypatch.setattr(export_public, "SAMPLE_ACCOUNTS", tmp_path / "none.toml")
     found = export_public.scan({"t.py": "x = 2_345\ny = 1,999.50\nz = 1_500\nw = 800\n"}, export_public.personal_terms())
@@ -539,6 +542,49 @@ def test_a_crlf_file_stays_crlf_when_a_table_is_added():
     assert "\n" not in out.replace("\r\n", "") and "[[adjustment]]" in out
 
 
+@pytest.mark.parametrize("text", ["[tax]\nrate = 1  # kept\n\n[income]\nsalary = 1\n", "[tax]\nrate = 1"])
+def test_a_crlf_file_stays_crlf_when_inputs_or_lines_are_written(text):
+    line = {"group": "G", "item": "A", "class": "Necessary", "monthly": 5}
+    for write in (lambda text: budget.with_inputs(text, {"tax": {"new": 2, "federal_brackets": [[0, 0.1], [9, 0.2]]},
+                                                         "other": {"x": 1}}),
+                  lambda text: budget.with_lines(text, [(None, line)]),
+                  lambda text: budget.with_lines(text, [])):
+        assert write(text.replace("\n", "\r\n") + "\r\n# end") == write(text + "\n# end").replace("\n", "\r\n")
+
+
+HEAD = "[[adjustment]]\n"
+
+
+@pytest.mark.parametrize("before, values, after", [
+    # the first key, and a comment under the header that belongs to the key below it
+    (HEAD + "# m\nmonths = [6]\nadd = 5\n", {"item": "A", "months": [6], "add": 5},
+     HEAD + 'item = "A"\n# m\nmonths = [6]\nadd = 5\n'),
+    # blank lines stay above the new key; a comment cut off by one is not the key's
+    (HEAD + 'item = "A"\n# far\n\n# near\nadd = 5\n', {"item": "A", "months": [6], "add": 5},
+     HEAD + 'item = "A"\n# far\n\nmonths = [6]\n# near\nadd = 5\n'),
+    # after a list over several lines, and before a text whose lines look like keys and comments
+    (HEAD + 'item = "A"\nmonths = [\n  1, # jan\n  2,\n]\nnote = """x\n# y\nadd = 1\n"""\n',
+     {"item": "A", "months": [1, 2], "add": 5, "note": "x\n# y\nadd = 1\n"},
+     HEAD + 'item = "A"\nmonths = [\n  1, # jan\n  2,\n]\nadd = 5\nnote = """x\n# y\nadd = 1\n"""\n'),
+    # unknown keys and a sub-table, whose own keys are not the table's
+    (HEAD + 'item="A" # i\nown.x = 1\nadd = 5\n\n[adjustment.extra]\nmonths = 1\n', {"item": "A", "months": [6], "add": 5},
+     HEAD + 'item="A" # i\nown.x = 1\nmonths = [6]\nadd = 5\n\n[adjustment.extra]\nmonths = 1\n'),
+    # two new keys, one removed and a later one changed, in one save
+    (HEAD + 'item = "A"\nmonths = [1]\n# why\nset = 5\nnote = "n"  # kept\n',
+     {"item": "A", "months": [1], "year": 2027, "add": 6, "note": "z"},
+     HEAD + 'item = "A"\nmonths = [1]\nyear = 2027\n# why\nadd = 6\nnote = "z"  # kept\n'),
+    # no line end after the last key
+    (HEAD + 'item = "A"\nadd = 5', {"item": "A", "months": [6], "add": 5}, HEAD + 'item = "A"\nmonths = [6]\nadd = 5'),
+])
+def test_a_new_key_changes_nothing_else_in_its_table(before, values, after):
+    assert budget.edit_table(before, "adjustment", budget.ADJUSTMENT_KEYS, values) == after
+    if after.endswith("\n"):
+        # a text over several lines reads back with the file's own line ends
+        values = {key: value.replace("\n", "\r\n") if isinstance(value, str) else value for key, value in values.items()}
+        crlf = budget.with_adjustments(before.replace("\n", "\r\n"), [(0, values)])
+        assert crlf == after.replace("\n", "\r\n")
+
+
 def test_removing_the_last_adjustment_above_a_trailing_comment_leaves_one_blank_line():
     text = "[income]\nsalary = 1\n\n# Holiday bump\n[[adjustment]]\nitem = \"A\"\nmonths = [1]\nset = 1\n\n# end note\n"
     out = budget.with_adjustments(text, [])
@@ -547,7 +593,7 @@ def test_removing_the_last_adjustment_above_a_trailing_comment_leaves_one_blank_
 
 def test_tax_parameters_are_marked_unused_while_no_line_takes_that_tax(tmp_path):
     plan = plan_of(tmp_path, lines=[line for line in BASE_LINES if line[1] != "Federal income tax"])
-    assert ("tax", "federal_standard_deduction") in budget.unused_inputs(plan)
+    assert {("tax", "federal_standard_deduction"), ("tax", "federal_brackets")} <= set(budget.unused_inputs(plan))
     assert ("tax", "medicare_rate") not in budget.unused_inputs(plan)
 
 
@@ -572,8 +618,8 @@ def test_a_surplus_line_in_a_savings_group_counts_once_in_your_saving(tmp_path):
     frame = budget.line_items(plain)
     items = frame.set_index("item")
     pay = budget.summary_by_class(plain, frame)[1].set_index("label")
-    expected = 10_000 / 12 + 250 + budget.surplus_monthly(frame)  # Roth IRA is in the surplus, once
-    assert items.loc["Roth IRA", "monthly"] > 0 and budget.surplus_monthly(frame) >= items.loc["Roth IRA", "monthly"]
+    assert items.loc["Roth IRA", "monthly"] > 0
+    expected = 10_000 / 12 + 250 + budget.surplus_monthly(plain, frame) + items.loc["Roth IRA", "monthly"]  # once
     assert pay.loc[label, "monthly"] == pytest.approx(expected)
     assert pay.loc[label, "annual"] == pytest.approx(expected * 12)
 
@@ -587,5 +633,5 @@ def test_a_surplus_line_in_a_savings_group_counts_once_in_a_year_with_adjustment
     pay = budget.summary_by_class(plan, frame)[1].set_index("label")
     expected_annual = 10_000 + 3_000 + float(items.loc["Unallocated", "annual"]) + float(items.loc["Roth IRA", "annual"])
     assert pay.loc[label, "annual"] == pytest.approx(expected_annual)
-    expected_monthly = 10_000 / 12 + 250 + budget.surplus_monthly(frame)
+    expected_monthly = 10_000 / 12 + 250 + budget.surplus_monthly(plan, frame) + items.loc["Roth IRA", "monthly"]
     assert pay.loc[label, "monthly"] == pytest.approx(expected_monthly)

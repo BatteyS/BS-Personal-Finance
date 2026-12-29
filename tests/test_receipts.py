@@ -61,6 +61,26 @@ def test_spread_is_exact_for_many_shapes():
             assert sum(receipts.spread(subtotals, total)) == total
 
 
+@pytest.mark.parametrize(("subtotals", "total", "expected"), [
+    ([10000, 1000, -1000], 10000, [10000, 1000, -1000]),  # a coupon, nothing left to share
+    ([10000, -9900], 500, [10400, -9900]),                # tax and shipping go on what was bought
+    ([10000, 5000, -3000], 13200, [10800, 5400, -3000]),
+    ([5000, -5000], 301, [151, 150]),                     # sums to nothing: evenly
+    ([-500, -200], 100, [50, 50]),
+])
+def test_spread_leaves_a_coupon_or_a_return_as_it_is(subtotals, total, expected):
+    assert receipts.spread(subtotals, total) == expected
+
+
+def test_spread_with_negative_subtotals_is_exact_over_a_range():
+    for subtotals in ([10000, 1000, -1000], [10000, -9900], [333, 333, 334, -7], [1, 1, 1, -2], [5, 0, -5], [-3, 2]):
+        for total in range(-300, 12000, 7):
+            result = receipts.spread(subtotals, total)
+            assert sum(result) == total
+            if sum(subtotals) > 0:
+                assert all(new == old for new, old in zip(result, subtotals) if old <= 0)
+
+
 # ---------------------------------------------------------------- Amazon
 
 def test_read_amazon_items_in_cents_with_hashed_tracking(tmp_path):
@@ -108,6 +128,11 @@ def test_missing_column_is_refused_without_product_names(tmp_path):
     assert "Total Owed" in str(error.value) and "SECRET" not in str(error.value)
 
 
+def test_an_empty_order_history_is_called_empty():
+    with pytest.raises(receipts.ReceiptError, match="x.csv: the file is empty"):
+        receipts.parse_amazon("", "x.csv")
+
+
 def test_bad_row_is_refused_without_the_product_name(tmp_path):
     path = tmp_path / "bad.csv"
     path.write_text(amazon_csv(line("1", "2026-10-01", "", "SECRET MEDICINE", "1", "abc", "5.00")), encoding="utf-8")
@@ -127,6 +152,16 @@ def test_zip_reads_only_order_history_members_in_memory(tmp_path):
     items = receipts.read_amazon(path)
     assert [item["order_id"] for item in items] == ["1"]
     assert sorted(p.name for p in tmp_path.iterdir()) == before  # nothing extracted
+
+
+def test_a_file_inside_the_zip_that_unpacks_too_large_is_refused(tmp_path, monkeypatch):
+    path = tmp_path / "data.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("Retail.OrderHistory.1/Retail.OrderHistory.1.csv", "Order ID,Order Date\n")
+    monkeypatch.setattr(receipts, "MAX_MEMBER_BYTES", 10)
+    monkeypatch.setattr(zipfile.ZipFile, "read", lambda *_: pytest.fail("it was unpacked before its size was checked"))
+    with pytest.raises(receipts.ReceiptError, match="too large"):
+        receipts.read_amazon(path)
 
 
 # The file as Amazon has made it since December 2026: other names, no tracking, the moment it was sent.
@@ -214,14 +249,6 @@ TWO_SHIPMENTS = [
     line("111-1", "2026-10-01", "2026-10-02", "Alpha", "1", "10.00", "10.80", track="TBA1"),
     line("111-1", "2026-10-01", "2026-10-04", "Beta", "1", "20.00", "21.60", track="TBA2"),
 ]
-
-
-def test_order_that_only_matches_as_a_whole():
-    groups = groups_of(*TWO_SHIPMENTS)
-    result = receipts.match_groups(groups, [cand("one", "2026-10-06", 3240)])
-    assert result.matched == {"amazon:111-1": "one"} and not result.unmatched
-    lines = receipts.group_lines(result.groups["amazon:111-1"])
-    assert sum(entry["cents"] for entry in lines) == 3240 and len(lines) == 2
 
 
 def test_unmatched_group_is_reported():
@@ -317,6 +344,25 @@ def test_read_layout_receipts_groups_the_order():
     assert receipts.match_groups([group], [cand("c", "2026-10-06", 900)]).matched == {group["key"]: "c"}
 
 
+def test_an_orders_own_row_gives_its_total_and_a_footer_is_passed_over():
+    layout = receipts.check_receipt_layout(LAYOUT_ENTRY, "x")
+    rows = [["Order No", "Order Date", "Item", "Qty", "Price", "Tax", "Order Total"],
+            ["A1", "10/5/2026", "", "", "", "1.00", "9.00"],
+            ["A1", "10/5/2026", "Pen", "1", "4.00", "", ""], ["A1", "10/5/2026", "Pad", "1", "4.00", "", ""],
+            ["Exported 10/5/2026"]]
+    (group,) = receipts.charge_groups(receipts.read_layout_receipts(rows, 0, layout), layout["name"])
+    assert group["total"] == 900 and len(group["items"]) == 2
+    with pytest.raises(receipts.ReceiptError, match="row 6: no order id or date"):
+        receipts.read_layout_receipts([*rows, ["Total", "", "", "", "9.00", "", ""]], 0, layout)
+
+
+@pytest.mark.parametrize("cell", ["12,50", "1.234,56", "($12,50)"])
+def test_a_decimal_comma_is_refused_not_read_as_a_hundred_times_the_money(cell):
+    with pytest.raises(receipts.ReceiptError, match="isn't an amount"):
+        receipts.to_cents(cell, "row 2", "the amount")
+    assert [receipts.to_cents(text, "", "") for text in ("1,234.5", "($1,234.50)", "-$3")] == [123450, -123450, -300]
+
+
 def test_layout_total_defaults_to_items_tax_shipping_and_negative_spending():
     entry = {**LAYOUT_ENTRY, "spending_is": "negative", "total": None}
     layout = receipts.check_receipt_layout(entry, "x")
@@ -359,6 +405,27 @@ def test_typed_file_round_trip_keeps_unreadable_amounts(tmp_path):
     assert receipts.read_typed(path)["r1"][2]["raw_amount"] == "ten bucks"
     with pytest.raises(receipts.ReceiptError):
         receipts.typed_receipt(back)
+
+
+def test_saving_a_typed_receipt_keeps_another_rows_quantity_as_typed(tmp_path):
+    path = tmp_path / "receipts.csv"
+    path.write_text("id,line,kind,name,quantity,amount,category,attachment\nr1,1,item,Apples,2.5,4.00,,\n", encoding="utf-8")
+    receipts.set_typed("r2", [{"kind": "item", "name": "Pen", "quantity": 3, "cents": 450}], path)
+    assert path.read_text(encoding="utf-8").splitlines()[1:] == ["r1,1,item,Apples,2.5,4.00,,", "r2,1,item,Pen,3,4.50,,"]
+    assert receipts.read_typed(path)["r1"][0]["quantity"] == 1  # what the page counts with
+
+
+def test_an_unclosed_quote_in_receipts_csv_is_refused():
+    text = 'id,line,kind,name,quantity,amount,category,attachment\na,1,item,"PEN,1,3.00,,\nb,1,item,PAD,1,5.00,,\n'
+    config.RECEIPTS_PATH.write_text(text, encoding="utf-8")
+    with pytest.raises(receipts.ReceiptError, match="^receipts.csv, row 2: a quote opened there is never closed"):
+        receipts.read_typed()
+
+
+def test_a_typed_line_knows_its_line_of_the_file_after_a_blank_one(tmp_path):
+    path = tmp_path / "receipts.csv"
+    path.write_text("id,line,kind,name,quantity,amount\n\n\nr1,1,item,Pen,1,4.00\n", encoding="utf-8")
+    assert receipts.read_typed(path)["r1"][0]["file_line"] == 4
 
 
 def test_typed_receipt_from_saved_lines_and_set_typed(tmp_path):

@@ -124,8 +124,7 @@ def test_no_tailscale_on_the_mac_is_nothing_to_take_down(monkeypatch, tmp_path):
 
 def test_a_failed_turn_off_is_said(monkeypatch, tmp_path):
     mac = Mac(monkeypatch, tmp_path, serve=serving())
-    monkeypatch.setattr(mac, "tailscale", lambda cli, *a: mac.serve if a[:2] == ("serve", "status") else {})
-    monkeypatch.setattr(phone_cleanup, "tailscale", mac.tailscale)
+    monkeypatch.setattr(phone_cleanup, "tailscale", lambda cli, *a: mac.serve if a[:2] == ("serve", "status") else {})
     said = mac.run()
     assert "still forwards" in said[0] and not mac.loaded
 
@@ -178,7 +177,6 @@ def test_a_proxy_to_another_apps_port_is_left_alone(monkeypatch, tmp_path):
         f"Tailscale forwards {HOST} to port 8443 on this Mac, not the old page's 8501, so it was left: "
         "if that is a Personal Finance page, turn it off with: tailscale serve --https=443 off",
         phone_cleanup.DONE_AGENT_ONLY]
-    assert not any("took down its Tailscale address" in line for line in said)
 
 
 def test_a_proxy_to_another_port_with_nothing_listening_is_turned_off(monkeypatch, tmp_path):

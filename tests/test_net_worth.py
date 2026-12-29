@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 import actions
+import categorize
 import config
 import db
 import load
@@ -109,6 +110,57 @@ def test_a_bofa_file_listed_newest_first_reads_the_same(tmp_path):
         ("2026-10-01", 5000.0), ("2026-10-02", 3765.0), ("2026-10-03", 6765.0), ("2026-10-04", 6760.0)]
 
 
+def bofa_day(*rows: str) -> str:
+    """A Bank of America export of 17 October alone, with these rows."""
+    return "\n".join(["Date,Description,Amount,Running Bal.",
+                      '10/17/2026,Beginning balance as of 10/17/2026,,"1,000.00"', *rows]) + "\n"
+
+
+NOON = ['10/17/2026,CORNER CAFE,-10.00,"990.00"']
+EVENING = [*NOON, '10/17/2026,GROCERY TOWN,-40.00,"950.00"']
+
+
+@pytest.mark.parametrize(("files", "expected"), [
+    ([EVENING, NOON], 950.0),  # downloaded at noon, imported last: its balance is the older one
+    ([EVENING, []], 950.0),  # downloaded before anything posted that day
+    ([NOON, EVENING], 950.0),
+    ([EVENING, NOON, EVENING], 950.0),
+    ([EVENING, ['10/17/2026,GROCERY TOWN #12,-40.00,"960.00"']], 960.0),  # a row not seen before: news
+])
+def test_an_older_bofa_file_never_puts_back_a_days_older_balance(tmp_path, files, expected):
+    db_path = tmp_path / "finance.db"
+    for number, rows in enumerate(files):
+        load.load_files([write(tmp_path, f"stmt{number}.csv", bofa_day(*rows))], db_path)
+    assert stored_readings(db_path) == [("bofa_checking", "2026-10-17", expected, "bofa")]
+
+
+def test_a_bofa_file_that_runs_past_a_day_settles_its_balance(tmp_path):
+    """That day was over when it was downloaded, though the bank has since reworded a row stored for it."""
+    db_path = tmp_path / "finance.db"
+    pending = ['10/17/2026,CORNER CAFE PENDING,-10.00,"990.00"']
+    later = [*EVENING, '10/18/2026,TEA HOUSE,-1.00,"949.00"']
+    for number, rows in enumerate((EVENING, pending, later)):
+        load.load_files([write(tmp_path, f"stmt{number}.csv", bofa_day(*rows))], db_path)
+    assert [reading[1:3] for reading in stored_readings(db_path)] == [("2026-10-17", 950.0), ("2026-10-18", 949.0)]
+
+
+def test_an_older_bofa_file_still_gives_a_day_without_a_reading_its_balance(tmp_path):
+    path = database(tmp_path, (row("a", "bofa_checking", "2026-10-17", -40.0),))
+    load.load_files([write(tmp_path, "stmt.csv", bofa_day())], path)
+    assert stored_readings(path) == [("bofa_checking", "2026-10-17", 1000.0, "bofa")]
+
+
+def test_a_complete_bofa_file_corrects_a_days_older_balance(tmp_path):
+    """A day an older file had already put back, before the loader looked: importing the newer file again mends it."""
+    db_path = tmp_path / "finance.db"
+    newer = write(tmp_path, "newer.csv", bofa_day(*EVENING))
+    load.load_files([newer], db_path)
+    with closing(db.connect(db_path)) as connection, connection:
+        connection.execute("UPDATE balances SET balance = 990.0")
+    load.load_files([newer], db_path)
+    assert [reading[2] for reading in stored_readings(db_path)] == [950.0]
+
+
 def test_a_positions_file_records_one_reading_per_account_as_of_the_day_in_its_name(tmp_path):
     db_path = tmp_path / "finance.db"
     path = write(tmp_path, "20261107-090000_Portfolio_Positions_Nov-02-2026.csv", positions())
@@ -204,13 +256,15 @@ def test_an_investment_reading_within_a_week_of_the_month_end_stands_for_it(tmp_
 @pytest.mark.parametrize(("category", "transfer_id", "amount", "october"), [
     ("transfer", "x", 400.0, 4600.0), ("retirement", None, 400.0, 4600.0), ("employer_match", None, 400.0, 4600.0),
     ("transfer", "x", -400.0, 5400.0),  # taken out since: added back
+    ("income", None, 400.0, 4600.0), ("health", None, -400.0, 5400.0),  # pay into the account, a bill paid from it
+    ("uncategorized", None, 400.0, 5000.0),  # not known to be money in: stays in
 ])
 def test_money_that_came_after_the_month_end_is_taken_off_the_reading(tmp_path, category, transfer_id, amount, october):
     path = database(tmp_path, rows=(row("a", "fidelity_brokerage", "2026-11-02", amount, category, transfer_id),
                                     row("b", "fidelity_brokerage", "2026-10-31", 70.0)),  # October's own: stays in
                     readings=(("fidelity_brokerage", "2026-11-02", 5000.0),))
     brokerage = account_row(queries.net_worth(TODAY, path), "fidelity_brokerage")
-    assert (brokerage["balance"], brokerage["exact"], brokerage["adjusted"]) == (october, True, True)
+    assert (brokerage["balance"], brokerage["exact"], brokerage["adjusted"]) == (october, True, october != 5000.0)
     assert queries.as_of_label("brokerage", brokerage["as_of"], True, "2026-10", adjusted=True) == "Nov 2, from transactions"
 
 
@@ -233,6 +287,121 @@ def test_money_moved_early_in_the_next_month_counts_once(tmp_path):
     brokerage = account_row(november, "fidelity_brokerage")
     assert (brokerage["change"], brokerage["money_in"], brokerage["growth"]) == (1900.0, 1850.0, 50.0)
     assert (november["change"], november["market"], november["you"]) == (50.0, 50.0, 0.0)
+
+
+def test_money_moved_between_a_reading_and_the_month_end_is_added_to_it(tmp_path):
+    """Read on the 26th, 1,850 moved from the bank on the 28th: it is in the brokerage at the month
+    end, not gone, and the market did nothing."""
+    path = database(tmp_path, rows=(
+        row("t1", "bofa_checking", "2026-10-28", -1850.0, "transfer", "t2"),
+        row("t2", "fidelity_brokerage", "2026-10-28", 1850.0, "transfer", "t1"),
+        row("t0", "fidelity_brokerage", "2026-10-26", 70.0),  # the reading's own day: in it already
+    ), readings=(("bofa_checking", "2026-09-30", 3000.0), ("fidelity_brokerage", "2026-09-30", 3930.0),
+                 ("fidelity_brokerage", "2026-10-26", 4000.0)))
+    worth = queries.net_worth(TODAY, path)
+    assert worth["total"]["2026-10"] == 1150.0 + 5850.0
+    brokerage = account_row(worth, "fidelity_brokerage")
+    assert (brokerage["balance"], brokerage["exact"], brokerage["adjusted"]) == (5850.0, True, True)
+    assert (brokerage["growth"], worth["market"]) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("start", [None, date(2026, 10, 5)])  # with a start day, the reading is from before it
+def test_a_carried_reading_leaves_out_the_money_taken_out_since(tmp_path, monkeypatch, start):
+    monkeypatch.setattr(config, "NET_WORTH_START", start)
+    path = database(tmp_path, rows=(
+        row("t1", "fidelity_brokerage", "2026-10-10", -4000.0, "transfer", "t2"),
+        row("t2", "bofa_checking", "2026-10-10", 4000.0, "transfer", "t1"),
+    ), readings=(("fidelity_brokerage", "2026-09-30", 4000.0), ("bofa_checking", "2026-09-30", 3000.0)))
+    worth = queries.net_worth(TODAY, path)
+    assert worth["total"]["2026-10"] == 7000.0
+    brokerage = account_row(worth, "fidelity_brokerage")
+    assert (brokerage["balance"], brokerage["exact"], brokerage["adjusted"]) == (0.0, False, True)
+    assert queries.as_of_label("brokerage", brokerage["as_of"], False, "2026-10", adjusted=True) == "Sep 30, carried"
+
+
+def test_todays_point_has_the_money_moved_since_the_last_download(tmp_path):
+    path = database(tmp_path, rows=(row("a", "fidelity_brokerage", "2026-11-20", 500.0),),
+                    readings=(("fidelity_brokerage", "2026-11-15", 5000.0),))
+    assert account_row(queries.net_worth(date(2026, 11, 20), path), "fidelity_brokerage")["balance"] == 5500.0
+
+
+def test_buying_inside_a_fidelity_cash_account_is_not_spending(tmp_path):
+    """Its reading is the sum of all it holds, so a T-bill bought and matured, or a dividend
+    reinvested, changes what is held and not how much. Income, fees and spending still do."""
+    path = database(tmp_path, rows=(
+        row("buy", "fidelity_cash", "2026-08-10", -10000.0, "investment", None, "YOU BOUGHT UNITED STATES TREAS BILLS"),
+        row("div", "fidelity_cash", "2026-08-31", 60.0, "investment", None, "DIVIDEND RECEIVED ACME MONEY MARKET"),
+        row("rei", "fidelity_cash", "2026-08-31", -60.0, "investment", None, "REINVESTMENT ACME DIVIDEND MONEY MARKET"),
+        row("fee", "fidelity_cash", "2026-09-05", -5.0, "investment", None, "WIRE FEE"),
+        row("due", "fidelity_cash", "2026-09-10", 10000.0, "investment", None, "REDEMPTION PAYOUT UNITED STATES TREAS BILLS"),
+        row("eat", "fidelity_cash", "2026-10-10", -100.0, "dining", None, "CAFE"),
+    ), readings=(("fidelity_cash", "2026-07-31", 30000.0),))
+    assert queries.net_worth(TODAY, path)["total"].to_dict() == {
+        "2026-07": 30000.0, "2026-08": 30060.0, "2026-09": 30055.0, "2026-10": 29955.0}
+    assert categorize.investment_category("REDEMPTION PAYOUT UNITED STATES TREAS BILLS", None) == "investment"
+    # worked back from a later reading just the same
+    later = database(tmp_path / "later", rows=(
+        row("buy", "fidelity_cash", "2026-11-01", -10000.0, "investment", None, "YOU BOUGHT UNITED STATES TREAS BILLS"),),
+                     readings=(("fidelity_cash", "2026-11-02", 30000.0),))
+    assert queries.net_worth(TODAY, later)["total"]["2026-10"] == 30000.0
+
+
+def test_money_sent_to_an_outside_broker_leaves_a_fidelity_cash_account(tmp_path):
+    """A rule of the user's own can file it as investment; it bought nothing in this account."""
+    path = database(tmp_path, rows=(
+        row("out", "fidelity_cash", "2026-10-10", -2000.0, "investment", None, "DIRECT DEBIT OTHER BROKER SECURITIES"),
+    ), readings=(("fidelity_cash", "2026-09-30", 10000.0),))
+    assert queries.net_worth(TODAY, path)["total"]["2026-10"] == 8000.0
+
+
+@pytest.mark.parametrize("reading", [("2026-09-20", 50000.0), ("2026-10-09", 0.0)])  # it grew since, or a 0 typed early
+def test_an_emptied_investment_account_never_holds_less_than_nothing(tmp_path, reading):
+    path = database(tmp_path, rows=(
+        row("t1", "fidelity_brokerage", "2026-10-10", -51200.0, "transfer", "t2"),
+        row("t2", "fidelity_roth", "2026-10-10", 51200.0, "transfer", "t1"),
+    ), readings=(("fidelity_brokerage", *reading), ("fidelity_roth", "2026-10-31", 52300.0)))
+    worth = queries.net_worth(TODAY, path)
+    assert worth["total"]["2026-10"] == 52300.0
+    assert account_row(worth, "fidelity_brokerage")["balance"] == 0.0
+
+
+def test_an_account_funded_after_the_month_end_was_never_below_zero_before(tmp_path):
+    """1,000 went in on 2 Nov and was 960 on the first reading: the 40 is November's loss, not a debt in October."""
+    path = database(tmp_path, rows=(
+        row("div", "fidelity_roth", "2026-08-03", 5.0, "investment", None, "DIVIDEND RECEIVED"),  # the history reaches back
+        row("t1", "bofa_checking", "2026-11-02", -1000.0, "transfer", "t2"),
+        row("t2", "fidelity_brokerage", "2026-11-02", 1000.0, "transfer", "t1"),
+    ), readings=(("bofa_checking", "2026-10-31", 3000.0), ("fidelity_brokerage", "2026-11-05", 960.0),
+                 ("fidelity_brokerage", "2026-11-30", 960.0)))
+    worth = queries.net_worth(date(2026, 12, 5), path)
+    assert worth["by_account"]["fidelity_brokerage"].tolist() == [0.0, 0.0, 0.0, 960.0]  # August and September estimated
+    assert worth["total"]["2026-10"] == 3000.0
+    assert account_row(worth, "fidelity_brokerage")["growth"] == -40.0
+
+
+def test_a_banks_running_balance_counts_every_row(tmp_path):
+    path = database(tmp_path, rows=(row("a", "bofa_checking", "2026-10-29", -500.0, "investment", None, "YOU BOUGHT"),),
+                    readings=(("bofa_checking", "2026-10-28", 1000.0),))
+    assert account_row(queries.net_worth(TODAY, path), "bofa_checking")["balance"] == 500.0
+
+
+def test_net_worth_says_how_much_is_counted_for_the_first_time(tmp_path):
+    first = (("bofa_checking", "2026-09-30", 1000.0),)
+    path = database(tmp_path, readings=(*first, ("fidelity_roth", "2026-10-31", 7000.0), ("amex", "2026-10-31", -300.25)))
+    worth = queries.net_worth(TODAY, path)
+    assert (worth["change"], worth["first_counted"]) == (6699.75, 6699.75)
+    assert queries.net_worth(date(2026, 10, 7), path)["first_counted"] is None  # no month before
+    assert queries.net_worth(TODAY, database(tmp_path / "same", readings=first))["first_counted"] is None
+    assert queries.net_worth(TODAY, database(tmp_path / "empty"))["first_counted"] is None
+
+
+def test_net_worth_names_the_accounts_with_transactions_and_no_balance(tmp_path):
+    rows = (row("a", "amex", "2026-10-10", -80.0, "groceries", None), row("b", "bofa_checking", "2026-10-11", 5.0))
+    path = database(tmp_path, rows=rows, readings=(("bofa_checking", "2026-10-31", 1000.0),))
+    assert queries.net_worth(TODAY, path)["without_balance"] == ["amex"]
+    assert queries.net_worth(TODAY, database(tmp_path / "none", rows=rows))["without_balance"] == ["bofa_checking", "amex"]
+    owed = database(tmp_path / "owed", rows=rows, readings=(("bofa_checking", "2026-10-31", 1000.0), ("amex", "2026-10-31", -80.0)))
+    assert queries.net_worth(TODAY, owed)["without_balance"] == []
 
 
 def test_an_older_investment_reading_is_carried_forward_and_marked(tmp_path):
@@ -260,12 +429,52 @@ def test_growth_is_the_change_the_money_put_in_does_not_explain(tmp_path):
     assert (worth["change"], worth["market"], worth["you"]) == (400.0, 400.0, 0.0)  # the move itself nets to nothing
 
 
+@pytest.mark.parametrize(("key", "category", "amount", "money_in"), [
+    ("fidelity_hsa", "health", -500.0, -500.0), ("fidelity_hsa", "health", 120.0, 120.0),  # a bill, a refund
+    ("fidelity_brokerage", "income", 3000.0, 3000.0),
+    ("fidelity_brokerage", "uncategorized", 3000.0, 0.0),  # not known to be money in: the market's until it is
+])
+def test_bills_and_pay_in_an_investment_account_are_not_the_markets(tmp_path, key, category, amount, money_in):
+    path = database(tmp_path, rows=(row("a", key, "2026-10-10", amount, category, None),),
+                    readings=((key, "2026-09-30", 4000.0), (key, "2026-10-31", 4000.0 + amount + 70)))
+    worth = queries.net_worth(TODAY, path)
+    account = account_row(worth, key)
+    assert (account["money_in"], account["growth"]) == (money_in, amount + 70 - money_in)
+    assert (worth["market"], worth["you"]) == (amount + 70 - money_in, money_in)
+
+
+@pytest.mark.parametrize(("row_category", "second", "money_in"), [
+    ("uncategorized", "shopping", -500.0), ("health", "shopping", -500.0), ("health", "uncategorized", -300.0)])
+def test_an_itemized_bill_counts_by_its_lines(tmp_path, row_category, second, money_in):
+    """As in the cash flow, whatever category the row itself has: in the month, and in a reading from after it."""
+    for day, readings in (("2026-10-10", (("2026-09-30", 4000.0), ("2026-10-31", 3500.0))), ("2026-11-02", (("2026-11-03", 3500.0),))):
+        path = database(tmp_path / day, rows=(row("a", "fidelity_hsa", day, -500.0, row_category, None),),
+                        readings=tuple(("fidelity_hsa", *reading) for reading in readings))
+        with closing(db.connect(path)) as connection, connection:
+            connection.executemany("INSERT INTO splits (id, line, category, parent, amount, memo) VALUES ('a', ?, ?, ?, ?, '')",
+                                   [(1, "health", "health", -300.0), (2, second, second, -200.0)])
+        account = account_row(queries.net_worth(TODAY, path), "fidelity_hsa")
+        if day < "2026-11":
+            assert (account["money_in"], account["growth"]) == (money_in, -500.0 - money_in)
+            assert queries.in_investment_accounts("2026-10", "2026-10", path) == money_in
+        else:
+            assert account["balance"] == 3500.0 - money_in
+
+
 def test_growth_needs_a_real_reading_at_both_month_ends(tmp_path):
     path = database(tmp_path, readings=(("fidelity_brokerage", "2026-09-15", 4000.0), ("fidelity_brokerage", "2026-10-31", 5000.0)))
     worth = queries.net_worth(TODAY, path)
     brokerage = account_row(worth, "fidelity_brokerage")
     assert brokerage["change"] == 1000.0 and brokerage["growth"] is None  # September's reading was carried
     assert (worth["change"], worth["market"], worth["you"]) == (1000.0, None, None)
+
+
+def test_growth_needs_two_different_readings(tmp_path):
+    path = database(tmp_path, readings=(("fidelity_brokerage", "2026-11-02", 5000.0), ("bofa_checking", "2026-10-31", 1000.0),
+                                        ("bofa_checking", "2026-11-08", 1200.0)))
+    worth = queries.net_worth(date(2026, 11, 8), path)  # 2 Nov stands for October's end and for today
+    assert (worth["today"], worth["change"]) == (date(2026, 11, 8), 200.0)
+    assert (account_row(worth, "fidelity_brokerage")["growth"], worth["market"], worth["you"]) == (None, None, None)
 
 
 def test_the_split_needs_growth_for_every_investment_account_with_a_balance(tmp_path):
@@ -403,6 +612,7 @@ def test_the_tab_marks_estimates_in_the_chart_and_the_table(tmp_path, monkeypatc
     worth = page.tabs[1]
     chart = next(element for element in worth.get("plotly_chart"))
     assert '"Estimated"' in chart.proto.spec and "circle-open" in chart.proto.spec and '"Today"' in chart.proto.spec
+    assert '"margin":{"l":0,"r":0' in chart.proto.spec.replace(" ", "")  # no room kept free beside the lines' names
     assert worth.table[0].value.set_index("Account").loc["Individual", "As of"] == "Nov 20"  # today's, from the reading
 
 
@@ -517,3 +727,77 @@ def test_the_tab_says_today_for_todays_point(tmp_path, monkeypatch):
     assert worth.metric[0].label == "Net worth, today, Nov 28" and worth.metric[0].value == "$5,200"
     assert "Accounts, today, Nov 28" in [heading.value for heading in worth.subheader]
     assert worth.table[0].value.set_index("Account").loc["Individual", "As of"] == "Nov 28"
+
+
+def balance_page(tmp_path, monkeypatch):
+    """The page with made-up accounts of its own to add to, and no balance yet."""
+    from streamlit.testing.v1 import AppTest
+
+    here = Path(__file__).resolve().parent
+    accounts = tmp_path / "accounts.toml"
+    accounts.write_bytes((here / "accounts.toml").read_bytes())
+    for name, path in {"ACCOUNTS_PATH": accounts, "ACCOUNTS_SOURCE": accounts, "DB_PATH": tmp_path / "finance.db",
+                       "BUDGET_PATH": tmp_path / "budget.toml", "RULES_PATH": tmp_path / "rules.csv"}.items():
+        monkeypatch.setattr(config, name, path)
+    return AppTest.from_file(str(here.parent / "dashboard.py"), default_timeout=60).run()
+
+
+def test_a_saved_balance_is_confirmed_and_not_offered_for_the_next_account(tmp_path, monkeypatch):
+    page = balance_page(tmp_path, monkeypatch)
+    today = date.today()
+    page.selectbox(key="balance_account").set_value("amex").run()
+    page.number_input(key="balance_amount").set_value(250.0)
+    page.button(key="balance_save").click().run()
+    assert not page.exception
+    assert [toast.value for toast in page.toast] == [queries.plain_markdown(
+        f"Saved: Amex, $250.00 owed, as of {today:%b} {today.day}, {today.year}.")]
+    assert page.number_input(key="balance_amount").value is None and page.selectbox(key="balance_account").value == "amex"
+    page.selectbox(key="balance_account").set_value("fidelity_cash").run()
+    assert page.number_input(key="balance_amount").value is None and not page.toast
+    page.button(key="balance_save").click().run()  # an empty box is not a balance of 0
+    assert "Type the balance first." in [error.value for error in page.error]
+    page.number_input(key="balance_amount").set_value(0.0)  # a typed 0 is
+    page.button(key="balance_save").click().run()
+    assert stored_readings(tmp_path / "finance.db") == [("amex", today.isoformat(), -250.0, "page"),
+                                                        ("fidelity_cash", today.isoformat(), 0.0, "page")]
+
+
+def test_a_second_save_after_a_new_account_does_not_add_it_again(tmp_path, monkeypatch):
+    page = balance_page(tmp_path, monkeypatch)
+    before = set(config.ACCOUNTS)
+    page.selectbox(key="balance_account").set_value("new").run()
+    page.text_input(key="balance_name").set_value("Student loan")
+    page.text_input(key="balance_institution").set_value("nelnet")
+    page.radio(key="balance_kind").set_value("loan").run()
+    page.number_input(key="balance_amount").set_value(10_000.0)
+    page.button(key="balance_save").click().run()
+    assert not page.exception and page.selectbox(key="balance_account").value == "student_loan"
+    page.number_input(key="balance_amount").set_value(9_000.0)  # the amount corrected
+    page.button(key="balance_save").click().run()
+    assert not page.exception and set(config.ACCOUNTS) - before == {"student_loan"}
+    assert stored_readings(tmp_path / "finance.db") == [("student_loan", date.today().isoformat(), -9_000.0, "page")]
+
+
+@pytest.mark.parametrize("then", ["new", "amex"])
+def test_an_account_added_before_its_balance_failed_is_picked_not_added_again(tmp_path, monkeypatch, then):
+    """Saved again as it stands, it is that account's; for another account picked since, it is that one's."""
+    page = balance_page(tmp_path, monkeypatch)
+    before, record = set(config.ACCOUNTS), actions.record_balance
+
+    def refuse(*_):
+        raise config.AccountsError("no room")
+
+    monkeypatch.setattr(actions, "record_balance", refuse)
+    page.selectbox(key="balance_account").set_value("new").run()
+    page.text_input(key="balance_name").set_value("Car")
+    page.text_input(key="balance_institution").set_value("ally").run()
+    page.number_input(key="balance_amount").set_value(700.0)
+    page.button(key="balance_save").click().run()
+    assert "no room" in [error.value for error in page.error]
+    monkeypatch.setattr(actions, "record_balance", record)
+    if then != "new":
+        page.selectbox(key="balance_account").set_value(then).run()
+        assert page.selectbox(key="balance_account").value == then
+    page.button(key="balance_save").click().run()
+    assert not page.exception and set(config.ACCOUNTS) - before == {"car"}
+    assert [reading[0] for reading in stored_readings(tmp_path / "finance.db")] == ["car" if then == "new" else then]

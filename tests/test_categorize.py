@@ -71,6 +71,50 @@ def test_hints_keep_a_purchase_and_a_refund_apart(tmp_path):
     assert results(connection) == {"r0": ("uncategorized", None), "r1": ("uncategorized", None)}
 
 
+@pytest.mark.parametrize("purchase", ["DEBIT CARD PURCHASE ACME RENT (Cash)", "DIRECT DEBIT ACME RENT (Cash)"])
+@pytest.mark.parametrize("accounts", ["accounts.example.toml", "tests/accounts.toml"])  # hinted pairs first, and last
+def test_a_purchase_from_fidelity_cash_never_pairs_with_an_equal_deposit(tmp_path, monkeypatch, accounts, purchase):
+    settings = config.read_accounts(categorize.RULES_EXAMPLE.parent / accounts)
+    monkeypatch.setattr(config, "ACCOUNTS", settings["accounts"])
+    monkeypatch.setattr(config, "TRANSFER_PAIRS", settings["transfer_pairs"])
+    connection = database(
+        tmp_path,
+        ("fidelity_cash", "2026-10-01", -500.0, purchase),
+        ("bofa_checking", "2026-10-02", -500.0, "FID BKG SVC LLC DES:MONEYLINE"),
+        ("fidelity_brokerage", "2026-10-03", 500.0, "Electronic Funds Transfer Received (Cash)"),
+    )
+    categorize.categorize(connection, rules_from(tmp_path, "RENT,housing,contains\n"))
+    assert results(connection) == {"r0": ("housing", None), "r1": ("transfer", "r2"), "r2": ("transfer", "r1")}
+
+
+@pytest.mark.parametrize("accounts", ["accounts.example.toml", "tests/accounts.toml"])
+def test_money_passing_through_fidelity_cash_pairs_on_both_sides(tmp_path, monkeypatch, accounts):
+    settings = config.read_accounts(categorize.RULES_EXAMPLE.parent / accounts)
+    monkeypatch.setattr(config, "ACCOUNTS", settings["accounts"])
+    monkeypatch.setattr(config, "TRANSFER_PAIRS", settings["transfer_pairs"])
+    connection = database(
+        tmp_path,
+        ("bofa_checking", "2026-10-01", -500.0, "FID BKG SVC LLC DES:MONEYLINE"),
+        ("fidelity_cash", "2026-10-02", 500.0, "Electronic Funds Transfer Received (Cash)"),
+        ("fidelity_cash", "2026-10-03", -500.0, "TRANSFERRED TO VS X1-1 (Cash)"),
+        ("fidelity_brokerage", "2026-10-03", 500.0, "TRANSFERRED FROM VS X1-2 (Cash)"),
+    )
+    categorize.categorize(connection, NO_RULES)
+    assert results(connection) == {"r0": ("transfer", "r1"), "r1": ("transfer", "r0"),
+                                   "r2": ("transfer", "r3"), "r3": ("transfer", "r2")}
+
+
+def test_a_card_paid_by_direct_debit_from_fidelity_cash_pairs_without_a_hint(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "TRANSFER_PAIRS", [{"accounts": ("fidelity_cash", "amex"), "hints": {}}])
+    connection = database(
+        tmp_path,
+        ("fidelity_cash", "2026-10-01", -80.0, "DIRECT DEBIT AMERICAN EXPRESS ACH PMT (Cash)"),
+        ("amex", "2026-10-02", 80.0, "ONLINE PAYMENT - THANK YOU"),
+    )
+    categorize.categorize(connection, NO_RULES)
+    assert results(connection) == {"r0": ("transfer", "r1"), "r1": ("transfer", "r0")}
+
+
 def test_a_lone_leg_falls_through_to_the_rules(tmp_path):
     connection = database(tmp_path, ("bofa_checking", "2026-10-19", -1104.0, "AMERICAN EXPRESS DES:ACH PMT"))
     categorize.categorize(connection, rules_from(tmp_path, "AMERICAN EXPRESS,shopping,contains\n"))
@@ -136,6 +180,27 @@ def test_coffee_on_the_hsa_card_is_not_a_fee(tmp_path):
     assert [category for category, _ in results(connection).values()] == ["dining", "uncategorized", "investment"]
 
 
+def test_a_debit_card_purchase_goes_to_the_rules_whatever_its_merchant_is_called(tmp_path):
+    connection = database(
+        tmp_path,
+        ("fidelity_cash", "2026-10-15", -30.0, "DEBIT CARD PURCHASE CITY PARKING FEE (Cash)"),
+        ("fidelity_hsa", "2026-10-16", -40.0, "DEBIT CARD PURCHASE MATCH PHARMACY (Cash)"),
+        ("fidelity_cash", "2026-10-17", -5.0, "DEBIT CARD FEE (Cash)"),  # Fidelity's own
+    )
+    categorize.categorize(connection, rules_from(tmp_path, "PARKING,transit,contains\nPHARMACY,health,contains\n"))
+    assert [category for category, _ in results(connection).values()] == ["transit", "health", "investment"]
+
+
+def test_a_bill_by_direct_debit_goes_to_the_rules_except_on_an_account_with_a_cap(tmp_path):
+    connection = database(
+        tmp_path,
+        ("fidelity_cash", "2026-10-15", -300.0, "DIRECT DEBIT ACME HOA FEES (Cash)"),
+        ("fidelity_401k", "2026-10-16", 400.0, "DIRECT DEBIT CONTRIBUTION"),
+    )
+    categorize.categorize(connection, rules_from(tmp_path, "HOA,housing,contains\n"))
+    assert [category for category, _ in results(connection).values()] == ["housing", "retirement"]
+
+
 def test_money_market_rows_in_a_fidelity_cash_account_are_investment(tmp_path):
     connection = database(
         tmp_path,
@@ -172,6 +237,40 @@ def test_rules_apply_top_to_bottom_and_regex_works(tmp_path):
 def test_bad_rules_are_rejected_with_their_line(tmp_path, line, message):
     with pytest.raises(categorize.RulesError, match=message):
         rules_from(tmp_path, line)
+
+
+def test_problems_name_the_line_of_the_file_after_a_blank_one(tmp_path):
+    with pytest.raises(categorize.RulesError, match="line 5: 'snacks' isn't a category"):
+        rules_from(tmp_path, "METRA,transit,contains\n\n\nCOSTCO,snacks,contains\n")
+    config.SPLITS_PATH.write_text("id,line,category,amount,memo\n\n\nr0,1,snacks,-5.00,\n", encoding="utf-8")
+    assert categorize.read_splits()["r0"][0]["file_line"] == 4
+
+
+@pytest.mark.parametrize("cell", ["nan", "inf", "1e999"])
+@pytest.mark.parametrize("name", ["min", "max"])
+def test_a_min_or_max_that_is_no_finite_amount_is_refused(name, cell):
+    config.RULES_PATH.write_text(f"pattern,category,match,{name}\nCOSTCO,gas,contains,{cell}\n", encoding="utf-8")
+    with pytest.raises(categorize.RulesError, match=f"line 2: {name} must be an amount in dollars, not '{cell}'"):
+        categorize.read_rules(config.RULES_PATH)
+
+
+@pytest.mark.parametrize("header", ["Account", " max"])
+def test_a_condition_column_written_another_way_is_refused_not_ignored(header):
+    config.RULES_PATH.write_text(f"pattern,category,match,{header}\nCOSTCO,gas,contains,1\n", encoding="utf-8")
+    with pytest.raises(categorize.RulesError, match=f"the first line has '{header}'; write it {header.strip().lower()},"):
+        categorize.read_rules(config.RULES_PATH)
+
+
+def test_a_quote_never_closed_in_splits_is_named_and_stops_a_save(tmp_path):
+    connection = database(tmp_path, ("amex", "2026-10-04", -3.0, "CAFE"), ("amex", "2026-10-05", -5.0, "TRAIN"))
+    text = 'id,line,category,amount,memo\nr0,1,dining,-3.00,"beans\nr1,1,travel,-5.00,\n'
+    config.SPLITS_PATH.write_text(text, encoding="utf-8")
+    [problem] = categorize.split_problems(connection)
+    assert problem["reason"] == ("splits.csv, row 2: a quote opened there is never closed, "
+                                 "so the rows after it can't be read")
+    with pytest.raises(categorize.SplitsError, match="never closed"):
+        actions.save_split("r1", [{"category": "travel", "amount": -5.0, "memo": ""}])
+    assert config.SPLITS_PATH.read_text(encoding="utf-8") == text
 
 
 def test_rules_and_splits_in_windows_encoding_are_refused_by_name():
@@ -255,12 +354,32 @@ def test_the_report_groups_uncategorized_rows_largest_first(tmp_path):
         (["TST* POTBELLY - 0123 CHICAGO IL"], "TST* POTBELLY"),
         (["SQ *BLUE CAFE  Chicago", "SQ *BLUE CAFE EVANSTON"], "SQ *BLUE CAFE"),
         (["00036 METRA MOBILE", "00041 METRA MOBILE"], "MOBILE"),  # no leading word in common
+        # Never a payment app's prefix alone: it would take every purchase paid that way.
+        (["APLPAY 7-ELEVEN 00036 CHICAGO IL"], "APLPAY 7-ELEVEN"),
+        (["TST* 1234 CAFE"], "TST* 1234 CAFE"),
+        (["SQ *76 10012345 CHICAGO IL"], "SQ *76"),
+        (["PAYPAL *4U STORE 0123"], "PAYPAL *4U STORE"),
+        (["TST* 1234 CAFE", "TST* 1235 CAFE"], "CAFE"),
+        (["TST* 1234 BLUE CAFE CHICAGO IL", "TST* 1235 BLUE CAFE CHICAGO IL"], "BLUE CAFE CHICAGO IL"),
+        (["0036 PAYPAL ZED", "0041 PAYPAL ZED"], "ZED"),
+        # Nor Fidelity's words for every debit card purchase.
+        (["DEBIT CARD PURCHASE 7-ELEVEN 00036 CHICAGO IL"], "7-ELEVEN"),
+        (["DEBIT CARD PURCHASE BLUE CAFE 12", "DEBIT CARD PURCHASE BLUE CAFE 13"], "BLUE CAFE"),
+        (["DEBIT CARD PURCHASE"], "DEBIT CARD PURCHASE"),
+        (["CHECKCARD 1004 TRADER JOE S #0123 CHICAGO IL"], "TRADER JOE S"),
+        (["CHECKCARD 1004 BLUE CAFE 12", "CHECKCARD 1009 BLUE CAFE 13"], "BLUE CAFE"),
     ],
 )
 def test_the_suggested_pattern_matches_every_row_it_came_from(descriptions, pattern):
     suggestion = categorize.suggested_pattern(descriptions)
     assert suggestion == pattern
     assert all(suggestion in load.normalize(description) for description in descriptions)
+
+
+def test_a_rule_on_the_banks_card_word_is_not_offered_for_another_merchant():
+    group = {"merchant": categorize.merchant_key("CHECKCARD 1009 BLUE CAFE IL")}
+    rules = [{"pattern": "CHECKCARD", "category": "groceries", "match": "contains"}]
+    assert categorize.suggest_category(group, rules, {}, {"groceries"}) == ("", "")
 
 
 def test_the_suggested_pattern_is_text_from_a_description_when_digits_sit_inside_the_words():
@@ -273,6 +392,25 @@ def test_the_rules_file_starts_from_the_example(tmp_path):
     path = categorize.ensure_rules_file(tmp_path / "data" / "rules.csv")
     assert path.read_text(encoding="utf-8") == categorize.RULES_EXAMPLE.read_text(encoding="utf-8")
     assert [rule["category"] for rule in categorize.read_rules(path)][:2] == ["groceries", "groceries"]
+
+
+@pytest.mark.parametrize(("description", "category"), [
+    ("RENT PAYMENT", "housing"),
+    ("ACME RENT", "housing"),
+    ("Acme Rent #12", "housing"),
+    ("CHARITABLE CONTRIBUTION", "uncategorized"),  # a gift, not retirement saving
+    ("PARENT TEACHER SHOP", "uncategorized"),
+    ("CAR RENTAL", "uncategorized"),
+])
+def test_the_examples_rent_rule_matches_the_word_only(description, category):
+    assert categorize.rule_category(description, categorize.read_rules(categorize.RULES_EXAMPLE)) == category
+
+
+def test_a_contribution_to_a_capped_account_needs_no_example_rule(tmp_path):
+    connection = database(tmp_path, ("fidelity_roth", "2026-10-15", 625.0, "CONTRIBUTION CURRENT YEAR (Cash)"),
+                          ("bofa_checking", "2026-10-16", -50.0, "FOOD PANTRY CONTRIBUTION"))
+    categorize.categorize(connection, categorize.read_rules(categorize.RULES_EXAMPLE))
+    assert [category for category, _ in results(connection).values()] == ["retirement", "uncategorized"]
 
 
 def test_going_out_is_a_spending_category_rules_can_use(tmp_path):

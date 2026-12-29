@@ -32,7 +32,7 @@ import config
 import formats
 from categorize import RulesError, merchant_key, read_rules, read_text, rule_matches
 from formats import FormatsError, header_key
-from load import normalize, parse_date
+from load import THOUSANDS, LoadError, csv_rows, normalize, parse_date
 
 RECEIPT_WINDOW_DAYS = config.RECEIPT_WINDOW_DAYS
 AMAZON_SOURCE = "amazon"
@@ -73,14 +73,16 @@ class ReceiptError(Exception):
 def to_cents(text: str | None, where: str, what: str) -> int | None:
     """A cell like "12.34", "$1,234.5" or "(3.00)" as integer cents; None when empty or "Not Available".
     Raises ReceiptError (naming where, never the cell) for anything else."""
-    cleaned = (text or "").strip().replace("$", "").replace(",", "")
+    cleaned = (text or "").replace("$", "").strip()
     if not cleaned or cleaned.lower() in {"not available", "not applicable", "n/a", "--"}:
         return None
     negative = cleaned.startswith("(") and cleaned.endswith(")")
     if negative:
-        cleaned = cleaned[1:-1]
+        cleaned = cleaned[1:-1].strip()
+    if "," in cleaned and not THOUSANDS.fullmatch(cleaned):  # "12,50" is no 1250
+        raise ReceiptError(f"{where}: {what} isn't an amount")
     try:
-        value = Decimal(cleaned)
+        value = Decimal(cleaned.replace(",", ""))
         if not value.is_finite() or value.adjusted() > MAX_DIGITS:
             raise ReceiptError(f"{where}: {what} isn't an amount")
         cents = int((value * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
@@ -228,12 +230,17 @@ def read_amazon(path: Path) -> list[dict]:
     return parse_amazon(decode(path.read_bytes()), path.name)
 
 
-def parse_amazon(text: str, label: str) -> list[dict]:
+def rows_of(text: str, label: str) -> list[list[str]]:
+    """A receipt file's rows, refused as load.csv_rows refuses a bank's: one cut off inside a quote too."""
     try:
-        rows = list(csv.reader(io.StringIO(text)))
-    except csv.Error:  # not CSV at all: a download cut short, or some other file under this name
-        raise ReceiptError(f"{label}: it can't be read as an order history (a download cut short?)") from None
-    if not rows:
+        return csv_rows(text)
+    except LoadError as error:
+        raise ReceiptError(f"{label}: {error}") from None
+
+
+def parse_amazon(text: str, label: str) -> list[dict]:
+    rows = rows_of(text, label)
+    if not any(rows):
         raise ReceiptError(f"{label}: the file is empty")
     found, missing = amazon_positions(rows[0])
     if missing:
@@ -299,6 +306,12 @@ def check_receipt_layout(entry: dict, where: str) -> dict:
         total = "order total"
 
     Raises formats.FormatsError naming the problem."""
+    for key in ("name", "hint", "spending_is", "order_id", "date", "item", "amount",
+                "quantity", "tax", "shipping", "total"):
+        if not isinstance(entry.get(key) or "", str):
+            raise FormatsError(f"{where}: {key} must be text in quotes")
+    if not config.is_text_list(entry.get("headers", [])):
+        raise FormatsError(f"{where}: headers must be a list of names in quotes")
     name = entry.get("name")
     headers = [header_key(cell) for cell in entry.get("headers", [])]
     if not name or not headers:
@@ -358,26 +371,27 @@ def read_layout_receipts(rows: list[list[str]], header_index: int, layout: dict)
             continue
         where = f"{layout['name']}, row {number}"
         order_id, order_date = cell("order_id").strip(), to_date(cell("date"))
-        if not order_id or not order_date:
-            raise ReceiptError(f"{where}: no order id or date")
         amount = to_cents(cell("amount"), where, "the amount")
-        if amount is None:
-            continue  # a row with no amount (a note, a blank line) holds no item
-        amount *= flip
-        quantity = to_quantity(cell("quantity"), where)
+        if not order_id or not order_date:
+            if amount is None:
+                continue  # a note or a footer
+            raise ReceiptError(f"{where}: no order id or date")
         level = order_level.setdefault(order_id, {"tax": None, "shipping": None, "total": None})
         for key in level:
             if level[key] is None:
                 value = to_cents(cell(key), where, f"the {key}")
                 level[key] = None if value is None else value * flip
+        if amount is None:
+            continue  # the order's own row, with its total alone, or a note: it holds no item
+        amount *= flip
+        quantity = to_quantity(cell("quantity"), where)
         items.append({
             "source": layout["name"], "order_id": order_id, "order_date": order_date, "ship_date": None,
             "tracking": "", "name": cell("item").strip(), "quantity": quantity,
             "subtotal": amount, "total_owed": None,
-            "pay": "card", "status": "", "tax": None, "shipping": None, "total": None, "_order": order_id})
+            "pay": "card", "status": "", "tax": None, "shipping": None, "total": None})
     for item in items:
-        level = order_level[item.pop("_order")]
-        item.update(level)
+        item.update(order_level[item["order_id"]])
     return items
 
 
@@ -405,7 +419,7 @@ def csv_head(path: Path) -> list[list[str]]:
             raw = file.read(HEAD_BYTES)
         if len(raw) == HEAD_BYTES:  # end on a whole line: half a letter would read as another encoding
             raw = raw[:raw.rfind(b"\n") + 1] or raw
-        return list(csv.reader(io.StringIO(decode(raw))))[:HEAD_ROWS]
+        return list(csv.reader(io.StringIO(decode(raw), newline="")))[:HEAD_ROWS]
     except (OSError, csv.Error):
         return []
 
@@ -455,7 +469,7 @@ def read_receipt_file(path: Path, layout: dict | None = None) -> list[dict]:
     Raises ReceiptError (no product names in it) when the file can't be used."""
     if layout is None:
         return read_amazon(path)
-    rows = list(csv.reader(io.StringIO(decode(path.read_bytes()))))
+    rows = rows_of(decode(path.read_bytes()), path.name)
     for index, row in enumerate(rows):
         if formats.match_layout(row, [layout]):
             return read_layout_receipts(rows, index, layout)
@@ -644,19 +658,22 @@ def spread(subtotals: list[int], total: int) -> list[int]:
     """Each item's cents when the charge `total` is spread over items priced `subtotals`: its own
     subtotal plus its share (by subtotal) of the difference (tax and shipping, less discounts, which may
     be negative), rounded to cents, the largest item taking the rounding remainder, so the result sums
-    to `total` exactly. With no positive subtotal sum (all free) the total is spread evenly, the first
-    item taking the remainder. Raises ValueError for no items with money to place."""
+    to `total` exactly. A negative subtotal (a coupon or a return) stays as it is: the positive ones
+    share the difference. When the subtotals don't sum to more than zero (all free, or returns of as
+    much as was bought) the total is spread evenly, the first item taking the remainder. Raises
+    ValueError for no items with money to place."""
     count = len(subtotals)
     if not count:
         if total:
             raise ValueError("nothing to spread the total over")
         return []
     base = sum(subtotals)
-    if base <= 0 or any(value < 0 for value in subtotals):
+    if base <= 0:
         each, extra = divmod(total, count)
         return [each + (extra if index == 0 else 0) for index in range(count)]
     difference = total - base
-    adjustments = [_divide(difference * value, base) for value in subtotals]
+    weights = [max(value, 0) for value in subtotals]
+    adjustments = [_divide(difference * weight, sum(weights)) for weight in weights]
     largest = max(range(count), key=lambda index: (subtotals[index], -index))
     adjustments[largest] += difference - sum(adjustments)
     return [value + adjustment for value, adjustment in zip(subtotals, adjustments)]
@@ -682,11 +699,6 @@ TYPED_COLUMNS = ["id", "line", "kind", "name", "quantity", "amount", "category",
 TYPED_KINDS = ("item", "tax", "shipping", "discount")
 
 
-def typed_path() -> Path:
-    """receipts.csv in the data folder."""
-    return config.RECEIPTS_PATH
-
-
 def safe_attachment_name(name: str) -> bool:
     """Whether an attachment is a plain file name (no folder, no dots-only name), safe to join to
     config.RECEIPTS_DIR."""
@@ -697,11 +709,12 @@ def safe_attachment_name(name: str) -> bool:
 
 def read_typed(path: Path | None = None) -> dict[str, list[dict]]:
     """receipts.csv's lines by row id, each list in line order; empty when there is no file. A line is
-    {"line", "kind", "name", "quantity", "cents" (amount as typed, integer cents, None when it can't be
-    read), "raw_amount" (as typed, kept for a rewrite), "category" (lowercased, may be empty),
+    {"line", "kind", "name", "quantity" (1 when it isn't a whole number), "raw_quantity" (as typed then,
+    kept for a rewrite, else empty), "cents" (amount as typed, integer cents, None when it can't be read),
+    "raw_amount" (as typed, kept for a rewrite), "category" (lowercased, may be empty),
     "attachment", "file_line"}. Raises ReceiptError when the file can't be read as one; a line that
     can't be used (unknown kind, no amount) is for the caller to report."""
-    path = path or typed_path()
+    path = path or config.RECEIPTS_PATH
     if not path.exists():
         return {}
     receipts: dict[str, list[dict]] = {}
@@ -709,7 +722,8 @@ def read_typed(path: Path | None = None) -> dict[str, list[dict]]:
         reader = csv.DictReader(file)
         if not set(TYPED_COLUMNS[:6]) <= set(reader.fieldnames or []):
             raise ReceiptError(f"{path.name}: the first line must name the columns {', '.join(TYPED_COLUMNS)}")
-        for number, row in enumerate(reader, start=2):
+        for row in reader:
+            number = reader.line_num  # the file's own, blank lines counted
             try:
                 cents = to_cents(row["amount"], f"{path.name} line {number}", "the amount")
             except ReceiptError:
@@ -718,13 +732,15 @@ def read_typed(path: Path | None = None) -> dict[str, list[dict]]:
                 line = int((row["line"] or "").strip())
             except ValueError:
                 line = number
+            raw_quantity = ""
             try:
                 quantity = to_quantity(row["quantity"], path.name)
             except ReceiptError:
-                quantity = 1
+                quantity, raw_quantity = 1, (row["quantity"] or "").strip()
             receipts.setdefault((row["id"] or "").strip(), []).append({
                 "line": line, "kind": (row["kind"] or "").strip().lower(), "name": (row["name"] or "").strip(),
-                "quantity": quantity, "cents": cents, "raw_amount": (row["amount"] or "").strip(),
+                "quantity": quantity, "raw_quantity": raw_quantity, "cents": cents,
+                "raw_amount": (row["amount"] or "").strip(),
                 "category": " ".join((row.get("category") or "").split()).lower(),
                 "attachment": (row.get("attachment") or "").strip(), "file_line": number})
     for lines in receipts.values():
@@ -734,9 +750,9 @@ def read_typed(path: Path | None = None) -> dict[str, list[dict]]:
 
 def write_typed(receipts: dict[str, list[dict]], path: Path | None = None) -> None:
     """Rewrite the whole receipts.csv from {row id: lines}, lines as read_typed gives them (or built
-    with "cents" and no "raw_amount"). A line whose amount can't be read keeps its raw_amount as
-    typed. Written to a temporary file, then moved over the old one. An empty dict removes the file."""
-    path = path or typed_path()
+    with "cents" and no "raw_amount"). An amount or quantity that can't be read stays as typed.
+    Written to a temporary file, then moved over the old one. An empty dict removes the file."""
+    path = path or config.RECEIPTS_PATH
     if not any(receipts.values()):
         path.unlink(missing_ok=True)
         return
@@ -749,7 +765,7 @@ def write_typed(receipts: dict[str, list[dict]], path: Path | None = None) -> No
             for number, line in enumerate(lines, start=1):
                 cents = line.get("cents")
                 amount = format_cents(cents) if cents is not None else line.get("raw_amount", "")
-                quantity = line.get("quantity") or 1
+                quantity = line.get("raw_quantity") or line.get("quantity") or 1
                 writer.writerow([row_id, number, line.get("kind", "item"), line.get("name", ""),
                                  quantity, amount, line.get("category", ""), line.get("attachment", "")])
     os.replace(temporary, path)
@@ -798,14 +814,9 @@ def typed_receipt(lines: list[dict]) -> tuple[list[dict], int]:
 
 # ---------------------------------------------------------------- item rules
 
-def item_rules_path() -> Path:
-    """item_rules.csv in the data folder."""
-    return config.ITEM_RULES_PATH
-
-
 def ensure_item_rules_file(path: Path | None = None) -> Path:
     """The live item rules file, created from item_rules.example.csv the first time."""
-    path = path or item_rules_path()
+    path = path or config.ITEM_RULES_PATH
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ITEM_RULES_EXAMPLE, path)
@@ -815,7 +826,7 @@ def ensure_item_rules_file(path: Path | None = None) -> Path:
 def read_item_rules(path: Path | None = None) -> list[dict]:
     """The item rules in file order: rules.csv's shape and checks (categorize.read_rules), and each
     category a spending category or subcategory. Raises categorize.RulesError naming the line."""
-    path = path or item_rules_path()
+    path = path or config.ITEM_RULES_PATH
     rules = read_rules(path)
     spending = set(config.spending_names())
     for rule in rules:

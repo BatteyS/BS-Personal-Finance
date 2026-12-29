@@ -1,4 +1,4 @@
-"""Tests for queries.py and actions.py on synthetic rows, and a smoke test of the page on the samples.
+"""Tests for queries.py and actions.py on synthetic rows, and a smoke test of the page.
 
 Nothing here is real data. Caps are set per test so the arithmetic stays round.
 """
@@ -149,6 +149,14 @@ def test_brokerage_inflow_ignores_moves_between_the_two_brokerages(tmp_path):
     assert queries.verdict("2026-10", path)["inflow"] == 1000.0
     total, by_month = queries.brokerage_year_to_date("2026-10", path)
     assert total == 1000.0 and len(by_month) == 10
+
+
+def test_brokerage_inflow_ignores_borrowed_money(tmp_path, monkeypatch):
+    loan = {"institution": "manual", "kind": "loan", "cap_key": None}
+    monkeypatch.setattr(config, "ACCOUNTS", {**config.ACCOUNTS, "car_loan": loan})
+    path = database(tmp_path, ("l1", "car_loan", "2026-10-02", -1000.0, "LOAN PROCEEDS", "transfer", "l2"),
+                    ("l2", "fidelity_brokerage", "2026-10-03", 1000.0, "TRANSFER RECEIVED", "transfer", "l1"))
+    assert queries.verdict("2026-10", path)["inflow"] == 0.0
 
 
 def test_a_roth_contribution_from_a_brokerage_fills_the_bar_and_leaves_inflow_alone(tmp_path):
@@ -360,7 +368,7 @@ def test_add_rule_appends_and_a_bad_rule_changes_nothing(tmp_path):
     before = path.read_text(encoding="utf-8")
     with pytest.raises(categorize.RulesError, match="rules.csv line"):
         actions.add_rule("COSTCO", "snacks", rules_path=path)
-    assert path.read_text(encoding="utf-8") == before and not (tmp_path / "rules.csv.new").exists()
+    assert path.read_text(encoding="utf-8") == before and not list(tmp_path.glob("*.new"))
 
 
 def test_the_page_renders_its_five_tabs(tmp_path, monkeypatch):
@@ -385,10 +393,10 @@ def test_the_page_renders_its_five_tabs(tmp_path, monkeypatch):
     assert [heading.value for heading in page.tabs[0].subheader] == [
         "Where the month went", "Brokerage", "Twelve months", "Uncategorized"]
     # No balances recorded: Net worth says so and offers the form.
-    assert "No balances yet" in page.tabs[1].info[0].value
+    assert "No balances yet" in page.tabs[1].caption[0].value
     assert [heading.value for heading in page.tabs[1].subheader] == ["Record a balance"]
     # No budget.toml yet: the comparison waits for one, and the budget shows the example.
-    assert "Fill in your budget first" in page.tabs[2].info[0].value
+    assert "Fill in your budget first" in page.tabs[2].caption[0].value
     assert "made-up example" in page.tabs[3].warning[0].value
     assert "Tax calculation (annual)" in [heading.value for heading in page.tabs[4].subheader]
 
@@ -398,6 +406,22 @@ def test_the_page_renders_its_five_tabs(tmp_path, monkeypatch):
     comparison = page.tabs[2].table[0].value.set_index("Category")
     assert comparison.loc["Groceries", "Spent in Oct"] == "$210"
     assert comparison.loc["Groceries", "Oct, under or over"] == "$140 under"  # 350 budgeted
+
+
+def test_a_month_of_a_year_without_caps_shows_everything_but_the_verdict(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    path = database(tmp_path, *to_brokerage(100.0, "2025-12-20"),
+                    ("g1", "amex", "2025-12-03", -420.0, "GROCERY TOWN", "groceries", None),
+                    ("u1", "amex", "2025-12-04", -40.0, "PET SHOP", "uncategorized", None))
+    for name, value in {"DB_PATH": path, "RULES_PATH": tmp_path / "rules.csv", "BUDGET_PATH": tmp_path / "budget.toml"}.items():
+        monkeypatch.setattr(config, name, value)
+    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
+    assert not page.exception
+    [error] = page.tabs[0].error
+    assert "No verdict for this month" in error.value and "2025" in error.value and not page.tabs[0].success
+    assert [heading.value for heading in page.tabs[0].subheader] == [
+        "Where the month went", "Brokerage", "Twelve months", "Uncategorized"]
 
 
 def test_only_caps_with_an_account_or_a_plan_are_checked(tmp_path, monkeypatch):

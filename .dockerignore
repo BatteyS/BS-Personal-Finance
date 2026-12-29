@@ -19,6 +19,8 @@
 !item_rules.example.csv
 **/budget.toml
 **/accounts.toml
+**/categories.toml
+**/formats.toml
 **/.env
 **/.env.*
 

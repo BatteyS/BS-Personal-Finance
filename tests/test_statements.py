@@ -245,6 +245,8 @@ def test_investment_income_is_what_was_received_not_bought_sold_or_revalued(tmp_
 @pytest.mark.parametrize(("description", "income"), [
     ("DIVIDEND RECEIVED", True), ("INTEREST EARNED", True), ("LONG-TERM CAPITAL GAIN", True), ("DIVIDENDS", True),
     ("REINVESTMENT", False), ("YOU BOUGHT", False), ("CHANGE IN MARKET VALUE", False), ("REVENUE CREDIT", False),
+    ("YOU SOLD ACME US DIVIDEND EQUITY ETF (Cash)", False), ("Change In Market Value DIVIDEND GROWTH FUND", False),
+    ("REVENUE CREDIT DIVIDEND GROWTH", False), ("DIVIDEND RECEIVED ACME DIVIDEND ETF", True),
 ])
 def test_the_words_that_mean_money_received(description, income):
     assert queries.is_investment_income(description) is income
@@ -309,6 +311,11 @@ def test_a_period_without_transactions_shows_dashes(tmp_path):
 
 # ---------------------------------------------------------------- the cash flow
 
+DIRECT = "Bills paid from investment accounts, and pay received in them"
+UNEXPLAINED = "Not explained by the transactions"
+CLINIC = ("clinic", "fidelity_hsa", "2026-10-09", -500.0, "CITY CLINIC", "health", None)
+DEPOSIT = ("deposit", "fidelity_brokerage", "2026-10-16", 3000.0, "DIRECT DEPOSIT ACME CORP", "income", None)
+REFUND = ("refund", "fidelity_hsa", "2026-10-20", 120.0, "CITY CLINIC REFUND", "health", None)
 
 def test_the_cash_flow_reconciles_to_zero_on_consistent_books(tmp_path):
     path = books(tmp_path)
@@ -316,6 +323,7 @@ def test_the_cash_flow_reconciles_to_zero_on_consistent_books(tmp_path):
     assert amounts(flow) == {
         "Operating activities": None, "Net income": 2305.0, "Investment income kept in investment accounts": -50.0,
         "Employer contributions, received in retirement accounts": -250.0,
+        DIRECT: 0.0,
         "Increase (decrease) in credit card balances": -300.0, "Net cash from operating activities": 1705.0,
         "Investing activities": None, "Transfers to investment accounts": -1600.0, "Net cash from investing activities": -1600.0,
         "Financing activities": None, "Loan payments and proceeds": 0.0, "Net cash from financing activities": 0.0,
@@ -327,6 +335,74 @@ def test_the_cash_flow_reconciles_to_zero_on_consistent_books(tmp_path):
     assert amounts(flow)["Cash at the end of the period"] == amounts(sheet)["Cash and cash equivalents"]
     assert amounts(flow)["Cash at the start of the period"] == priors(sheet)["Cash and cash equivalents"]
     assert amounts(flow)["Net income"] == amounts(statements.income_statement(october(path), path))["Net income"]
+
+
+@pytest.mark.parametrize(("extra", "shown"), [
+    ([CLINIC], 500.0), ([DEPOSIT], -3000.0), ([CLINIC, DEPOSIT], -2500.0), ([CLINIC, REFUND], 380.0),
+])
+def test_bills_and_pay_in_investment_accounts_have_their_own_line(tmp_path, extra, shown):
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + extra)
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert flow["Net income"] == 2305.0 - shown and flow[DIRECT] == shown
+    assert flow["Net cash from operating activities"] == 1705.0  # cash never saw them
+    assert flow[UNEXPLAINED] == 0.0
+
+
+@pytest.mark.parametrize("left", ["2026-10-20", "2026-09-30"])  # the card's side counts, also when the other is a month earlier
+def test_a_card_paid_from_an_investment_account_counts_in_that_line(tmp_path, left):
+    rows = [("paid_out", "fidelity_brokerage", left, -150.0, "AMERICAN EXPRESS PAYMENT", "transfer", "paid_in"),
+            ("paid_in", "amex", "2026-10-21", 150.0, "PAYMENT RECEIVED", "transfer", "paid_out")]
+    readings = tuple((account, day, -50.0 if (account, day) == ("amex", "2026-10-31") else balance)
+                     for account, day, balance in BOOK_READINGS)
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + rows, readings)
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert (flow["Increase (decrease) in credit card balances"], flow[DIRECT], flow[UNEXPLAINED]) == (-450.0, 150.0, 0.0)
+
+
+def test_fees_and_rebates_in_a_cash_account_have_their_own_line(tmp_path):
+    rows = [("fee", "fidelity_cash", "2026-10-05", -5.0, "FOREIGN TRANSACTION FEE", "investment", None),
+            ("rebate", "fidelity_cash", "2026-10-06", 3.0, "ADJUST FEE CHARGED ATM FEE REBATE", "investment", None),
+            ("sold", "fidelity_cash", "2026-10-07", 700.0, "YOU SOLD ACME DIVIDEND FUND", "investment", None)]
+    readings = tuple((account, day, 403.0 if (account, day) == ("fidelity_cash", "2026-10-31") else balance)
+                     for account, day, balance in BOOK_READINGS)
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + rows, readings)
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert (flow["Net income"], flow["Fees and rebates in cash accounts"], flow[UNEXPLAINED]) == (2305.0, -2.0, 0.0)
+    assert flow["Net cash from operating activities"] == 1703.0
+
+
+def test_an_income_category_of_your_own_counts_in_that_line(tmp_path):
+    (tmp_path / "categories.toml").write_text('income = ["freelance"]\n', encoding="utf-8")
+    config.reload_categories()
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + [(*DEPOSIT[:5], "freelance", None)])
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert (flow[DIRECT], flow[UNEXPLAINED]) == (-3000.0, 0.0)
+
+
+def test_an_uncategorized_row_in_an_investment_account_stays_unexplained(tmp_path):
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + [CLINIC, (*DEPOSIT[:5], "uncategorized", None)])
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert (flow[DIRECT], flow[UNEXPLAINED]) == (500.0, -3000.0)
+
+
+@pytest.mark.parametrize(("second", "shown", "unexplained"), [("shopping", 500.0, 0.0), ("uncategorized", 300.0, 200.0)])
+def test_an_itemized_bill_counts_its_categorized_lines(tmp_path, second, shown, unexplained):
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + [(*CLINIC[:5], "uncategorized", None)])
+    with closing(db.connect(path)) as connection, connection:
+        connection.executemany("INSERT INTO splits (id, line, category, parent, amount, memo) VALUES ('clinic', ?, ?, ?, ?, '')",
+                               [(1, "health", "health", -300.0), (2, second, second, -200.0)])
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert (flow["Net income"], flow[DIRECT], flow[UNEXPLAINED]) == (1805.0, shown, unexplained)
+
+
+def test_the_prior_column_has_that_line_too(tmp_path):
+    readings = BOOK_READINGS + (("bofa_checking", "2026-08-31", -1450.0), ("fidelity_cash", "2026-08-31", 1000.0),
+                                ("amex", "2026-08-31", -440.0))
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + [("clinic0", "fidelity_hsa", "2026-09-09", *CLINIC[3:])], readings)
+    flow = statements.cash_flow(october(path), TODAY, path)
+    assert (priors(flow)[DIRECT], priors(flow)[UNEXPLAINED], amounts(flow)[DIRECT]) == (500.0, 0.0, 0.0)
+    without = books(tmp_path / "october", OCTOBER_ROWS)  # no September rows: not known, never zero
+    assert priors(statements.cash_flow(october(without), TODAY, without))[DIRECT] is None
 
 
 def test_an_unmatched_transfer_shows_in_the_last_line(tmp_path):

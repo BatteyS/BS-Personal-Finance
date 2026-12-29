@@ -8,14 +8,15 @@ gatherUsageStats = false
 headless = true
 # Serves static/ at /app/static/: the phone's home-screen icon, which launch.sh draws there.
 enableStaticServing = true
-# Answer only the names this page is reached by, so a web page can't reach it by pointing its own
-# name at this computer (DNS rebinding). Ports are ignored. The first three are the desktop page and
+# Open the page's live connection, which carries all it shows, only for the names it is reached by,
+# so a web page can't reach it by pointing its own name at this computer (DNS rebinding). Static
+# files and the health check answer any name. Ports are ignored. The first three are the desktop page and
 # the launchers' own checks. A page reached by any other name needs it added: FINANCE_ALLOWED_HOSTS
 # on a server (hosts.py reads it, and launch.sh and the Dockerfile pass Streamlit the whole list).
 allowedHosts = ["localhost", "127.0.0.1", "::1"]
 
 [client]
-# Hide the developer toolbar (Deploy and friends); this page is only ever read.
+# Hide the developer toolbar (Deploy and friends).
 toolbarMode = "minimal"
 
 # The look of seanbattey.com: warm near-black with cream ink and a gold accent, the system's own

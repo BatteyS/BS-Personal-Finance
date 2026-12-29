@@ -18,9 +18,10 @@ def run(root: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout
 
 
-def commit(root: Path, name: str, subject: str) -> None:
+def commit(root: Path, name: str, subject: str, *also: str) -> None:
+    """Commit a file that holds the subject, and any others changed there by now."""
     (root / name).write_text(subject, encoding="utf-8")
-    run(root, "add", name)
+    run(root, "add", name, *also)
     run(root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", subject)
 
 
@@ -79,6 +80,16 @@ def test_a_newer_release_is_noticed_and_updated_to(published):
     assert changed and "v1.2 to v1.3" in message
     assert (copy / "c.txt").exists() and updates.version(copy) == "v1.3"
     assert updates.update(copy) == (False, "Already up to date (v1.3).")
+
+
+def test_the_installers_name_the_copy_to_update(published, capsys):
+    """They run the repository's updates.py from elsewhere, so it is told which folder."""
+    public, copy = published
+    commit(public, "c.txt", "BS-Personal-Finance-v1.3")
+    assert updates.main(["update", str(copy)]) == 0
+    assert "Updated from v1.2 to v1.3." in capsys.readouterr().out and updates.version(copy) == "v1.3"
+    (copy / "a.txt").write_text("edited", encoding="utf-8")
+    assert updates.main(["update", str(copy)]) == 1
 
 
 def test_a_copy_with_changes_of_its_own_is_left_alone(published):
@@ -160,16 +171,10 @@ def test_the_private_repository_hears_of_its_next_pull_request(private, tmp_path
 MADE_UP_VERSION = {"version": "#42 · d037abf · edited", "commit": "d037abf", "date": "2026-11-08", "edited": True}
 
 
-def open_page(tmp_path, monkeypatch, found=None):
+def open_page(monkeypatch, found=None):
     """The page on an empty data folder, with this copy's version and what GitHub says made up."""
     import streamlit as st
     from streamlit.testing.v1 import AppTest
-
-    import config
-
-    for name, value in {"DB_PATH": tmp_path / "finance.db", "RULES_PATH": tmp_path / "rules.csv",
-                        "EXPORTS_DIR": tmp_path / "exports", "BUDGET_PATH": tmp_path / "budget.toml"}.items():
-        monkeypatch.setattr(config, name, value)
     monkeypatch.setattr(updates, "describe", lambda root=ROOT: MADE_UP_VERSION)
     monkeypatch.setattr(updates, "check", lambda root=ROOT: found)
     st.cache_data.clear()  # the page keeps the version and GitHub's answer a while
@@ -182,11 +187,11 @@ def version_lines(block) -> list[str]:
     return [element.value for element in block.markdown if 'class="pf-version"' in element.value]
 
 
-def test_the_sidebar_names_the_version_beside_the_monogram_in_both_modes(tmp_path, monkeypatch):
+def test_the_sidebar_names_the_version_beside_the_monogram_in_both_modes(monkeypatch):
     """The sidebar's first element, which the page's style lifts out of the sidebar's flow into its
     header, to the right of the monogram; hovering names the app, the commit and its day. The page
     itself doesn't repeat it."""
-    page = open_page(tmp_path, monkeypatch)
+    page = open_page(monkeypatch)
     shown = ('<div class="pf-version" title="Personal Finance, commit d037abf of Nov 8, 2026, with files edited since">'
              "#42 · d037abf · edited</div>")
     assert page.sidebar.markdown[0].value == shown and version_lines(page.sidebar) == [shown]
@@ -197,9 +202,9 @@ def test_the_sidebar_names_the_version_beside_the_monogram_in_both_modes(tmp_pat
     assert not page.exception and version_lines(page.sidebar) == [shown]
 
 
-def test_a_newer_version_is_offered_beside_this_ones(tmp_path, monkeypatch):
-    page = open_page(tmp_path, monkeypatch, found={"behind": 1, "latest": "#43"})
-    assert [note.value for note in page.sidebar.info if "is out" in note.value] == ["#43 is out; this copy is #42 · d037abf · edited."]
+def test_a_newer_version_is_offered_beside_this_ones(monkeypatch):
+    page = open_page(monkeypatch, found={"behind": 1, "latest": "#43"})
+    assert [note.value for note in page.sidebar.info if "is out" in note.value] == ["\\#43 is out; this copy is \\#42 · d037abf · edited."]
     assert [button.label for button in page.sidebar.button if button.label == "Update"] == ["Update"]
 
 

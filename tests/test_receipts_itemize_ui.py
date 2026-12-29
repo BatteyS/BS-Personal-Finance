@@ -2,30 +2,18 @@
 discount), the split/receipt precedence, Stop itemizing, attachments and an imported receipt's
 read-only items. Every row and name is made up; conftest points every data file at the test's folder."""
 
-import csv
-import io
-import zipfile
 from contextlib import closing
-from pathlib import Path
 
 import actions
 import config
 import db
 import queries
 import receipts
+from test_receipts_ui import MONTH, app, line, store_rows, zip_of
 
-DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
-MONTH = "2026-10"
 RULES = "pattern,category,match\nHARDWARE,shopping,contains\nAMAZON,shopping,contains\n"
 ITEM_RULES = "pattern,category,match\nNAILS,groceries,contains\n"
 ROW = ("r1", "amex", "2026-10-06", -50.0, "HARDWARE STORE 12", "uncategorized")
-
-
-def store_rows(*entries) -> None:
-    with closing(db.connect()) as connection, connection:
-        connection.executemany(
-            "INSERT INTO transactions (id, account, date, amount, description, category, month, imported_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'test')", [(*entry, entry[2][:7]) for entry in entries])
 
 
 def start(*entries):
@@ -33,14 +21,6 @@ def start(*entries):
     config.ITEM_RULES_PATH.write_text(ITEM_RULES, encoding="utf-8")
     store_rows(*(entries or (ROW,)))
     actions.rerun_rules()
-
-
-def app():
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
-    return page
 
 
 def select(page, row_id="r1", category="shopping"):
@@ -220,26 +200,12 @@ def test_an_attachment_is_saved_with_the_receipt_and_offered_from_the_row():
     assert offer.label == "Open the attached receipt"
 
 
-def amazon_zip() -> bytes:
-    header = ["Order ID", "Order Date", "Ship Date", "Product Name", "Quantity", "Unit Price", "Unit Price Tax",
-              "Shipping Charge", "Total Discounts", "Shipment Item Subtotal", "Shipment Item Subtotal Tax",
-              "Total Owed", "Payment Instrument Type", "Order Status", "Carrier Name & Tracking Number"]
-    out = io.StringIO()
-    writer = csv.writer(out)
-    writer.writerow(header)
-    for name, price in (("ZORBLAT WIDGET ALPHA", "10.00"), ("GLORP GADGET BETA", "20.00")):
-        writer.writerow(["111-0000001-0000001", "2026-10-02", "2026-10-04", name, 1, price, "0.00", "0.00", "0.00", price,
-                         "0.00", price, "Visa - 0000", "Closed", "TBA111"])
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("Retail.OrderHistory.1/Retail.OrderHistory.1.csv", out.getvalue())
-    return buffer.getvalue()
-
-
 def amazon_row():
     config.RULES_PATH.write_text(RULES, encoding="utf-8")
     store_rows(("c1", "amex", "2026-10-06", -30.0, "AMAZON.COM*AB12 AMZN.COM/BILL WA", "uncategorized"))
-    results = actions.import_files([actions.save_upload("history.zip", amazon_zip())])
+    results = actions.import_files([actions.save_upload("history.zip", zip_of(
+        *(line("111-0000001-0000001", "2026-10-02", "2026-10-04", name, price, price)
+          for name, price in (("ZORBLAT WIDGET ALPHA", "10.00"), ("GLORP GADGET BETA", "20.00")))))])
     assert "error" not in results[0], results
 
 
@@ -270,7 +236,6 @@ def test_the_page_renders_with_receipts_in_both_modes():
     amazon_row()
     page = app()
     select(page, "r1", "groceries")
-    assert not page.exception
     page.run()
     assert not page.exception
     page.session_state["mode"] = "Finance"

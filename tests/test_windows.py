@@ -18,6 +18,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -25,12 +26,12 @@ from pathlib import Path
 import pytest
 
 import icon
+from test_updates import commit, rewrite, run
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "install.ps1"
 LAUNCHER = ROOT / "launch.pyw"
-ONE_LINE = ('powershell -ExecutionPolicy Bypass -c '
-            '"irm https://raw.githubusercontent.com/BatteyS/BS-Personal-Finance/main/install.ps1 | iex"')
+ONE_LINE = "irm https://raw.githubusercontent.com/BatteyS/BS-Personal-Finance/main/install.ps1 | iex"
 PWSH = shutil.which("pwsh")
 needs_pwsh = pytest.mark.skipif(not PWSH, reason="needs PowerShell 7 (pwsh)")
 COPY = r"C:\Users\pat\personal-finance"  # a made-up copy, for what the installer would make
@@ -52,9 +53,9 @@ def installer_functions() -> str:
 
 
 def run_functions(tmp_path: Path, test: str) -> list:
-    """Run the installer's functions, then a test's PowerShell, which ends by printing JSON."""
+    """Run the installer's functions, then a test's PowerShell, which ends by printing JSON, in the installer's own scope."""
     script = tmp_path / "test.ps1"
-    script.write_text(installer_functions() + "\n" + test + "\n", encoding="utf-8")
+    script.write_text(installer_functions() + "\n" + test + "\n}\n", encoding="utf-8")
     ran = pwsh("-File", str(script), env={"LOCALAPPDATA": r"C:\Users\pat\AppData\Local"})
     assert ran.returncode == 0, ran.stdout + ran.stderr
     return json.loads(ran.stdout)
@@ -63,8 +64,22 @@ def run_functions(tmp_path: Path, test: str) -> list:
 # ---------------------------------------------------------------- install.ps1
 
 def test_the_one_line_in_the_readme_is_the_installers():
-    assert ONE_LINE in (ROOT / "README.md").read_text(encoding="utf-8")
-    assert ONE_LINE in INSTALLER.read_text(encoding="utf-8")
+    """On a line of its own: pasted into the open window, not handed to a second PowerShell."""
+    for file in (ROOT / "README.md", INSTALLER):
+        assert ONE_LINE in [line.strip() for line in file.read_text(encoding="utf-8").splitlines()]
+
+
+def test_the_one_line_leaves_the_window_it_is_pasted_into_as_it_was():
+    """Read as text, so it needs no pwsh: all of it runs in a child scope, whose preferences and strict mode end
+    with it, nothing goes into the window's variables, and git's prompt setting is put back also after a stop."""
+    text = INSTALLER.read_text(encoding="utf-8")
+    before, body = text.split("\n& {\n")
+    assert body.endswith("\n}\n") and "$script:" not in text
+    for setting in ("$ErrorActionPreference =", "$ProgressPreference =", "Set-StrictMode", "$env:GIT_TERMINAL_PROMPT ="):
+        assert setting not in before and setting in body
+    kept, run_and_put_back = body.split("$prompt = $env:GIT_TERMINAL_PROMPT\n$env:GIT_TERMINAL_PROMPT = '0'")
+    assert "$env:GIT_TERMINAL_PROMPT" not in kept
+    assert "\n} finally {\n    $env:GIT_TERMINAL_PROMPT = $prompt\n}\n" in run_and_put_back
 
 
 def test_the_windows_installer_is_ascii():
@@ -112,6 +127,118 @@ def test_the_windows_installer_is_for_windows_only(route):
     assert stopped.returncode == 1
     assert "This installer is for Windows" in stopped.stdout
     assert "picks up where this stopped" in stopped.stdout
+
+
+def test_the_windows_installer_asks_for_its_uv_version():
+    """In double quotes, so PowerShell fills the version in; read as text, so it needs no pwsh. In this PowerShell:
+    antivirus can refuse a second one that runs a download."""
+    text = INSTALLER.read_text(encoding="utf-8")
+    assert 'Invoke-Installer "https://astral.sh/uv/$UvVersion/install.ps1"' in text and "-Command'" not in text
+    assert "astral.sh/uv/install.ps1" not in text
+
+
+@needs_pwsh
+@pytest.mark.parametrize("installed", [False, True])
+def test_the_windows_installer_fetches_its_uv_version_only_where_there_is_none(tmp_path, installed):
+    """Install-Uv with Find-Uv and Invoke-Installer stood in for: what it would run is written down."""
+    ran = run_functions(tmp_path, f"""
+$script:ran = New-Object System.Collections.ArrayList
+function Find-Uv {{ if ({"$true" if installed else "$script:ran.Count"}) {{ 'C:\\uv\\uv.exe' }} }}
+function Invoke-Installer {{ param($Url) [void]$script:ran.Add($Url) }}
+function Add-ToPath {{ }}
+function Get-Output {{ 'uv' }}
+function Write-Step {{ }}
+function Write-Note {{ }}
+function Write-Ok {{ }}
+function Split-Path {{ 'C:\\uv' }}
+Install-Uv
+ConvertTo-Json -InputObject @{{ version = $UvVersion; ran = $script:ran }}
+""")
+    assert ran["ran"] == ([] if installed else [f"https://astral.sh/uv/{ran['version']}/install.ps1"])
+
+
+@needs_pwsh
+@pytest.mark.parametrize("ending", ["exit 3", "throw 'no room'", "Write-Error 'no room'"])
+def test_a_makers_installer_that_stops_leaves_this_one_running(tmp_path, ending):
+    ran = run_functions(tmp_path, f"""
+$Run.Log = {quoted(str(tmp_path / "log.txt"))}
+$env:PSExecutionPolicyPreference = 'before'
+function Get-Installer {{ '$ErrorActionPreference = "Continue"; "unpacked under $env:PSExecutionPolicyPreference"; {ending.replace("'", "''")}' }}
+Invoke-Installer 'https://uv.example/install.ps1'
+ConvertTo-Json -InputObject @{{ policy = $env:PSExecutionPolicyPreference; errors = "$ErrorActionPreference"
+    log = [IO.File]::ReadAllText($Run.Log) }}
+""")
+    assert (ran["policy"], ran["errors"]) == ("before", "Stop")
+    assert "unpacked under Bypass" in ran["log"] or "throw" in ending
+    assert "no room" in ran["log"] or "exit" in ending
+
+
+@needs_pwsh
+@pytest.mark.parametrize("copy_is", ["behind", "edited", "replaced", "offline"])
+def test_the_windows_installer_updates_a_copy_with_the_repositorys_updater(tmp_path, copy_is):
+    """Update-Copy on a real copy whose own updates.py can't update anything, with Get-Said running
+    this Python in uv's place."""
+    public, copy = tmp_path / "public", tmp_path / "copy"
+    public.mkdir()
+    run(public, "init", "-q", "-b", "main")
+    commit(public, "updates.py", "raise SystemExit(1)")
+    commit(public, "a.txt", "BS-Personal-Finance-v1.2")
+    run(tmp_path, "clone", "-q", str(public), str(copy))
+    before = run(copy, "rev-parse", "HEAD")
+    shutil.copy(ROOT / "updates.py", public / "updates.py")
+    commit(public, "b.txt", "BS-Personal-Finance-v1.3", "updates.py")
+    if copy_is == "edited":
+        (copy / "a.txt").write_text("mine", encoding="utf-8")
+    elif copy_is == "replaced":
+        rewrite(public)
+    elif copy_is == "offline":
+        public.rename(tmp_path / "gone")
+    ran = run_functions(tmp_path, f"""
+$Run.Log = $null
+$script:said = New-Object System.Collections.ArrayList
+$Run.Git = {quoted(shutil.which("git"))}
+$Run.Uv = 'uv'
+$Dir = {quoted(str(copy))}
+$real = ${{function:Get-Said}}
+function Get-Said([string]$FilePath, [string[]]$ArgumentList = @()) {{
+    if ($FilePath -ne 'uv') {{ return (& $real $FilePath $ArgumentList) }}
+    if (($ArgumentList[0..4] -join ' ') -ne "--directory $Dir run --quiet --no-project") {{ throw "uv $ArgumentList" }}
+    & $real {quoted(sys.executable)} $ArgumentList[5..($ArgumentList.Count - 1)]
+}}
+function Write-Ok($Text) {{ [void]$script:said.Add("ok: $Text") }}
+function Write-Note($Text) {{ [void]$script:said.Add($Text) }}
+Update-Copy
+ConvertTo-Json -InputObject @{{ said = $script:said; updated = $Run.Updated }}
+""")
+    [said] = ran["said"]
+    if copy_is in ("behind", "replaced"):
+        assert said.startswith("ok: Updated from v1.2 to v1.3.") and "Restart the page" not in said
+        assert ("rewritten its history" in said) == (copy_is == "replaced")
+        assert ran["updated"] and (copy / "b.txt").exists()
+    else:
+        assert ("changes of yours" if copy_is == "edited" else "couldn't be brought up to date just now") in said
+        assert not ran["updated"] and run(copy, "rev-parse", "HEAD") == before
+
+
+def installer_function(name: str) -> str:
+    """One of install.ps1's functions, as text, so that looking at its order needs no pwsh."""
+    text = INSTALLER.read_text(encoding="utf-8")
+    return text[text.index(f"\nfunction {name} "):].split("\n}\n")[0]
+
+
+def test_the_windows_installer_stops_the_old_page_before_it_installs_packages():
+    """Windows won't replace a DLL that a running page has loaded."""
+    steps = installer_function("Install-Copy")
+    assert steps.index(" Update-Copy\n") < steps.index(" Restart-Page\n") < steps.index("'sync'")
+    assert INSTALLER.read_text(encoding="utf-8").count(" Restart-Page\n") == 1
+
+
+def test_mingit_reaches_its_folder_only_once_all_of_it_is_unpacked():
+    """Find-Git takes the folder's git.exe for a working git, so half an unpack must never be there."""
+    steps = installer_function("Install-MinGit")
+    assert "ExtractToDirectory($zip, $new)" in steps and "ExtractToDirectory($zip, $MinGit)" not in steps
+    assert (steps.index('$new = "$MinGit.new"') < steps.index("Remove-Item -LiteralPath $old -Recurse")
+            < steps.index("ExtractToDirectory") < steps.index("Move-Item -LiteralPath $new -Destination $MinGit"))
 
 
 @needs_pwsh
@@ -326,6 +453,150 @@ def test_an_old_record_of_a_page_that_doesnt_answer_starts_a_new_one(launcher, m
     assert launcher.launch([]) == 0
     assert started == opened == [launcher.FIRST_PORT + 1]
     assert not launcher.PIDFILE.exists()
+
+
+def test_a_page_that_is_slow_to_answer_is_opened_not_started_twice(launcher, monkeypatch):
+    launcher.record(4242, 8501)
+    os.utime(launcher.PIDFILE, (time.time() - 3600, time.time() - 3600))
+    monkeypatch.setattr(launcher, "alive", lambda pid: True)
+    monkeypatch.setattr(launcher, "answers", lambda port, timeout=2: port == 8501 and timeout >= 10)
+    opened = []
+    monkeypatch.setattr(launcher, "open_page", opened.append)
+    for other in ("spawn", "update_copy"):
+        monkeypatch.setattr(launcher, other, lambda *args, **settings: pytest.fail("started a second page"))
+    assert launcher.launch([]) == 0 and opened == [8501]
+
+
+def click(launcher, monkeypatch) -> tuple[list, list]:
+    """A click with every port free, whose page would start at once: the ports started and opened."""
+    started, opened = [], []
+
+    def start_on(port, env):
+        started.append(port)
+        launcher.record(4242, port)
+
+    monkeypatch.setattr(launcher, "listening", lambda port: False)
+    monkeypatch.setattr(launcher, "start_on", start_on)
+    monkeypatch.setattr(launcher, "open_page", opened.append)
+    return started, opened
+
+
+def test_a_click_during_the_update_waits_for_the_page_the_first_click_starts(launcher, monkeypatch):
+    """The first click's record says it is updating until its page has a port, here not the first
+    one. What answers on the first port meanwhile is another program, and is never opened."""
+    started, opened = click(launcher, monkeypatch)
+    launcher.record(os.getpid(), launcher.FIRST_PORT, launcher.UPDATING)
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            launcher.record(os.getpid(), 8599)
+
+    monkeypatch.setattr(launcher.time, "sleep", sleep)
+    monkeypatch.setattr(launcher, "answers", lambda port, timeout=2: True)
+    monkeypatch.setattr(launcher, "update_copy", lambda uv, env: pytest.fail("updated a second time"))
+    assert launcher.launch([]) == 0
+    assert started == [] and opened == [8599] and len(waits) == 3
+
+
+def test_a_click_marks_its_update_and_leaves_no_mark_when_it_fails(launcher, monkeypatch):
+    started, opened = click(launcher, monkeypatch)
+    marks = []
+    monkeypatch.setattr(launcher, "update_copy", lambda uv, env: marks.append(
+        (launcher.updating(), launcher.recorded())))
+    assert launcher.launch([]) == 0
+    assert marks == [(os.getpid(), None)] and started == opened == [launcher.FIRST_PORT]
+    assert launcher.recorded() == (4242, launcher.FIRST_PORT)
+
+    launcher.forget()
+    monkeypatch.setattr(launcher, "listening", lambda port: True)
+    with pytest.raises(SystemExit):
+        launcher.launch([])
+    assert len(marks) == 2 and not launcher.PIDFILE.exists()
+
+
+def test_stop_during_the_update_keeps_the_page_from_starting(launcher, monkeypatch, capsys):
+    """--stop takes the record away, which the launcher sees after its update; the launcher isn't
+    ended, since that would cut the update short."""
+    started, _ = click(launcher, monkeypatch)
+    monkeypatch.setattr(launcher, "stop", lambda pid: pytest.fail("ended the launcher"))
+    monkeypatch.setattr(launcher, "update_copy", lambda uv, env: launcher.stop_page())
+    with pytest.raises(SystemExit) as stopped:
+        launcher.launch([])
+    printed = capsys.readouterr()
+    assert stopped.value.code == 1 and "was stopped before it started" in printed.err
+    assert printed.out == "Stopped a page that was still getting ready.\n"
+    assert started == [] and not launcher.PIDFILE.exists()
+
+
+def test_a_click_whose_record_another_click_took_over_opens_that_ones_page(launcher, monkeypatch):
+    """Two clicks at the same moment: nobody stopped the page, so the first waits for the second's."""
+    started, opened = click(launcher, monkeypatch)
+    other = os.getppid()
+    monkeypatch.setattr(launcher, "alive", lambda pid: True)
+    monkeypatch.setattr(launcher, "answers", lambda port, timeout=2: True)
+    monkeypatch.setattr(launcher, "update_copy", lambda uv, env: launcher.record(other, 8501, launcher.UPDATING))
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: launcher.record(other, 8599))
+    assert launcher.launch([]) == 0
+    assert started == [] and opened == [8599]
+
+
+@pytest.mark.parametrize("args, runs", [([], True), ([str(os.getpid())], True), (["999999999"], False)])
+def test_the_page_starts_only_while_its_launchers_record_is_there(launcher, monkeypatch, args, runs):
+    """--stop can come after the launcher's last look. A launcher from before an update names no pid."""
+    click(launcher, monkeypatch)
+    served = []
+    monkeypatch.setattr(launcher, "serve", lambda port, uv, env: served.append(port))
+    launcher.record(os.getpid(), 8501, launcher.UPDATING)
+    assert launcher.launch(["--serve", "8501", *args]) == 0
+    assert served == ([8501] if runs else [])
+
+
+def test_a_mark_that_grows_old_while_a_click_waits_holds_it_up_no_longer(launcher, monkeypatch):
+    """The pid in a mark left behind can be another program's now."""
+    started, opened = click(launcher, monkeypatch)
+    launcher.record(os.getpid(), launcher.FIRST_PORT, launcher.UPDATING)
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: os.utime(launcher.PIDFILE, (1, 1)))
+    assert launcher.launch([]) == 0
+    assert started == opened == [launcher.FIRST_PORT]
+
+
+def test_a_click_that_waits_for_an_update_says_so_when_no_page_comes_of_it(launcher, monkeypatch, capsys):
+    started, _ = click(launcher, monkeypatch)
+    launcher.record(os.getpid(), launcher.FIRST_PORT, launcher.UPDATING)
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: launcher.forget())
+    with pytest.raises(SystemExit):
+        launcher.launch([])
+    assert "The page didn't start" in capsys.readouterr().err and started == []
+
+
+@pytest.mark.parametrize("old", ["its launcher is gone", "it is an hour old"])
+def test_a_mark_left_behind_holds_up_no_later_start(launcher, monkeypatch, old):
+    """A launcher that was ended leaves its mark, whose number may be another program's by now."""
+    started, opened = click(launcher, monkeypatch)
+    launcher.record(5151, launcher.FIRST_PORT, launcher.UPDATING)
+    if old == "it is an hour old":
+        os.utime(launcher.PIDFILE, (time.time() - 3600, time.time() - 3600))
+    monkeypatch.setattr(launcher, "alive", lambda pid: pid == os.getpid() or old == "it is an hour old")
+    monkeypatch.setattr(launcher, "update_copy", lambda uv, env: None)
+    monkeypatch.setattr(launcher.time, "sleep", lambda seconds: pytest.fail("waited"))
+    assert launcher.launch([]) == 0 and started == opened == [launcher.FIRST_PORT]
+
+
+def test_a_program_that_doesnt_speak_http_is_no_page(launcher):
+    """An old record's port may belong to such a program by now: it answers, but not as a page."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def greet():
+            connection, _ = server.accept()
+            with connection:
+                connection.recv(1000)
+                connection.sendall(b"220 ready\r\n")
+
+        greeter = threading.Thread(target=greet)
+        greeter.start()
+        assert launcher.answers(server.getsockname()[1]) is False
+        greeter.join(timeout=10)
 
 
 class Page:
@@ -566,5 +837,10 @@ def test_stop_still_stops_this_copys_page_after_the_move(launcher, monkeypatch, 
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "server.url").write_text("https://finance.example.ts.net\n", encoding="utf-8")
     monkeypatch.setenv("FINANCE_DATA_DIR", str(tmp_path / "data"))
+    launcher.record(4242, 8501)
+    monkeypatch.setattr(launcher, "alive", lambda pid: True)
+    stopped = []
+    monkeypatch.setattr(launcher, "stop", stopped.append)
     assert launcher.launch(["--stop"]) == 0
-    assert "isn't running" in capsys.readouterr().out
+    assert capsys.readouterr().out == "Stopped the page on port 8501.\n"
+    assert stopped == [4242] and not launcher.PIDFILE.exists()

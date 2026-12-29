@@ -61,7 +61,7 @@ def test_at_a_flat_price_the_line_is_net_worth_without_the_markets_part(tmp_path
     worth = queries.net_worth(date(2027, 2, 1), db_path)
     flat = queries.index_line(worth, dict.fromkeys(PRICES, 77.0), db_path)
     assert flat["2026-12"] == worth["total"]["2026-12"] == 3150.0
-    assert flat["2027-01"] == worth["total"]["2027-01"] + 400  # the brokerage's old reading misses January's transfer
+    assert flat["2027-01"] == worth["total"]["2027-01"]  # January's transfer is on top of the brokerage's old reading
 
 
 def test_on_the_start_day_the_line_is_net_worth(tmp_path, monkeypatch):
@@ -123,12 +123,65 @@ def test_money_net_worth_counts_is_in_the_line_once(tmp_path, monkeypatch, rows,
     assert set(flat_gap(database(tmp_path, rows=rows, readings=given), date(2027, 2, 5)).values()) == {0.0}
 
 
+@pytest.mark.parametrize("first_read", ["2027-01-04", "2027-01-20"])  # stands for the month end; estimated back to it
+def test_a_start_on_a_month_end_counts_the_accounts_net_worth_does(tmp_path, monkeypatch, first_read):
+    """Net worth's point on such a day also has the accounts first read after it, so the line has them from there on."""
+    start = date(2026, 12, 31)
+    start_on(monkeypatch, start)
+    db_path = database(tmp_path, rows=(
+        row("old", OWN, "2026-10-01", 5.0, "investment", None),  # Fidelity's history reaches back over the start
+        row("plan", "fidelity_401k", "2027-01-03", 200.0, "retirement", None),
+        row("pay", CASH, "2027-01-02", 700.0, "income", None), row("food", "amex", "2027-01-10", -80.0, "groceries", None),
+    ), readings=((OWN, "2026-12-31", 2000.0), ("fidelity_401k", first_read, 5200.0), (CASH, first_read, 1700.0),
+                 ("amex", first_read, -300.0)))
+    worth = queries.net_worth(date(2027, 2, 1), db_path)
+    assert worth["start_point"] is None and worth["months"] == ["2026-12", "2027-01"]
+    drawn = line(db_path, date(2027, 2, 1))
+    assert drawn["2026-12"] == worth["total"]["2026-12"]
+    held = 2000 + 5000 + 1000
+    assert drawn["2027-01"] == pytest.approx(held * 150 / 120 + 900 * 150 / 125 + worth["by_account"]["amex"]["2027-01"], abs=0.01)
+    assert set(flat_gap(db_path, date(2027, 2, 1)).values()) == {0.0}
+
+
+@pytest.mark.parametrize("first_read", ["2027-01-04", "2027-01-20"])
+def test_an_account_first_read_at_a_loss_arrives_at_zero_as_in_net_worth(tmp_path, monkeypatch, first_read):
+    """Its balance before the money came is never below zero, so the loss is January's, in net worth alone."""
+    start_on(monkeypatch, START)
+    db_path = database(tmp_path, rows=(row("old", OWN, "2026-10-01", 5.0, "investment", None),
+                                       row("out", CASH, "2027-01-02", -1000.0), row("in", OWN, "2027-01-02", 1000.0)),
+                       readings=((CASH, "2026-12-26", 3000.0), (OWN, first_read, 900.0)))
+    assert flat_gap(db_path, date(2027, 2, 1)) == {"2026-12": 0.0, "2027-01": 100.0}
+
+
+@pytest.mark.parametrize(("rows", "given"), [
+    ((row("clinic", HSA, "2027-01-02", -50.0, "health", None),), ((HSA, "2027-01-04", 2950.0),)),
+    ((row("clinic", HSA, "2027-01-02", -50.0, "health", None),), ((HSA, "2026-12-20", 3000.0), (HSA, "2027-01-04", 2950.0))),
+    ((row("clinic", HSA, "2027-01-02", -50.0, "health", None),), ((HSA, "2026-12-31", 3000.0), (HSA, "2027-01-04", 2950.0))),
+    ((row("pay", OWN, "2027-01-02", 3000.0, "income", None), row("in", OWN, "2027-01-03", 200.0)), ((OWN, "2027-01-04", 4200.0),)),
+    ((row("old", OWN, "2026-10-01", 5.0, "investment", None), row("pay", OWN, "2027-01-08", 3000.0, "income", None)),
+     ((OWN, "2027-01-20", 4000.0),)),
+])
+def test_what_a_reading_after_a_month_end_start_holds_is_not_counted_again(tmp_path, monkeypatch, rows, given):
+    start_on(monkeypatch, date(2026, 12, 31))
+    db_path = database(tmp_path, rows=rows, readings=(*given, (given[0][0], "2027-02-27", given[-1][2])))
+    assert set(flat_gap(db_path, date(2027, 3, 5)).values()) == {0.0}
+
+
 def test_interest_on_cash_does_not_earn_beside_the_fund(tmp_path, monkeypatch):
     start_on(monkeypatch, START)
     db_path = database(tmp_path, rows=(
         row("div", CASH, "2027-01-29", 60.0, "investment", None, "DIVIDEND RECEIVED FIDELITY GOVERNMENT MONEY MARKET (SPAXX)"),
     ), readings=((CASH, "2026-12-26", 20000.0), (CASH, "2027-01-29", 20060.0)))
     assert line(db_path, date(2027, 2, 1))["2027-01"] == 30000.0
+
+
+def test_buying_and_selling_in_a_cash_account_does_not_move_the_line(tmp_path, monkeypatch):
+    start_on(monkeypatch, START)
+    db_path = database(tmp_path, rows=(
+        row("buy", CASH, "2026-12-28", -500.0, "investment", None, "YOU BOUGHT ACME DIVIDEND FUND"),
+        row("sell", CASH, "2027-01-08", 500.0, "investment", None, "YOU SOLD ACME DIVIDEND FUND"),
+    ), readings=((CASH, "2026-12-26", 1000.0),))
+    assert set(flat_gap(db_path, date(2027, 2, 1)).values()) == {0.0}
 
 
 # ---------------------------------------------------------------- the prices
@@ -170,6 +223,24 @@ def test_the_question_holds_the_fund_and_the_days_and_nothing_else(monkeypatch):
     assert seen[0].header_items() == [("User-agent", "Mozilla/5.0")] and seen[0].data is None
 
 
+@pytest.mark.parametrize(("limit", "most"), [("MOST_BYTES", 5), ("MOST_SECONDS", -1)])
+def test_an_answer_too_long_or_too_slow_is_given_up(monkeypatch, limit, most):
+    class Endless:
+        def __enter__(self): return self
+        def __exit__(self, *_): return None
+        def __init__(self): self.left = 10
+        def read1(self, _):
+            self.left -= 1
+            return b"{}" if self.left else b""
+
+    monkeypatch.undo()  # the real fetch, with only the connection made up
+    monkeypatch.setattr(fund_prices, "urlopen", lambda request, timeout: Endless())
+    assert fund_prices.fetch(date(2026, 12, 12), date(2026, 12, 28)) == b"{}" * 9
+    monkeypatch.setattr(fund_prices, limit, most)
+    with pytest.raises(OSError, match="too long an answer"):
+        fund_prices.fetch(date(2026, 12, 12), date(2026, 12, 28))
+
+
 def test_prices_are_asked_for_once_and_kept(monkeypatch):
     asked = answers(monkeypatch, yahoo(PRICES), yahoo(PRICES))
     assert fund_prices.prices(START, NOW.date(), NOW) == PRICES
@@ -206,6 +277,13 @@ def test_an_answer_with_less_than_the_kept_one_is_not_taken(monkeypatch):
     fund_prices.prices(START, NOW.date(), NOW)
     assert fund_prices.prices(START, NOW.date(), NOW + timedelta(hours=21)) == PRICES
     assert fund_prices.prices(START, NOW.date(), NOW + timedelta(hours=23)) == PRICES
+
+
+def test_an_earlier_start_the_kept_prices_cover_needs_no_answer(monkeypatch):
+    answers(monkeypatch, yahoo(PRICES), OSError("down"))
+    fund_prices.prices(START, NOW.date(), NOW)
+    earlier = START - timedelta(days=1)
+    assert min(PRICES) <= earlier and fund_prices.prices(earlier, NOW.date(), NOW) == PRICES
 
 
 def test_no_answer_and_nothing_kept_gives_no_prices(monkeypatch):

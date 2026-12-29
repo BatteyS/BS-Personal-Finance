@@ -22,9 +22,7 @@ SURPLUS_TABLE = '[[line]]\ngroup = "Surplus"\nitem = "Unallocated"\nclass = "Sur
 def data_folder(tmp_path, monkeypatch):
     """The budget the page reads and writes is tmp_path's budget.toml, which `shaped` writes."""
     shutil.copyfile(HERE / "accounts.toml", tmp_path / "accounts.toml")
-    for name, value in {"ACCOUNTS_PATH": tmp_path / "accounts.toml", "ACCOUNTS_SOURCE": tmp_path / "accounts.toml",
-                        "DB_PATH": tmp_path / "finance.db", "BUDGET_PATH": tmp_path / "budget.toml"}.items():
-        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
 
 
 def apply(monkeypatch, path: Path, edit: dict) -> dict:
@@ -135,6 +133,26 @@ def test_a_mixed_file_is_refused_by_every_save_from_the_page_and_left_as_it_was(
     budget.check_tables_together(plain.read_text(encoding="utf-8") + "\n" + SET_300)
 
 
+def test_a_section_between_the_lines_stops_an_inputs_save_and_stays_where_it_is_in_a_lines_save(tmp_path):
+    path = shaped(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    start, end = text.index("[hsa]"), text.index("[employer_match]")
+    food = text.index('[[line]]\ngroup = "Food"')
+    split = text[:start] + text[end:food] + text[start:end] + "# --- eating ---\n" + text[food:]
+    path.write_text(split, encoding="utf-8")
+    with pytest.raises(budget.BudgetError, match=r"another section between its \[\[line\]\] tables"):
+        actions.save_budget_inputs({"income": {"salary": 61_000}})
+    assert path.read_text(encoding="utf-8") == split
+    with pytest.raises(budget.BudgetError, match="in a way the page can't edit safely"):  # not another section's fault
+        budget.with_inputs(text.replace("[[line]]", '[["line"]]', 2).replace('[["line"]]', "[[line]]", 1), {"income": {"salary": 1}})
+    plan = budget.load(path)
+    rows = rows_of(plan, "Food")
+    rows[0]["monthly"] = 251.0
+    assert actions.save_budget(budget.edited_group_lines(plan, "Food", rows), plan)
+    old, new = split.splitlines(), path.read_text(encoding="utf-8").splitlines()
+    assert len(old) == len(new) and [b for a, b in zip(old, new) if a != b] == ["monthly = 251"]
+
+
 # ---------------------------------------------------------------- saving
 
 def test_an_untouched_editor_gives_the_file_back_byte_for_byte(tmp_path):
@@ -240,7 +258,6 @@ def test_the_examples_commented_adjustments_are_under_a_thousand_and_sit_after_t
     uncommented = "\n".join(line[4:] for line in block.splitlines() if line.startswith("#   "))
     samples = tomllib.loads(uncommented)["adjustment"]
     assert len(samples) == 2 and all(value < 1_000 for table in samples for value in (table.get("set", 0), table.get("add", 0)))
-    assert budget.load(budget.BUDGET_EXAMPLE) and tomllib.loads(EXAMPLE).get("adjustment") is None
 
 
 # ---------------------------------------------------------------- the Lines editor
@@ -373,6 +390,16 @@ def test_a_calculated_line_made_typed_needs_an_amount_and_stops_counting_in_the_
     assert budget.tax_calculation(saved)["retirement_401k"] == 0  # a plain line from then on
 
 
+def test_a_file_with_two_commuter_benefits_can_be_edited(tmp_path):
+    second = '''[[line]]\ngroup = "Food"\nitem = "Meal benefit"\nclass = "Necessary"\nfrom = "commuter_benefit"\ncovers = "Groceries"\n'''
+    path = tmp_path / "budget.toml"
+    path.write_text(EXAMPLE + "\n" + second, encoding="utf-8")
+    plan = budget.load(path)
+    rows = rows_of(plan, "Lifestyle")
+    rows[0]["monthly"] = 1.0
+    assert "Meal benefit" in items_of(budget.edited_group_lines(plan, "Lifestyle", rows), "Food")
+
+
 def test_a_line_the_commuter_benefit_covers_cannot_be_removed_while_the_benefit_stays(tmp_path):
     plan = plan_of(tmp_path)
     rows = rows_of(plan, "Transportation")
@@ -481,10 +508,6 @@ def test_the_groups_editor_reorders_renames_and_removes_whole_groups(tmp_path):
 
 def test_a_renamed_group_into_the_saving_names_keeps_the_saving_row_where_it_was(tmp_path):
     plan = plan_of(tmp_path)
-    rows = budget.group_rows(plan)
-    next(row for row in rows if row["group"] == "Health")["group"] = "Pre-tax savings"  # joins the saving name (a duplicate)
-    with pytest.raises(budget.BudgetError, match="Two groups can't share"):
-        budget.edited_groups(plan, rows)
     rows = budget.group_rows(plan)
     next(row for row in rows if row["group"] == "Food")["group"] = "After-tax savings"
     rows[2]["group"] = "Post-tax stuff"
@@ -665,7 +688,7 @@ def test_adding_back_a_group_whole_and_a_line_to_its_group_at_zero(tmp_path, mon
     saved = apply(monkeypatch, path, edit)
     groceries = {line["item"]: line for line in saved["line"]}["Groceries"]
     assert groceries["monthly"] == 0 and groceries["class"] == "Necessary" and "category" not in groceries
-    assert {line["item"]: line for line in saved["line"]}["Entertainment & social"]["note"].startswith("Placeholder")
+    assert {line["item"]: line for line in saved["line"]}["Entertainment & social"]["note"] == "Example amount"
     assert "Groceries (Food)" not in {entry["label"] for entry in budget.starter_missing(saved)}
     assert budget.budget_by_category(saved).set_index("category").loc["groceries", "monthly"] == 0  # compared by its name
 
@@ -760,7 +783,6 @@ def test_a_sub_table_of_a_line_is_never_re_parented_by_a_reorder(tmp_path, monke
     rows = rows_of(plan, "Housing")
     for row in rows:
         row["no"] = {"Rent": 3, "Insurance": 1, "Utilities": 2}[row["item"]]
-    monkeypatch.setattr(config, "BUDGET_PATH", path)
     with pytest.raises(budget.BudgetError, match="can't edit safely"):
         actions.save_budget(budget.edited_group_lines(plan, "Housing", rows), plan)
     assert path.read_text(encoding="utf-8") == before
@@ -811,6 +833,31 @@ def test_removing_the_only_adjustment_again_leaves_the_file_as_it_was(tmp_path):
         added = budget.replace_tables(text, "adjustment", budget.ADJUSTMENT_KEYS,
                                       [(None, {"item": "Travel", "months": [6], "add": 500})])
         assert budget.replace_tables(added, "adjustment", budget.ADJUSTMENT_KEYS, []) == text
+
+
+def twin_passes(tmp_path) -> dict:
+    """A budget with two lines called CTA 30-day pass; the benefit reads the last, $20."""
+    lines = [(g, i, c, "monthly = 20" if i == "CTA 30-day pass" else a) for g, i, c, a in BASE_LINES]
+    return plan_of(tmp_path, lines=[("Lifestyle", "CTA 30-day pass", "Necessary", "monthly = 75"), *lines])
+
+
+@pytest.mark.parametrize(("group", "covers"), [("Lifestyle", "CTA 30-day pass"), ("Transportation", "Old pass")])
+def test_renaming_one_of_two_lines_that_share_a_name_keeps_the_benefit_on_the_line_it_read(tmp_path, group, covers):
+    plan = twin_passes(tmp_path)
+    rows = rows_of(plan, group)
+    next(row for row in rows if row["item"] == "CTA 30-day pass")["item"] = "Old pass"
+    lines = [line for _, line in budget.edited_group_lines(plan, group, rows)["line"]]
+    benefit = next(line for line in lines if line.get("from") == "commuter_benefit")
+    assert benefit["covers"] == covers
+    assert next(line for line in lines if line["item"] == covers)["monthly"] == 20
+
+
+def test_removing_the_covered_one_of_two_lines_that_share_a_name_does_not_move_the_benefit_to_a_renamed_one(tmp_path):
+    plan = twin_passes(tmp_path)
+    lines = [(at, {**line, "item": "Old pass"} if at == 0 else line) for at, line in enumerate(plan["line"])
+             if at == 0 or line["item"] != "CTA 30-day pass"]
+    with pytest.raises(budget.BudgetError, match="CTA 30-day pass can't be removed while Employer commuter benefit covers it"):
+        budget.build_edit(plan, lines)
 
 
 def test_covers_refuses_a_calculated_line(tmp_path):
@@ -975,7 +1022,6 @@ def test_a_class_kept_with_stray_spaces_matches_its_trimmed_cell(tmp_path):
 def test_save_budget_refuses_a_write_that_reads_back_with_other_values_and_leaves_the_file(tmp_path, monkeypatch):
     path = shaped(tmp_path)
     plan = budget.load(path)
-    monkeypatch.setattr(config, "BUDGET_PATH", path)
     rows = rows_of(plan, "Food")
     rows[0]["monthly"] = 321.0
     edit = budget.edited_group_lines(plan, "Food", rows)

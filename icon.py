@@ -38,6 +38,8 @@ Safari keeps each icon address's picture for good, and in a tab in front it can 
 script names, such as the home-screen icon dashboard.py adds: an unversioned apple-touch-icon.png
 kept Safari's tab on the old green ring after the icon turned gold. So every icon address the page
 names, in its markup or by script, carries version().
+
+--favicon also puts a small stylesheet beside them (arrival_css), named in Streamlit's page the same way.
 """
 
 from __future__ import annotations
@@ -61,14 +63,15 @@ BACKGROUND = tokens.rgb("bg")  # the site's background, #17120d
 TOP = tokens.rgb("surface-2")  # #2c241c: the filled square fades from this at the top to BACKGROUND
 RING = tokens.rgb("accent")    # #f2c14e, its gold
 SLICE = tokens.rgb("text")     # #f2e9d8, its cream text
-ICONSET_SIZES = [16, 32, 64, 128, 256, 512, 1024]
+ICONSET_SIZES = [16, 32, 64, 128, 256, 512]
 ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
 FAVICON_SIZE = 64  # sharp in a tab on a Retina screen
 TOUCH_SIZE = 180   # the home-screen icon's, which Safari's Favorites show too
 # The tab icon's link in Streamlit's own page, with or without a version already on it, and the
-# home-screen icon's link install_favicon puts after it, if it's there yet.
+# home-screen icon's and the arrival stylesheet's links install_favicon puts after it, if they're there yet.
 FAVICON_LINK = re.compile(r'<link rel="shortcut icon" href="\./favicon\.png[^"]*" />'
-                          r'(<link rel="apple-touch-icon" href="[^"]*" />)?')
+                          r'(<link rel="apple-touch-icon" href="[^"]*" />)?'
+                          r'(<link rel="stylesheet" href="\./arrival\.css[^"]*" />)?')
 
 
 def inside_rounded_square(x: float, y: float, size: float, radius: float) -> bool:
@@ -128,7 +131,7 @@ def draw(size: int, square: bool = False) -> bytes:
 def write_iconset(folder: Path) -> None:
     """Every size macOS's iconutil wants: icon_16x16.png, icon_16x16@2x.png and so on."""
     folder.mkdir(parents=True, exist_ok=True)
-    for size in ICONSET_SIZES[:-1]:
+    for size in ICONSET_SIZES:
         (folder / f"icon_{size}x{size}.png").write_bytes(draw(size))
         (folder / f"icon_{size}x{size}@2x.png").write_bytes(draw(size * 2))
 
@@ -161,6 +164,31 @@ def version() -> str:
     return hashlib.sha256(draw(FAVICON_SIZE, square=True)).hexdigest()[:12]
 
 
+def arrival_css() -> str:
+    """The stylesheet that lets the page fade in once instead of showing itself piece by piece. Streamlit draws
+    its page before the app's own style arrives, so this one has to be there from the start. It keeps the
+    page out of sight until dashboard.py's style (MOTION_CSS) finds the tabs and fades it in, and for 2.5
+    seconds at most: after that the page shows by itself, whatever happened, and --pf-seen turns a late
+    fade into none, so that nothing in sight vanishes. A page that stands in for the
+    app (a restart needed, a setup file that can't be read) has no style of its own and fades in from here.
+    It also gives the page its background color from the first moment: Streamlit's own page is white, then
+    wears Streamlit's default theme for a moment before the app's arrives, hence the !important."""
+    modes = tokens.read()
+    waiting = ":root:not([data-arrived])"
+    return (f"body {{background: {modes['light']['bg']} !important;}}\n"
+            f"@media (prefers-color-scheme: dark) {{body {{background: {modes['dark']['bg']} !important;}}}}\n"
+            "@media (prefers-reduced-motion: no-preference) {\n"
+            f"  {waiting} {{--pf-arrive: pf-arrive; --pf-dim: 1;}}\n"  # --pf-dim: the first tab doesn't fade as well
+            f"  {waiting} [data-testid='stApp'] {{animation: pf-hold 2.5s;}}\n"
+            f"  {waiting} body:has([data-testid='stApp']) {{animation: pf-seen 1s 2.5s forwards;}}\n"
+            f"  {waiting} [data-testid='stApp']:has(.st-key-standin, [data-testid='stException'])"
+            f" {{animation: pf-arrive {modes['dark']['motion-long']} {modes['dark']['motion-ease']};}}\n"
+            "}\n"
+            "@keyframes pf-hold {from, to {opacity: 0;}}\n"
+            "@keyframes pf-seen {from, to {--pf-seen: 1;}}\n"
+            "@keyframes pf-arrive {from {opacity: var(--pf-seen, 0);}}\n")
+
+
 def replace_file(file: Path, data: bytes) -> None:
     """Write a file as a new one put in the old one's place, never into the old one: uv hard-links a
     package's files from its cache, so writing into one would change it in every environment here."""
@@ -175,27 +203,26 @@ def replace_file(file: Path, data: bytes) -> None:
 
 
 def install_favicon(static: Path | None = None) -> bool:
-    """Make the browser tab and Safari's Favorites show the app's icon: write it over favicon.png in
-    Streamlit's own static folder (or `static`), and the home-screen icon beside it as
-    apple-touch-icon.png, and have its page name both, at favicon.png?v=<the icon's hash> and
-    apple-touch-icon.png?v=<the same>, each unless it's so already. Returns whether anything
-    changed. A Streamlit that can't be written to (a container's, owned by root) raises OSError:
-    the Dockerfile does it while it builds instead."""
+    """Put the tab icon, the home-screen icon and the arrival stylesheet in Streamlit's own static folder
+    (or `static`) and name them in its page, each unless it's so already. Returns whether anything
+    changed. A Streamlit that can't be written to (a container's, owned by root) raises OSError."""
     static = static or streamlit_static()
     if static is None or not static.is_dir():
         return False
     changed = False
-    for name, size in (("favicon.png", FAVICON_SIZE), ("apple-touch-icon.png", TOUCH_SIZE)):
-        image = draw(size, square=True)
+    style = arrival_css().encode("utf-8")
+    for name, data in (("favicon.png", draw(FAVICON_SIZE, square=True)), ("apple-touch-icon.png", draw(TOUCH_SIZE, square=True)),
+                       ("arrival.css", style)):
         file = static / name
-        if not file.exists() or file.read_bytes() != image:
-            replace_file(file, image)
+        if not file.exists() or file.read_bytes() != data:
+            replace_file(file, data)
             changed = True
     page = static / "index.html"
     if page.exists():
         html = page.read_text(encoding="utf-8")
         links = (f'<link rel="shortcut icon" href="./favicon.png?v={version()}" />'
-                 f'<link rel="apple-touch-icon" href="./apple-touch-icon.png?v={version()}" />')
+                 f'<link rel="apple-touch-icon" href="./apple-touch-icon.png?v={version()}" />'
+                 f'<link rel="stylesheet" href="./arrival.css?v={hashlib.sha256(style).hexdigest()[:12]}" />')
         linked = FAVICON_LINK.sub(lambda found: links, html)
         if linked != html:
             replace_file(page, linked.encode("utf-8"))

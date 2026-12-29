@@ -4,7 +4,8 @@
 
 FROM python:3.12-slim
 
-# uv, from its own image, pinned to the version the laptop runs.
+# uv, from its own image, pinned to the version the laptop runs. install.sh and install.ps1 fetch
+# the same one: raise all three together.
 COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /uvx /usr/local/bin/
 
 ENV FINANCE_DATA_DIR=/data \

@@ -19,9 +19,7 @@ import formats
 from test_budget import budget_file
 from test_edit_assumptions import open_page
 from test_formats import CARD_LAYOUT
-from test_receipts_itemize_ui import lines_of, store_rows
-
-ROW = ("r1", "amex", "2026-10-06", -50.0, "HARDWARE STORE 12", "uncategorized")
+from test_receipts_itemize_ui import ROW, lines_of, store_rows
 
 
 @pytest.fixture(autouse=True)

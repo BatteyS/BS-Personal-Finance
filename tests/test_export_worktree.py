@@ -179,6 +179,46 @@ def test_an_export_into_a_clone_keeps_what_its_git_does_not_track(repos, tmp_pat
     assert all(path.is_file() for path in kept)
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["a file", "a link"])
+def test_an_export_never_writes_over_a_file_the_clone_does_not_track(repos, tmp_path, linked):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    clone, outside = tmp_path / "public", tmp_path / "outside.txt"
+    git(tmp_path, tmp_path, "clone", "-q", str(main), str(clone))
+    (main / "hosts.py").write_text("exported\n", encoding="utf-8")
+    git(tmp_path, main, "add", ".")
+    git(tmp_path, main, "commit", "-q", "-m", "a new file")
+    outside.write_text("mine", encoding="utf-8")
+    if linked:
+        (clone / "hosts.py").symlink_to(outside)
+    else:
+        (clone / "hosts.py").write_text("mine", encoding="utf-8")
+    assert_left_alone(run(tmp_path, main, str(clone)), "would write: hosts.py")
+    assert (clone / "hosts.py").read_text(encoding="utf-8") == outside.read_text(encoding="utf-8") == "mine"
+
+
+def test_an_export_writes_the_commit_it_checked_when_the_ref_moves_meanwhile(repos, tmp_path):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    git(tmp_path, main, "branch", "feed")
+    git(tmp_path, main, "switch", "-q", "-c", "later")
+    plant(main, NAME)
+    git(tmp_path, main, "commit", "-q", "-a", "-m", "planted")
+    git(tmp_path, main, "switch", "-q", "main")
+    target = tmp_path / "public"
+    code = f"""import pathlib, subprocess, export_public
+scan = export_public.scan
+def moved(*args):
+    hits = scan(*args)
+    subprocess.run(["git", "branch", "-f", "feed", "later"], check=True)
+    return hits
+export_public.scan = moved
+raise SystemExit(export_public.export(pathlib.Path({str(target)!r}), "feed"))"""
+    result = subprocess.run([sys.executable, "-c", code], cwd=main, env=environment(tmp_path), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert (target / "README.md").read_text(encoding="utf-8") == "Nothing of anyone's.\n"
+
+
 def test_an_export_never_deletes_through_a_link_out_of_the_clone(repos, tmp_path):
     main, _ = repos
     personal_files(main / "data", NAME, AMOUNT)
@@ -190,6 +230,7 @@ def test_an_export_never_deletes_through_a_link_out_of_the_clone(repos, tmp_path
     git(tmp_path, clone, "commit", "-q", "-m", "a folder")
     (clone / "old").rename(elsewhere)
     (clone / "old").symlink_to(elsewhere)
+    git(tmp_path, clone, "update-index", "--assume-unchanged", "old/notes.md")  # else git calls it a change, which stops an export
     result = run(tmp_path, main, str(clone))
     assert result.returncode == 0, result.stderr
     assert (elsewhere / "notes.md").is_file()
@@ -224,6 +265,8 @@ def test_an_export_writes_the_commit_and_its_label_and_removes_what_the_export_n
     assert (clone / "README.md").stat().st_mode & 0o777 == 0o644
     assert git(tmp_path, clone, "rev-parse", "HEAD") == last
 
+    git(tmp_path, clone, "add", ".")
+    git(tmp_path, clone, "commit", "-q", "-m", "this export")
     result = run(tmp_path, main, "--ref", "some-branch", str(clone))  # no label: the last one stays
     assert result.returncode == 0, result.stderr
     assert (clone / "VERSION").read_text(encoding="utf-8") == "BS-Personal-Finance-v1.20\n"
@@ -240,3 +283,106 @@ def test_an_export_fills_a_missing_or_an_empty_folder(repos, tmp_path, exists):
     assert result.returncode == 0, result.stderr
     assert "No server.url in the data folder" in result.stdout  # said, but never in the way
     assert (target / "README.md").is_file() and not (target / "VERSION").exists() and not (target / "data").exists()
+
+
+def assert_left_alone(result: subprocess.CompletedProcess, why: str) -> None:
+    assert result.returncode == 1 and "Not exported" in result.stderr and why in result.stderr, result.stdout + result.stderr
+    assert not result.stdout and "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("target", ["main", "worktree"])
+def test_an_export_never_goes_into_a_checkout_of_this_repository(repos, tmp_path, target):
+    main, worktree = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    checkout = main if target == "main" else worktree
+    (checkout / "private.md").write_text("Not in the engine.\n", encoding="utf-8")
+    git(tmp_path, checkout, "add", ".")
+    git(tmp_path, checkout, "commit", "-q", "-m", "a private file")
+    assert_left_alone(run(tmp_path, checkout, "."), "checkout of this repository")
+    assert_left_alone(run(tmp_path, main, str(checkout)), "checkout of this repository")
+    assert (checkout / "private.md").is_file()
+
+
+def test_an_export_never_goes_into_another_projects_clone(repos, tmp_path):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    other = tmp_path / "other-project"
+    other.mkdir()
+    (other / "app.py").write_text("made up", encoding="utf-8")
+    git(tmp_path, other, "init", "-q")
+    git(tmp_path, other, "add", ".")
+    git(tmp_path, other, "commit", "-q", "-m", "first")
+    assert_left_alone(run(tmp_path, main, str(other)), "no earlier export")
+    assert {path.name for path in other.iterdir()} == {".git", "app.py"}
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_an_export_never_goes_over_changes_that_are_not_committed(repos, tmp_path, staged):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    clone = tmp_path / "public"
+    git(tmp_path, tmp_path, "clone", "-q", str(main), str(clone))
+    (clone / "README.md").write_text("Not committed yet.\n", encoding="utf-8")
+    if staged:
+        git(tmp_path, clone, "add", ".")
+    assert_left_alone(run(tmp_path, main, str(clone)), "not committed")
+    assert (clone / "README.md").read_text(encoding="utf-8") == "Not committed yet.\n"
+
+
+def test_an_export_fills_a_clone_that_has_no_commit_yet(repos, tmp_path):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    clone = tmp_path / "public"
+    clone.mkdir()
+    git(tmp_path, clone, "init", "-q")
+    result = run(tmp_path, main, str(clone))
+    assert result.returncode == 0, result.stderr
+    assert (clone / "README.md").is_file()
+
+
+def test_a_file_with_an_accent_in_its_name_is_checked_and_exported(repos, tmp_path):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    (main / "tests").mkdir()
+    (main / "tests" / "caf\u00e9.py").write_text("made up\n", encoding="utf-8")
+    git(tmp_path, main, "add", ".")
+    git(tmp_path, main, "commit", "-q", "-m", "an accent")
+    target = tmp_path / "public"
+    result = run(tmp_path, main, str(target))
+    assert result.returncode == 0, result.stderr
+    assert (target / "tests" / "caf\u00e9.py").read_text(encoding="utf-8") == "made up\n"
+
+    (main / "tests" / "caf\u00e9.py").write_text(f"{NAME}\n", encoding="utf-8")
+    (main / "tests" / "th\u00e9.py").write_text(f"{NAME}\n", encoding="utf-8")  # one git doesn't track yet
+    result = run(tmp_path, main, "--check")
+    assert result.returncode == 1 and result.stderr.count(".py:1: an account in accounts.toml") == 2, result.stderr
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux takes any bytes as a file's name")
+def test_a_file_name_that_is_not_utf_8_is_exported_as_it_is(repos, tmp_path):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    (main / "tests").mkdir()
+    name = os.fsdecode(b"caf\xe9.py")
+    (main / "tests" / name).write_text("made up\n", encoding="utf-8")
+    git(tmp_path, main, "add", ".")
+    git(tmp_path, main, "commit", "-q", "-m", "an old name")
+    result = run(tmp_path, main, "--check")
+    assert result.returncode == 0, result.stderr
+    result = run(tmp_path, main, str(tmp_path / "public"))
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "public" / "tests" / name).is_file()
+
+
+def test_a_binary_file_passes_the_check_and_is_exported_byte_for_byte(repos, tmp_path):
+    main, _ = repos
+    personal_files(main / "data", NAME, AMOUNT)
+    picture = b"\x89PNG\r\n\x1a\n\x00\xff\xfe"
+    (main / "assets").mkdir()
+    (main / "assets" / "dot.png").write_bytes(picture)
+    git(tmp_path, main, "add", ".")
+    git(tmp_path, main, "commit", "-q", "-m", "a picture")
+    assert run(tmp_path, main, "--check").returncode == 0
+    result = run(tmp_path, main, str(tmp_path / "public"))
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "public" / "assets" / "dot.png").read_bytes() == picture

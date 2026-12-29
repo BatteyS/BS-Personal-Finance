@@ -110,9 +110,8 @@ def prices(start: date, today: date | None = None, now: datetime | None = None) 
                 if min(found) > start or (covered and state["prices"] and max(found) < max(state["prices"])):
                     raise ValueError("an answer with less than the kept one")
                 state = {"first": first, "asked": now, "failed": None, "prices": found}
-                covered = True
             except Exception:  # noqa: BLE001: no answer, a refusal or something else must not take the tab down
                 state["failed"] = now
             _keep(state)
     known = state["prices"]
-    return known if covered and any(day <= start for day in known) else {}
+    return known if any(day <= start for day in known) else {}

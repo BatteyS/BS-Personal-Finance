@@ -5,7 +5,8 @@ does. See docs/spec.md, Budget.
     uv run budget.py --interview  # answer questions in the terminal; writes budget.toml
 
 The page edits the same file (the Edit switches on the Budget and Assumptions & taxes tabs), through
-with_inputs, with_lines, with_adjustments and with_classes, which keep its comments and layout. A
+with_inputs, with_lines, with_adjustments and with_classes, which keep its comments and layout, and
+the interview does too where the layout allows it (interview_text). A
 line's amount can change in some months ([[adjustment]], see month_amounts), and the classes and
 the lines that count as saving are the file's own ([[class]], `saving`).
 
@@ -27,6 +28,7 @@ import math
 import re
 import sys
 import tomllib
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -50,6 +52,8 @@ MONTHS = range(1, 13)
 REFERENCE_YEAR = 2026
 MIXED_TABLES = ("budget.toml mixes its [[line]], [[adjustment]] and [[class]] tables. Put each kind together, "
                 "lines first, and save again.")
+TABLES_SPLIT = ("budget.toml has another section between its [[line]] tables. Put the [[line]] tables together, "
+                "and save again.")
 UNUSUAL_LAYOUT = ("budget.toml writes a table in a way the page can't edit safely (an indented or quoted header, say, "
                   "or a line that looks like a header inside a multi-line string), so nothing was saved. Start each "
                   "[[line]], [[adjustment]] and [[class]] header at the beginning of its own line, without quotes, "
@@ -135,6 +139,9 @@ def load(path: Path) -> dict:
         where = f"{path.name}, line item {number} ({line.get('item') or 'no name'})"
         if not line.get("group") or not line.get("item"):
             raise BudgetError(f"{where}: each [[line]] needs a group and an item")
+        for key in ("group", "item", "note"):
+            if not isinstance(line.get(key, ""), str):
+                raise BudgetError(f"{where}: {key} must be text, in quotes")
         if line.get("class") not in names:
             raise BudgetError(f"{where}: class must be one of {', '.join(names)}")
         if "saving" in line and not isinstance(line["saving"], bool):
@@ -152,6 +159,15 @@ def load(path: Path) -> dict:
             raise BudgetError(f"{where}: covers must name the line item the benefit pays for")
         if line.get("category") not in (None, "", *config.spending_names()):
             raise BudgetError(f"{where}: category must be one of {', '.join(config.spending_names())}, or \"\"")
+    taken: dict[str, str] = {}
+    for line in lines:
+        source = line.get("from")
+        # two commuter benefits can each cover a line of their own, and the surplus has its own message below
+        if source in taken and source not in ("surplus", "commuter_benefit"):
+            raise BudgetError(f"{path.name}: {taken[source]} and {line['item']} both take {source}: a calculated source "
+                              "can be taken by one line only")
+        if source:
+            taken[source] = line["item"]
     if [line.get("from") for line in lines].count("surplus") != 1:
         raise BudgetError(f"{path.name}: exactly one line must take the surplus (from = \"surplus\")")
     check_adjustments(budget, path.name)
@@ -170,8 +186,8 @@ def check_shapes(budget: dict, name: str) -> None:
 
 
 def is_number(value) -> bool:
-    """Whether a value read from TOML is a number (TOML's true and false aren't)."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """Whether a value read from TOML is a number (TOML's true, false, nan and inf aren't)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < math.inf
 
 
 def class_names(budget: dict) -> list[str]:
@@ -399,7 +415,7 @@ def sources_taken(budget: dict) -> set[str]:
 
 
 TAX_INPUTS = {
-    "federal_income_tax": ("federal_standard_deduction",),
+    "federal_income_tax": ("federal_standard_deduction", "federal_brackets"),
     "social_security": ("social_security_rate", "social_security_wage_base"),
     "medicare": ("medicare_rate",),
     "illinois_income_tax": ("illinois_rate", "illinois_exemption"),
@@ -640,9 +656,10 @@ def counts_as_saving(line: dict) -> bool:
     return line["saving"] if "saving" in line else line["group"] in SAVING_GROUPS
 
 
-def surplus_monthly(lines: pd.DataFrame) -> float:
-    """The surplus class's total, the usual month, read from the lines."""
-    return lines.groupby("class")["monthly"].sum().get("Surplus", 0.0)
+def surplus_monthly(budget: dict, lines: pd.DataFrame) -> float:
+    """What the surplus line gets in the usual month, whatever class it is in and whatever shares that
+    class; below zero, the other lines add up to more than gross pay."""
+    return float(lines.loc[[line.get("from") == "surplus" for line in budget["line"]], "monthly"].iloc[0])
 
 
 def summary_by_class(budget: dict, lines: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -753,7 +770,7 @@ QUESTIONS = [
     ("tax", "federal_standard_deduction", "Federal standard deduction (single)", "dollars"),
     ("tax", "social_security_rate", "Social Security rate", "percent"),
     ("tax", "social_security_wage_base", "Social Security wage base", "dollars"),
-    ("tax", "medicare_rate", "Medicare rate", "percent"),
+    ("tax", "medicare_rate", "Medicare rate, without the extra 0.9% above $200,000", "percent"),
     ("tax", "illinois_rate", "Illinois income tax rate", "percent"),
     ("tax", "illinois_exemption", "Illinois personal exemption", "dollars"),
 ]
@@ -761,6 +778,8 @@ QUESTIONS = [
 # can: some employers add more than a dollar for each dollar.)
 FRACTIONS = {("employer_match", "cap_share_of_salary"), ("tax", "social_security_rate"), ("tax", "medicare_rate"),
              ("tax", "illinois_rate")}
+MOST = 1_000_000_000  # the largest number the interview takes
+OVER_100 = "That is more than 100%. Type a percent, like 6.2."
 LINE_KEYS = ["group", "item", "class", "monthly", "from", "covers", "saving", "category", "note"]
 
 
@@ -772,32 +791,57 @@ def shown(value: float, kind: str) -> str:
 
 
 def parse(answer: str, kind: str) -> float:
-    """A typed amount: "$24,500", "24500", "6.2%" or "6.2". Raises ValueError if it isn't a number."""
+    """A typed amount: "$24,500", "24500", "6.2%" or "6.2". Raises ValueError if it isn't
+    a number from zero to MOST ("nan" and "inf" aren't)."""
     number = float(answer.replace("$", "").replace(",", "").replace("%", "").replace("_", "").strip())
-    if number < 0:
-        raise ValueError("negative")
-    value = number / 100 if kind == "percent" else number
+    if not 0 <= number <= MOST:
+        raise ValueError("out of range")
+    value = from_percent(number) if kind == "percent" else number
     return int(value) if kind == "dollars" and value == int(value) else value
 
 
-def ask(question: str, default: float, kind: str, prompt=input, say=print) -> float:
-    """Ask for one amount until the answer is a number; Enter keeps the default."""
+def ask(question: str, default: float, kind: str, prompt=input, say=print, refusal=lambda value: None) -> float:
+    """Ask for one amount until the answer is a number the budget can use; Enter keeps the default.
+    `refusal` says what is wrong with a value, or gives None. The default is checked too: an answer
+    before it may have ruled it out."""
     unit = " %" if kind == "percent" else " $"
     while True:
         answer = prompt(f"{question}{unit} [{shown(default, kind)}]: ").strip()
-        if not answer:
-            return default
         try:
-            return parse(answer, kind)
+            value = parse(answer, kind) if answer else default
         except ValueError:
-            say("  Type a number, like 1,850 or 6.2, or press Enter to keep the value in brackets.")
+            say("  Type a number, like 1,850 or 6.2 and a billion at most, or press Enter to keep the value in brackets.")
+            continue
+        wrong = refusal(value)
+        if wrong is None:
+            return value
+        say(f"  {wrong}")
+
+
+def input_refusal(plan: dict, section: str, key: str, value: float) -> str | None:
+    """Why `load` would refuse this answer for an input, or None."""
+    if (section, key) in FRACTIONS and value > 1:
+        return OVER_100
+    if (section, key) == ("hsa", "employer") and value > plan["hsa"]["limit"]:
+        return f"It can't be more than the HSA limit, ${shown(plan['hsa']['limit'], 'dollars')}, which covers both."
+    return None
+
+
+def monthly_refusal(plan: dict, line: dict, monthly: float) -> str | None:
+    """Why `load` would refuse this amount for a line: its adjustments can't be paid for with it. Or None."""
+    lines = [{**other, "monthly": monthly} if other is line else other for other in plan["line"]]
+    try:
+        check_adjustments({**plan, "line": lines}, "budget.toml")
+    except BudgetError as error:
+        return str(error)
+    return None
 
 
 def ask_brackets(brackets: list[list[float]], prompt=input, say=print) -> list[list[float]]:
     """Keep the federal brackets, or type new ones from the lowest up."""
     say("Federal brackets (single):")
     for over, rate in brackets:
-        say(f"  over ${over:,.0f}: {rate:.0%}")
+        say(f"  over ${over:,.0f}: {shown(rate, 'percent')}%")
     if prompt("Keep these brackets? [Y/n]: ").strip().lower() not in ("n", "no"):
         return brackets
     typed: list[list[float]] = []
@@ -811,9 +855,13 @@ def ask_brackets(brackets: list[list[float]], prompt=input, say=print) -> list[l
             try:
                 over = parse(answer, "dollars")
             except ValueError:
-                say("  Type a number.")
+                say("  Type a number, a billion at most.")
                 continue
-        rate = ask(f"  Rate for income over ${over:,.0f}", typed[-1][1] if typed else 0.10, "percent", prompt, say)
+            if over <= typed[-1][0]:
+                say(f"  Each bracket starts above the one before it, ${typed[-1][0]:,.0f}.")
+                continue
+        rate = ask(f"  Rate for income over ${over:,.0f}", typed[-1][1] if typed else 0.10, "percent", prompt, say,
+                   lambda rate: OVER_100 if rate > 1 else None)
         typed.append([over, rate])
 
 
@@ -842,17 +890,18 @@ def ask_class(names: list[str], prompt=input, say=print) -> str:
 
 def interview(start: dict, prompt=input, say=print) -> dict:
     """Walk through every input and every typed line of a budget, defaulting to its current values,
-    and return the updated budget. Calculated lines are left as they are; new lines can be added."""
+    and return the updated budget. Calculated lines are left as they are; new lines can be added. Each
+    answer is checked as it is typed, so the save at the end has nothing left to refuse."""
     plan = copy.deepcopy(start)
     say("Press Enter to keep the value in brackets. Amounts can include $ and commas.\n")
     section_titles = {"income": "Income and savings", "hsa": "HSA", "employer_match": "Employer 401(k) match",
-                      "tax": "Tax parameters (check them against your spreadsheet's Assumptions tab)"}
+                      "tax": "Tax parameters (check them against the year's own figures)"}
     current = None
     for section, key, question, kind in QUESTIONS:
         if section != current:
             say(f"\n== {section_titles[section]}")
             current = section
-        plan[section][key] = ask(question, plan[section][key], kind, prompt, say)
+        plan[section][key] = ask(question, plan[section][key], kind, prompt, say, partial(input_refusal, plan, section, key))
     plan["tax"]["federal_brackets"] = ask_brackets(plan["tax"]["federal_brackets"], prompt, say)
 
     say("\n== Monthly line items (taxes, payroll savings, the premium and the commuter benefit are calculated)")
@@ -863,8 +912,10 @@ def interview(start: dict, prompt=input, say=print) -> dict:
         if line["group"] != group:
             say(f"-- {line['group']}")
             group = line["group"]
-        placeholder = " (a placeholder in your spreadsheet)" if "Placeholder" in line.get("note", "") else ""
-        line["monthly"] = ask(f"{line['item']}, monthly{placeholder}", line["monthly"], "dollars", prompt, say)
+        # "Placeholder in the spreadsheet" is what the example's note said until December 2026.
+        example = " (an example amount)" if line.get("note") in ("Example amount", "Placeholder in the spreadsheet") else ""
+        line["monthly"] = ask(f"{line['item']}, monthly{example}", line["monthly"], "dollars", prompt, say,
+                              partial(monthly_refusal, plan, line))
         if not line_category(line) and "category" not in line:
             line["category"] = ask_category(line["item"], prompt, say)
 
@@ -874,7 +925,13 @@ def interview(start: dict, prompt=input, say=print) -> dict:
         item = prompt("New line item name: ").strip()
         if not item:
             break
+        if any(line["item"] == item for line in plan["line"]):
+            say(f"  There is already a line called {item}. Give this one another name.")
+            continue
         group = prompt("  Group (for example Lifestyle): ").strip() or "Lifestyle"
+        if not (item + group).isprintable():  # a stray Backspace, say, which the file couldn't hold
+            say("  The name or the group has a character that can't be saved. Type the line again.")
+            continue
         kind = ask_class(class_names(plan), prompt, say)
         monthly = ask("  Monthly", 0, "dollars", prompt, say)
         plan["line"].insert(surplus_at, {"group": group, "item": item, "class": kind,
@@ -925,16 +982,47 @@ def dumps(plan: dict) -> str:
     return "\n".join(out)
 
 
-def save(plan: dict, path: Path) -> None:
-    """Write the budget to path, checking it first; a budget that doesn't load isn't written."""
+def interview_text(text: str, start: dict, plan: dict) -> str | None:
+    """The file's text with the interview's answers written into it, as the page's Save writes an edit,
+    so its comments, its layout and keys this code doesn't know stay. `start` is the budget read from
+    `text`, and `plan` what `interview` made of it. None when that can't be done: the file is laid out
+    in a way the page can't edit either, or the result doesn't read back as the plan."""
+    if plan == start:
+        return text
+    # The interview changes lines in place and adds new ones just above the surplus line.
+    surplus_at = next(index for index, line in enumerate(start["line"]) if line.get("from") == "surplus")
+    added = len(plan["line"]) - len(start["line"])
+    origins = [*range(surplus_at), *[None] * added, *range(surplus_at, len(start["line"]))]
+    lines = list(zip(origins, plan["line"]))
+    meant = plan
+    result = text.replace("\r\n", "\n")
+    try:
+        check_tables_together(result)
+        result = with_inputs(result, changed_inputs(start, {section: plan[section] for section in INPUTS}))
+        if plan["line"] != start["line"]:
+            result = with_lines(result, lines)
+            meant = {**plan, "line": [line for _, line in gathered(lines)]}
+        if tomllib.loads(result) != meant:
+            return None
+    except (BudgetError, tomlkit.exceptions.TOMLKitError, tomllib.TOMLDecodeError):
+        return None
+    return line_ends_of(text, result)
+
+
+def save(plan: dict, path: Path, text: str | None = None) -> None:
+    """Write the budget to path, checking it first; a budget that doesn't load isn't written. `text` is
+    the file's own text with the plan in it (interview_text); without it the file is written anew."""
     path.parent.mkdir(parents=True, exist_ok=True)
     trial = path.with_name(path.name + ".new")
-    trial.write_text(dumps(plan), encoding="utf-8")
+    if text is None:
+        trial.write_text(dumps(plan), encoding="utf-8")
+    else:
+        trial.write_text(text, encoding="utf-8", newline="")  # with the line ends it has
     try:
         load(trial)
-    except BudgetError:
+    except BudgetError as error:
         trial.unlink()
-        raise
+        raise BudgetError(str(error).replace(trial.name, path.name)) from None
     trial.replace(path)
 
 
@@ -1022,9 +1110,25 @@ def set_toml_value(table, key: str, value, render=toml_value) -> None:
     table[key] = new
 
 
+def bracket_origins(old: list, brackets: list[list[float]]) -> list[int | None]:
+    """For each bracket, the place in `old` of the pair it was edited from, or None when it's new: the
+    pair with its threshold, else with its rate, else one left over between the same neighbours. Both
+    lists go from the lowest up, so a match never crosses another."""
+    origins: list[int | None] = [None] * len(brackets)
+    for same in (lambda pair, bracket: pair[0] == bracket[0], lambda pair, bracket: pair[1] == bracket[1],
+                 lambda pair, bracket: True):
+        for at, bracket in enumerate(brackets):
+            if origins[at] is None:
+                after = max((origin for origin in origins[:at] if origin is not None), default=-1)
+                before = min((origin for origin in origins[at + 1:] if origin is not None), default=len(old))
+                origins[at] = next((index for index in range(after + 1, before) if same(old[index], bracket)), None)
+    return origins
+
+
 def set_brackets(table, brackets: list[list[float]]) -> None:
-    """The federal brackets, changed pair by pair in the list already there, so it keeps its layout
-    and comments, one pair to a line."""
+    """The federal brackets, changed pair by pair in the list already there, so it keeps its layout,
+    one pair to a line, and a comment on a bracket's own line beside it (one on the line above stays
+    where it is)."""
     old = table.get("federal_brackets")
     if old == brackets:
         return
@@ -1033,19 +1137,30 @@ def set_brackets(table, brackets: list[list[float]]) -> None:
         old.multiline(True)
         table["federal_brackets"] = old
         old = table["federal_brackets"]
-    for index, bracket in enumerate(brackets):
-        if index >= len(old):
-            old.append(tomlkit.value(toml_value(bracket)))
+    origins = bracket_origins(old, brackets)
+    for index in reversed(range(len(old))):
+        if index not in origins:
+            del old[index]
+    for index, (origin, bracket) in enumerate(zip(origins, brackets)):
+        if origin is None:
+            old.insert(index, tomlkit.value(toml_value(bracket)))
         elif old[index] != bracket:
             old[index] = tomlkit.value(toml_value(bracket))
-    while len(old) > len(brackets):
-        del old[len(brackets)]
+
+
+def line_ends_of(text: str, result: str) -> str:
+    """`result` with CRLF line ends when `text`, the file it was made from, has them."""
+    return result.replace("\r\n", "\n").replace("\n", "\r\n") if "\r\n" in text else result
 
 
 def with_inputs(text: str, inputs: dict[str, dict]) -> str:
     """budget.toml's text with new values for some of its inputs ({section: {key: value}}), keeping
-    its comments, its order and the way it writes everything else."""
+    its comments, its order and the way it writes everything else. A CRLF file stays CRLF. Raises
+    BudgetError where tomlkit would move a section that stands between two [[line]] tables."""
     document = tomlkit.parse(text)
+    before, after = ([block["name"] or "" for block in split_blocks(written)] for written in (text, tomlkit.dumps(document)))
+    if before != after:  # the same headers in another order, or one written in a way split_blocks doesn't read
+        raise BudgetError(TABLES_SPLIT if sorted(before) == sorted(after) else UNUSUAL_LAYOUT)
     for section, values in inputs.items():
         if section not in document:
             document[section] = tomlkit.table()
@@ -1054,7 +1169,7 @@ def with_inputs(text: str, inputs: dict[str, dict]) -> str:
                 set_brackets(document[section], value)
             else:
                 set_toml_value(document[section], key, value)
-    return tomlkit.dumps(document)
+    return line_ends_of(text, tomlkit.dumps(document))
 
 
 HEADER = re.compile(r"^\[(\[?)\s*([A-Za-z0-9_.\-]+)\s*\]\]?\s*(#.*)?$")
@@ -1077,7 +1192,7 @@ def split_blocks(text: str) -> list[dict]:
     return blocks
 
 
-def split_core(block: dict, last: bool = False) -> tuple[str, str]:
+def split_core(block: dict) -> tuple[str, str]:
     """A table block's text as (core, gap): the table itself, and what follows it up to the next
     header: the blank lines and any stand-alone comments set off by a blank line, which place_tables
     reads as a heading for the table after them. A comment directly under the table's last key stays
@@ -1097,12 +1212,14 @@ def split_core(block: dict, last: bool = False) -> tuple[str, str]:
 
 def insert_key(table, key: str, value, before: str, render=toml_value) -> None:
     """Add key to a tomlkit table just above the key `before` (and above the comment lines directly
-    over it), so a key the file lacked lands where the documented order puts it, not after the rest."""
+    over it), so a key the file lacked lands where the documented order puts it, not after the rest.
+    tomlkit has no public call for this. The table's `body` list is public, but its lookups by key don't
+    follow a change made there: write the document out and parse it again before reading the table."""
     body = table.value.body
     at = next(index for index, (name, _) in enumerate(body) if name is not None and name.key == before)
     while at and body[at - 1][0] is None and body[at - 1][1].as_string().lstrip().startswith("#"):
         at -= 1
-    table.value._insert_at(at, key, tomlkit.value(render(value)))
+    body.insert(at, (tomlkit.key(key), tomlkit.value(render(value))))
 
 
 def render_table(kind: str, keys: list[str], values: dict, render=toml_key_value) -> str:
@@ -1115,15 +1232,16 @@ def edit_table(core: str, kind: str, keys: list[str], values: dict) -> str:
     `keys` removed, through tomlkit so comments, spacing and keys this code doesn't know stay as they were."""
     document = tomlkit.parse(core)
     table = document[kind][0]
+    held = [key for key in keys if key in table]
     for at, key in enumerate(keys):
+        insert_before = next((later for later in keys[at + 1:] if later in held), None)
+        if key in values and key not in held and insert_before is not None:
+            insert_key(table, key, values[key], insert_before, partial(toml_key_value, key))
+    document = tomlkit.parse(tomlkit.dumps(document))  # insert_key's keys can be looked up only now
+    table = document[kind][0]
+    for key in keys:
         if key in values:
-            render = lambda value, key=key: toml_key_value(key, value)
-            if key not in table:
-                insert_before = next((later for later in keys[at + 1:] if later in table), None)
-                if insert_before is not None:
-                    insert_key(table, key, values[key], insert_before, render)
-                    continue
-            set_toml_value(table, key, values[key], render)
+            set_toml_value(table, key, values[key], partial(toml_key_value, key))
         elif key in table:
             del table[key]
     return tomlkit.dumps(document)
@@ -1131,10 +1249,7 @@ def edit_table(core: str, kind: str, keys: list[str], values: dict) -> str:
 
 def replace_tables(text: str, kind: str, keys: list[str], entries: list[tuple[int | None, dict]]) -> str:
     """Place the entries (see place_tables); a CRLF file stays CRLF, the new tables included."""
-    result = place_tables(text, kind, keys, entries)
-    if "\r\n" in text:
-        result = result.replace("\r\n", "\n").replace("\n", "\r\n")
-    return result
+    return line_ends_of(text, place_tables(text, kind, keys, entries))
 
 
 def has_comment(gap: str) -> bool:
@@ -1317,7 +1432,7 @@ KINDS = ("line", "adjustment", "class")
 def check_tables_together(text: str) -> None:
     """Refuse a budget.toml whose [[line]], [[adjustment]] and [[class]] tables are mixed: tomlkit
     would write each kind gathered, with comments left above the wrong tables. A file with one kind of
-    these tables is always fine."""
+    these tables passes: with_lines keeps a section between them, and with_inputs refuses it itself."""
     try:
         document = tomlkit.parse(text)
     except tomlkit.exceptions.TOMLKitError as error:
@@ -1350,7 +1465,7 @@ def with_lines(text: str, lines: list[tuple[int | None, dict]]) -> str:
     that are the file's own, untouched, give the text back byte for byte. A comment directly above a
     table moves with it."""
     result = replace_tables(text, "line", LINE_KEYS, gathered(lines))
-    return result if result.endswith("\n") else result + "\n"
+    return result if result.endswith("\n") else line_ends_of(text, result + "\n")
 
 
 def with_adjustments(text: str, adjustments: list[tuple[int | None, dict]]) -> str:
@@ -1484,8 +1599,11 @@ def build_edit(plan: dict, lines: list[tuple[int | None, dict]], classes: list[t
         edit["class"] = classes
     edit["notes"] = list(notes or [])
     edit["line"] = lines = list(lines)
+    # When a hand edit gave two lines one name, the name means the last typed one, as line_items reads
+    # `covers`: only that line's rename or removal reaches what names it.
+    named = {line["item"]: at for typed in (False, True) for at, line in enumerate(originals) if ("monthly" in line) == typed}
     renamed = {originals[origin]["item"]: line["item"] for origin, line in lines
-               if origin is not None and originals[origin]["item"] != line["item"]}
+               if origin is not None and named[originals[origin]["item"]] == origin and originals[origin]["item"] != line["item"]}
     kept_items = {originals[origin]["item"] for origin, _ in lines if origin is not None}
     items = [line["item"] for _, line in lines]
 
@@ -1505,7 +1623,7 @@ def build_edit(plan: dict, lines: list[tuple[int | None, dict]], classes: list[t
     taking: dict[str, str] = {}
     for _, line in lines:
         source = line.get("from")
-        if source and source in taking:
+        if source in taking and source != "commuter_benefit":  # as load: each of those covers a line of its own
             raise BudgetError(f"{taking[source]} and {line['item']} both take {source}: a calculated source can be "
                               "taken by one line only")
         if source:
@@ -1964,7 +2082,7 @@ def print_summary(plan: dict) -> None:
     split, _ = summary_by_class(plan, line_items(plan))
     for row in split.itertuples():
         label = row.label.replace("→", "->")  # not in the encoding Windows writes a file or a pipe in
-        print(f"{label:<45} {row.monthly:>12,.2f} a month  {row.share:>6.1%}")
+        print(f"{label:<45} {row.monthly:>z12,.2f} a month  {row.share:>z6.1%}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1976,15 +2094,24 @@ def main(argv: list[str] | None = None) -> int:
     path = budget_path()
     try:
         if args.interview:
-            start = load(path) if path.exists() else load(BUDGET_EXAMPLE)
-            print(f"Defaults come from {'your ' + path.name if path.exists() else 'the made-up example'}.")
+            yours = path.exists()
+            start = load(path if yours else BUDGET_EXAMPLE)
+            before = path.read_bytes().decode("utf-8-sig") if yours else ""
+            print(f"Defaults come from {'your ' + path.name if yours else 'the made-up example'}.")
             plan = interview(start)
             print()
             print_summary(plan)
+            text = interview_text(before, start, plan) if yours else None
+            if yours and text is None:
+                print(f"\nYour {path.name} is laid out in a way the interview can't edit in place. Saving writes the "
+                      "file anew:\nits comments and any fields of your own in it go. Answer n to leave it as it is.")
             if input(f"\nSave to {path}? [Y/n]: ").strip().lower() in ("n", "no"):
                 print("Not saved.")
                 return 1
-            save(plan, path)
+            if yours and plan == start:
+                print(f"Nothing changed, so {path} stays as it was.")
+                return 0
+            save(plan, path, text)
             print(f"Saved {path}. A page already open shows it on its next click or refresh.")
             return 0
         if not path.exists():

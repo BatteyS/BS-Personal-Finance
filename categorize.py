@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import math
 import re
 import shutil
 import sqlite3
@@ -24,11 +25,12 @@ import sys
 from collections import Counter
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import dropwhile
 from pathlib import Path
 
 import config
 import db
-from load import normalize
+from load import LoadError, csv_rows, normalize
 
 RULES_EXAMPLE = Path(__file__).resolve().parent / "rules.example.csv"
 # A transfer between two of these is a rollover, never a contribution.
@@ -44,11 +46,16 @@ CONDITIONS = ["account", "min", "max"]
 
 
 def read_text(path: Path, error: type[Exception]) -> io.StringIO:
-    """A CSV file of yours as text for the csv module. Raises `error` when it isn't UTF-8."""
+    """A CSV file of yours as text for the csv module. Raises `error` when it isn't UTF-8,
+    or when a quote is never closed and would swallow the lines after it."""
     try:
-        return io.StringIO(path.read_bytes().decode("utf-8-sig"), newline="")
+        text = path.read_bytes().decode("utf-8-sig")
+        csv_rows(text)
     except UnicodeDecodeError:
         raise error(f"{path.name} isn't saved as UTF-8 (in Excel, save it as CSV UTF-8)") from None
+    except LoadError as problem:
+        raise error(f"{path.name}, {str(problem).split('. The file may')[0]}") from None
+    return io.StringIO(text, newline="")
 
 
 def condition_amount(text: str | None, where: str, name: str) -> float | None:
@@ -59,7 +66,9 @@ def condition_amount(text: str | None, where: str, name: str) -> float | None:
     try:
         amount = float(text)
     except ValueError:
-        raise RulesError(f"{where}: {name} must be an amount in dollars, not {text!r}") from None
+        amount = math.nan
+    if not math.isfinite(amount):  # "nan" and "inf" read as numbers, but limit nothing
+        raise RulesError(f"{where}: {name} must be an amount in dollars, not {text!r}")
     if amount < 0:
         raise RulesError(f"{where}: {name} is the amount without its sign, so it can't be negative")
     return round(amount, 2)
@@ -75,7 +84,12 @@ def read_rules(path: Path) -> list[dict]:
         reader = csv.DictReader(file)
         if not {"pattern", "category", "match"} <= set(reader.fieldnames or []):
             raise RulesError(f"{path.name}: the first line must name the columns pattern, category, match")
-        for line, row in enumerate(reader, start=2):
+        for name in reader.fieldnames or []:
+            if name not in CONDITIONS and name.strip().lower() in CONDITIONS:
+                raise RulesError(f"{path.name}: the first line has {name!r}; write it {name.strip().lower()}, "
+                                 "or its conditions don't count")
+        for row in reader:
+            line = reader.line_num  # the file's own, blank lines counted
             pattern = (row["pattern"] or "").strip()
             category = (row["category"] or "").strip().lower()
             match = (row["match"] or "contains").strip().lower()
@@ -135,26 +149,47 @@ def merchant_key(description: str) -> str:
     return " ".join(word for word in words if word)
 
 
+def only_prefixes(words: list[str]) -> bool:
+    """Whether nothing in the words says more than which payment app was used: "TST*", not "SQ *76"."""
+    return all(word.strip("#*-.,:;/'\"()") in PAYMENT_PREFIXES | {""} for word in words)
+
+
 def suggested_pattern(descriptions: list[str]) -> str:
     """A contains pattern that every one of a merchant's descriptions matches: their shared leading
     words, stopping at the first later word with a digit in it (a store or phone number).
     "COSTCO WHSE #0123 CHICAGO IL" becomes "COSTCO WHSE"; "7-ELEVEN 00036 CHICAGO IL" becomes "7-ELEVEN".
-    With no shared words to go on, it is the first description, which may match that one alone."""
+    Never a payment app's prefix alone ("TST*"), which would match everything paid that way, unless a
+    description holds nothing else. With no shared words to go on, it is the first description, which
+    may match that one alone. A bank's words for a debit card purchase (CARD_WORDS) are left out, since
+    every such purchase has them."""
+    descriptions = [CARD_WORDS.sub("", normalize(text)) or text for text in descriptions]
     shared: list[str] = []
     for words in zip(*(normalize(description).split() for description in descriptions)):
-        if len(set(words)) > 1 or (shared and re.search(r"\d", words[0])):
+        if len(set(words)) > 1 or (not only_prefixes(shared) and re.search(r"\d", words[0])):
             break
         shared.append(words[0])
     while shared and not re.search(r"[A-Z0-9]", shared[-1]):
         shared.pop()  # a trailing "-" or "#" says nothing
-    if shared:
+    if shared and not only_prefixes(shared):
         return " ".join(shared)
+    if shared:  # what follows the prefix differs, by a store number say: go on from the merchant's name
+        names = [" ".join(dropwhile(lambda word: only_prefixes([merchant_key(word)]), normalize(description).split()))
+                 for description in descriptions]
+        return suggested_pattern(names) if all(names) else normalize(descriptions[0])
     # No leading word in common. The longest merchant-key word is a piece of every description, unless
     # digits sat inside it.
-    longest = max(merchant_key(descriptions[0]).split(), key=len, default="")
+    longest = max((word for word in merchant_key(descriptions[0]).split() if word not in PAYMENT_PREFIXES),
+                  key=len, default="")
     if longest and all(longest in normalize(description) for description in descriptions):
         return longest
     return normalize(descriptions[0])
+
+
+# How Fidelity's rows begin for a purchase with its debit card, and for a bill taken from the account.
+CARD_PURCHASE = "DEBIT CARD PURCHASE"
+DIRECT_DEBIT = "DIRECT DEBIT"
+# The same words, and Bank of America's, which a date may follow.
+CARD_WORDS = re.compile(rf"^(?:{CARD_PURCHASE}|CHECKCARD(?: \d{{4}})?)(?: |$)")
 
 
 def takes_pass_1(row: dict) -> bool:
@@ -172,8 +207,12 @@ def mentions(text: str, pattern: str) -> bool:
 
 def investment_category(description: str, cap_key: str | None) -> str | None:
     """Pass 1 for one row: retirement, employer_match, investment, or None to leave it to passes 2
-    and 3. Patterns match whole words, plurals included."""
+    and 3. Patterns match whole words, plurals included. A debit card purchase is always left: its
+    text is a merchant's name, whatever words are in it. So is a direct debit, except on an account
+    with a cap, where it may be a contribution."""
     text = normalize(description)
+    if text.startswith(CARD_PURCHASE) or (cap_key is None and text.startswith(DIRECT_DEBIT)):
+        return None
     for pattern, kind in config.INVESTMENT_ACTIONS:
         if not mentions(text, pattern):
             continue
@@ -207,21 +246,32 @@ def link(first: dict, second: dict, categories: dict[str, str], transfer_ids: di
         categories[leg["id"]] = "retirement" if keep else "transfer"
 
 
+def fits_side(row: dict, hint: str, both_at_fidelity: bool) -> bool:
+    """Whether a row's description lets it be a leg on its side of a pair: it holds the side's hint
+    or, on a side without one, isn't a debit card purchase, nor a direct debit when both accounts are
+    at Fidelity (money between those is never a direct debit, but a card's payment can be one)."""
+    text = normalize(row["description"])
+    if hint:
+        return hint in text
+    return not (text.startswith(CARD_PURCHASE) or (both_at_fidelity and text.startswith(DIRECT_DEBIT)))
+
+
 def pair_transfers(rows: list[dict], categories: dict[str, str], transfer_ids: dict[str, str]) -> None:
     """Pass 2: pair each leg leaving one of your accounts with the leg arriving at the other.
 
-    Same amount to the cent, at most TRANSFER_WINDOW_DAYS apart in either direction, hints present.
-    One-to-one: leaving legs in date order, each taking the closest unused arriving leg.
+    Same amount to the cent, at most TRANSFER_WINDOW_DAYS apart in either direction, each fitting its
+    side (fits_side). One-to-one: leaving legs in date order, each taking the closest unused arriving leg.
     """
     for pair in config.TRANSFER_PAIRS:
         accounts = set(pair["accounts"])
         hints = {account: normalize(hint) for account, hint in pair["hints"].items()}
+        at_fidelity = all(config.ACCOUNTS.get(account, {}).get("institution") == "fidelity" for account in accounts)
         candidates = [
             row for row in rows
             if row["account"] in accounts
             and row["id"] not in transfer_ids
             and categories.get(row["id"]) in (None, "retirement")
-            and hints.get(row["account"], "") in normalize(row["description"])
+            and fits_side(row, hints.get(row["account"], ""), at_fidelity)
         ]
         leaving = sorted((row for row in candidates if row["amount"] < 0), key=lambda row: (row["date"], row["id"]))
         arriving = [row for row in candidates if row["amount"] > 0]
@@ -266,7 +316,8 @@ def read_splits(path: Path | None = None) -> dict[str, list[dict]]:
         reader = csv.DictReader(file)
         if not set(SPLIT_COLUMNS[:4]) <= set(reader.fieldnames or []):
             raise SplitsError(f"{path.name}: the first line must name the columns {', '.join(SPLIT_COLUMNS)}")
-        for number, row in enumerate(reader, start=2):
+        for row in reader:
+            number = reader.line_num  # the file's own, blank lines counted
             try:
                 amount = round(float((row["amount"] or "").strip()), 2)
                 line = int((row["line"] or "").strip())
@@ -453,7 +504,7 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
             else:
                 if line["category"]:
                     problem("category", row_id, f"a line names {line['category']!r}, which isn't a spending category "
-                            "any more, so it took the row's", row)
+                            "any more, so an item rule or the row's own category decides it", row)
                 category, ruled = receipts.item_category({"name": line["name"], "cents": line["cents"],
                                                           "account": row["account"]}, item_rules, fallback(row_id))
             item_rows.append(item_row(receipt_id, number, line, entry["cents"], category, ruled))
@@ -465,6 +516,7 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
         layouts = []
         problem("file", config.FORMATS_PATH.name, str(error))
     per_file: list[list[dict]] = []
+    unread: set[str] = set()  # the Amazon files that couldn't be used
     orders: list[set[tuple[str, str]]] = []  # each file's orders, cancelled ones included
     for path, source, layout in receipts.receipt_files(config.EXPORTS_DIR, layouts):
         try:
@@ -472,12 +524,15 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
             groups = receipts.charge_groups(items, source)
         except receipts.ReceiptError as error:
             problem("file", path.name, str(error))
+            unread |= {path.name} if source == receipts.AMAZON_SOURCE else set()
             continue
         except Exception as error:  # noqa: BLE001: whatever a file holds, categorize goes on; its text can hold product names
             problem("file", path.name, f"it couldn't be read ({type(error).__name__})")
             continue
         for group in groups:
             group["file"] = path.name
+        if source == receipts.AMAZON_SOURCE:  # its file is the whole history, so an earlier one's trouble is over
+            problems = [entry for entry in problems if entry["ref"] not in unread]
         per_file.append(groups)
         orders.append({(source, item["order_id"]) for item in items})
     groups = receipts.dedupe_groups(per_file, orders)
@@ -530,23 +585,19 @@ def rebuild_receipts(connection: sqlite3.Connection, by_id: dict[str, dict], sub
 def receipt_summary(connection: sqlite3.Connection) -> dict:
     """What the last rebuild of the receipts found, as counts and details that hold no product names:
     "matched" (imported groups with a row), "typed" (typed receipts in use), "paid_other_way",
-    "unmatched" (a list of {"order_date", "total"} in dollars), and "problems", each
-    {"kind", "ref", "date", "description", "reason"}, with "typed_problems" (kind typed or category),
-    "file_problems" and "rules_problems" as the parts of it."""
+    "unmatched" (a list of {"order_date", "ship_date", "total"} in dollars), and "problems", each
+    {"kind", "ref", "date", "description", "reason"}."""
     def count(where: str) -> int:
         return connection.execute(f"SELECT COUNT(*) FROM receipts WHERE {where}").fetchone()[0]
 
-    unmatched = [{"order_date": day, "total": total} for day, total in connection.execute(
-        "SELECT order_date, total FROM receipts WHERE matched_id IS NULL AND paid_other_way = 0"
+    unmatched = [{"order_date": day, "ship_date": sent, "total": total} for day, sent, total in connection.execute(
+        "SELECT order_date, ship_date, total FROM receipts WHERE matched_id IS NULL AND paid_other_way = 0"
         " ORDER BY order_date, receipt_id")]
     problems = [dict(zip(("kind", "ref", "date", "description", "reason"), values)) for values in connection.execute(
         "SELECT kind, ref, date, description, reason FROM receipt_problems ORDER BY rowid")]
     return {
         "matched": count("source != 'typed' AND matched_id IS NOT NULL"), "typed": count("source = 'typed'"),
         "paid_other_way": count("paid_other_way = 1"), "unmatched": unmatched, "problems": problems,
-        "typed_problems": [entry for entry in problems if entry["kind"] in ("typed", "category")],
-        "file_problems": [entry for entry in problems if entry["kind"] == "file"],
-        "rules_problems": [entry for entry in problems if entry["kind"] == "rules"],
     }
 
 
@@ -596,7 +647,7 @@ def uncategorized_report(connection: sqlite3.Connection, month: str | None = Non
 
 # Words a card network or payment app puts ahead of the merchant's name. They say nothing about
 # what was bought, so a suggestion looks past them.
-PAYMENT_PREFIXES = {"APLPAY", "APPLE", "PAY", "SQ", "TST", "PAYPAL", "PP", "SP", "PY", "GPAY", "IN", "DD"}
+PAYMENT_PREFIXES = {"APLPAY", "APPLE", "PAY", "SQ", "TST", "PAYPAL", "PP", "SP", "PY", "GPAY", "IN", "DD", "CHECKCARD"}
 
 
 def first_word(text: str) -> str:

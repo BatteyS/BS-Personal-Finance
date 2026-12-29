@@ -16,17 +16,9 @@ import db
 import queries
 import receipts
 import statements
+from test_receipts_ui import app, store_rows as rows
 
-DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 RULES_HEADER = "pattern,category,match\n"
-
-
-def rows(*entries: tuple) -> None:
-    """Store (id, account, date, amount, description, category) rows."""
-    with closing(db.connect()) as connection, connection:
-        connection.executemany(
-            "INSERT INTO transactions (id, account, date, amount, description, category, month, imported_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'test')", [(*entry, entry[2][:7]) for entry in entries])
 
 
 def write_rules(text: str) -> None:
@@ -164,6 +156,13 @@ def test_a_subcategory_twice_is_refused():
     assert config.SUBCATEGORIES == {"dining": ["lunch"]}
 
 
+def test_a_parent_spelled_two_ways_is_named_and_loses_nothing(tmp_path):
+    path = tmp_path / "categories.toml"
+    path.write_text('[sub]\nutilities = ["electric"]\nUtilities = ["phone"]\n', encoding="utf-8")
+    with pytest.raises(config.CategoriesError, match="utilities is listed twice"):
+        config.read_subcategories(path)
+
+
 def test_adding_a_category_keeps_the_subcategories_and_bank_mappings():
     actions.add_subcategory("dining", "lunch")
     actions.map_source_category("amex", "Restaurant-Restaurant", "dining")
@@ -176,6 +175,83 @@ def test_a_subcategory_of_your_own_category():
     actions.add_category("pets", "spending")
     assert actions.add_subcategory("pets", "vet") == "pets/vet"
     assert "pets/vet" in config.spending_names()
+
+
+SUBS_BY_HAND = """\
+spending = ["pets"]
+
+# Bills
+[sub]  # mine
+Utilities = [
+    "Electric",  # the big one
+    # both on one bill
+    "phone",
+]
+dining = ["lunch"]  # weekdays
+# more to come
+
+# What Amex calls them
+[source_categories.amex]
+"Shops-Pets" = "pets"
+"""
+
+
+@pytest.mark.parametrize(("change", "old", "new"), [
+    (lambda: actions.add_subcategory("utilities", "water"), '    "phone",\n', '    "phone",\n    "water",\n'),
+    (lambda: actions.add_subcategory("pets", "vet"), "# weekdays\n", '# weekdays\n"pets" = ["vet"]\n'),
+    (lambda: actions.rename_category("utilities/electric", "power"), '"Electric"', '"power"'),
+    (lambda: actions.remove_category("utilities/phone"), '    "phone",\n', ""),
+    (lambda: actions.remove_category("dining/lunch"), 'dining = ["lunch"]  # weekdays\n', ""),
+    (lambda: actions.add_category("boat", "spending"), '["pets"]', '["pets", "boat"]'),
+])
+def test_a_save_keeps_the_comments_around_subcategories(change, old, new):
+    config.CATEGORIES_PATH.write_text(SUBS_BY_HAND, encoding="utf-8")
+    config.reload_categories()
+    change()
+    assert config.CATEGORIES_PATH.read_text(encoding="utf-8") == SUBS_BY_HAND.replace(old, new)
+
+
+def test_an_emptied_sub_table_goes_unless_a_comment_would_go_with_it():
+    path = config.CATEGORIES_PATH
+    for text, left in (('spending = []\n\n[sub]\ndining = ["lunch"]\n', "spending = []\n\n"),
+                       ('[sub]\ndining = ["lunch"]\n\n# Amex\n[source_categories.amex]\n', "[sub]\n\n# Amex\n[source_categories.amex]\n"),
+                       ('[sub]\ndining = [\n    # none yet\n    "lunch",\n]\n', "[sub]\ndining = [\n    # none yet\n]\n")):
+        path.write_text(text, encoding="utf-8")
+        config.reload_categories()
+        actions.remove_category("dining/lunch")
+        assert path.read_text(encoding="utf-8") == left
+        actions.add_subcategory("dining", "dinner")
+        assert config.read_subcategories(path) == {"dining": ["dinner"]}
+
+
+@pytest.mark.parametrize("change", [lambda: actions.remove_category("pets"), lambda: actions.rename_category("pets", "animals")])
+@pytest.mark.parametrize("vets", ['[\n    # the dog\n    "vet",\n]', "[]"])
+def test_a_category_whose_subcategories_are_gone_can_be_removed_and_renamed(vets, change):
+    path = config.CATEGORIES_PATH
+    path.write_text(f'spending = ["pets"]\n\n[sub]\npets = {vets}\n', encoding="utf-8")
+    config.reload_categories()
+    if "vet" in vets:
+        actions.remove_category("pets/vet")
+    change()
+    assert "pets" not in config.read_categories(path)["spending"] and config.read_subcategories(path) == {}
+    assert ("# the dog" in path.read_text(encoding="utf-8")) == ("# the dog" in vets)
+    path.write_text('[sub]\npets = ["vet"]\n', encoding="utf-8")  # one with names in it still needs its category
+    with pytest.raises(config.CategoriesError, match="isn't a spending or income category"):
+        config.read_subcategories(path)
+
+
+@pytest.mark.parametrize("subs", ['sub = { utilities = ["phone"], dining = ["lunch"] }  # mine\n',
+                                  'sub.utilities = ["phone"]  # mine\nsub.dining = ["lunch"]\n'])
+def test_subcategories_written_another_way_are_changed_right(subs):
+    config.CATEGORIES_PATH.write_text('# Top\nspending = ["pets"]\n' + subs, encoding="utf-8")
+    config.reload_categories()
+    actions.add_subcategory("pets", "vet")
+    actions.add_subcategory("utilities", "water")
+    actions.rename_category("utilities/phone", "mobile")
+    actions.remove_category("dining/lunch")
+    assert config.read_subcategories(config.CATEGORIES_PATH) == {"utilities": ["mobile", "water"], "pets": ["vet"]}
+    text = config.CATEGORIES_PATH.read_text(encoding="utf-8")
+    assert text.startswith("# Top\n") and "# mine\n" in text
 
 
 # ---------------------------------------------------------------- an older database
@@ -359,10 +435,7 @@ def test_a_split_line_may_name_a_subcategory():
 
 
 def test_the_page_shows_a_categorys_subcategories_and_adds_one(utilities):
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     frames = [frame.value for frame in page.dataframe if "name" in frame.value.columns]
     assert frames and frames[0].values.tolist() == [["Electric", 90.0], ["Phone", 60.0], ["(rest of utilities)", 30.0]]
     assert any("Select a row to itemize it" in caption.value for caption in page.caption)
@@ -400,13 +473,10 @@ def test_itemize_lines_take_complete_rows_and_say_whats_left():
 
 
 def test_the_page_itemizes_a_selected_row():
-    from streamlit.testing.v1 import AppTest
-
     rows(ORDER)
     write_rules(RULES_HEADER + "AMAZON,shopping,contains\n")
     rerun()
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     import dashboard
 
     key = dashboard.items_key("2026-10", "shopping", queries.line_items("2026-10", "shopping"))
@@ -430,9 +500,7 @@ def test_the_page_itemizes_a_selected_row():
 
 
 def test_the_income_statement_on_the_page_indents_subcategories_under_their_category(utilities):
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = app()
     page.segmented_control[0].set_value("Finance").run()
     assert not page.exception
     labels = page.tabs[1].table[0].value["Line"].tolist()
@@ -471,15 +539,12 @@ def rules_editor_key(month: str) -> str:
 
 
 def test_more_adds_conditions_to_a_rule_saved_from_the_table():
-    from streamlit.testing.v1 import AppTest
-
     write_rules(RULES_HEADER + "COSTCO,groceries,contains\n")
     rows(("c1", "amex", "2026-10-03", -250.0, "COSTCO WHSE", "groceries"),
          ("c2", "amex", "2026-10-04", -40.0, "COSTCO GAS 0042", "uncategorized"),
          ("s1", "bofa_checking", "2026-10-05", -9.0, "SNACK BAR", "uncategorized"))
     rerun()  # COSTCO GAS is groceries now; SNACK BAR is the table's one merchant
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     columns = lambda: [frame for frame in page.dataframe if frame.proto.editing_mode][0].proto.column_order
     assert "account" not in columns()
     page.toggle(key="rules_more").set_value(True).run()
@@ -499,11 +564,9 @@ def test_more_adds_conditions_to_a_rule_saved_from_the_table():
 
 
 def test_a_condition_that_excludes_the_merchants_rows_is_refused_by_name():
-    from streamlit.testing.v1 import AppTest
-
     write_rules(RULES_HEADER)
     rows(("s1", "bofa_checking", "2026-10-05", -9.0, "SNACK BAR", "uncategorized"))
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = app()
     page.toggle(key="rules_more").set_value(True).run()
     page.session_state[rules_editor_key("2026-10")] = {
         "edited_rows": {0: {"save": True, "category": "dining", "min": 50.0}}, "added_rows": [], "deleted_rows": []}
@@ -516,11 +579,9 @@ def test_a_condition_that_excludes_the_merchants_rows_is_refused_by_name():
 
 
 def test_switching_more_on_and_off_keeps_what_was_ticked():
-    from streamlit.testing.v1 import AppTest
-
     write_rules(RULES_HEADER)
     rows(("s1", "bofa_checking", "2026-10-05", -9.0, "SNACK BAR", "uncategorized"))
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = app()
     page.session_state[rules_editor_key("2026-10")] = {
         "edited_rows": {0: {"save": True, "category": "dining"}}, "added_rows": [], "deleted_rows": []}
     page.run()
@@ -533,13 +594,10 @@ def test_switching_more_on_and_off_keeps_what_was_ticked():
 
 
 def test_the_uncategorized_table_itemizes_a_row_it_lists():
-    from streamlit.testing.v1 import AppTest
-
     write_rules(RULES_HEADER)
     rows(ORDER, ("o2", "amex", "2026-10-14", -20.0, "AMAZON MKTPLACE", "uncategorized"))
     assert queries.uncategorized_rows("2026-10")["id"].tolist() == ["o1", "o2"]  # largest spend first
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     page.selectbox(key="itemize_pick_2026-10_0").set_value("o1").run()
     assert not page.exception
     assert any("Itemize" in text.value and "AMAZON MKTPLACE" in text.value for text in page.markdown)
@@ -558,13 +616,11 @@ def test_the_uncategorized_table_itemizes_a_row_it_lists():
 
 
 def test_an_uncategorized_row_opens_with_no_category_so_an_untouched_save_cant_hide_it():
-    from streamlit.testing.v1 import AppTest
-
     import dashboard
 
     write_rules(RULES_HEADER)
     rows(("o9", "amex", "2026-10-12", -49.49, "AMAZON MKTPLACE", "uncategorized"))
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = app()
     page.selectbox(key="itemize_pick_2026-10_0").set_value("o9").run()
     assert not page.exception
     assert any("$49.49" in text.value for text in page.markdown)  # the cents the lines must match
@@ -581,12 +637,10 @@ def test_an_uncategorized_row_opens_with_no_category_so_an_untouched_save_cant_h
 
 
 def test_a_rule_saved_for_the_picked_row_leaves_the_picker_empty():
-    from streamlit.testing.v1 import AppTest
-
     write_rules(RULES_HEADER)
     rows(("s1", "bofa_checking", "2026-10-05", -9.0, "SNACK BAR", "uncategorized"),
          ("s2", "amex", "2026-10-06", -15.0, "PIZZA PLACE", "uncategorized"))
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = app()
     page.selectbox(key="itemize_pick_2026-10_0").set_value("s1").run()
     loose = queries.uncategorized("2026-10")
     row = int(loose.index[loose["merchant"] == "SNACK BAR"][0])

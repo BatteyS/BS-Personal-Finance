@@ -22,8 +22,28 @@ date = "Date"
 debit = "Debit"
 credit = "Credit"
 description = ["Description"]
+written_with_minus = []                # "debit", "credit" or both, when the bank writes that column's amounts with a minus sign
+sign_not_seen = []                     # "debit", "credit" or both, when the file it was taught with had no amounts in that column
+day_first = false                      # true when 5 October is written 05/10/2026
 
-# An OFX/QFX file: which of your accounts its account number belongs to, by the last four digits.
+# An OFX/QFX file: which of your accounts its account number belongs to, by the last four digits
+# (write more of them when two of your accounts share those four).
 [[ofx]]
 account_ends = "1234"
 account = "example_checking"
+
+# A store's order history, whose items split charges already imported (receipts.py,
+# check_receipt_layout, explains the keys).
+[[receipt]]
+name = "Example store orders"
+headers = ["Order Number", "Order Date", "Item", "Qty", "Price", "Tax", "Shipping", "Order Total"]
+hint = "EXAMPLE STORE"                 # what the charge's description contains
+order_id = "Order Number"
+date = "Order Date"
+item = "Item"
+amount = "Price"
+spending_is = "positive"
+quantity = "Qty"                       # optional, as are tax, shipping and total
+tax = "Tax"
+shipping = "Shipping"
+total = "Order Total"

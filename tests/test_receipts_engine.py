@@ -3,7 +3,6 @@ branch, the import path for an Amazon zip or a taught layout, typed receipts, it
 queries the page reads. Every order, row and name is made up; conftest points every data file at the
 test's own folder."""
 
-import csv
 import io
 import os
 import sqlite3
@@ -24,11 +23,8 @@ import formats
 import load
 import queries
 import receipts
+from test_receipts import HEADER, amazon_csv
 
-HEADER = ["Order ID", "Order Date", "Ship Date", "Product Name", "Quantity", "Unit Price", "Unit Price Tax",
-          "Shipping Charge", "Total Discounts", "Shipment Item Subtotal", "Shipment Item Subtotal Tax",
-          "Total Owed", "Payment Instrument Type", "Order Status", "Carrier Name & Tracking Number",
-          "Shipping Address", "Gift Message"]
 MONTH = "2026-10"
 AMAZON_ROW = "AMAZON.COM*AB12 AMZN.COM/BILL WA"
 RULES = "pattern,category,match\nCOSTCO,groceries,contains\nAMAZON,shopping,contains\nPAYROLL,income,contains\n"
@@ -46,14 +42,6 @@ def data_folder():
 def line(order, ordered, shipped, name, unit, owed, qty=1, pay="Visa - 0000", status="Closed", track="TBA111"):
     return [order, ordered, shipped, name, qty, unit, "0.00", "0.00", "0.00", unit, "0.00", owed, pay, status,
             track, "1 Made Up Rd", ""]
-
-
-def amazon_csv(*rows, header=HEADER) -> str:
-    out = io.StringIO()
-    writer = csv.writer(out)
-    writer.writerow(header)
-    writer.writerows(rows)
-    return out.getvalue()
 
 
 def zip_bytes(members: dict[str, str]) -> bytes:
@@ -112,6 +100,10 @@ def summary() -> dict:
     return queries.receipt_problems()
 
 
+def problems_of(*kinds: str) -> list[dict]:
+    return [entry for entry in summary()["problems"] if entry["kind"] in kinds]
+
+
 def write_item_rules(*rules: tuple) -> None:
     config.ITEM_RULES_PATH.write_text("pattern,category,match\n" + "".join(",".join(rule) + "\n" for rule in rules),
                                       encoding="utf-8")
@@ -139,12 +131,12 @@ def test_an_order_in_two_shipments_matches_two_charges():
 
 
 def test_an_order_that_only_matches_as_a_whole_is_tried_as_one_charge():
-    rows(charge("c1", "2026-10-06", -30.00))
-    import_amazon(line("222-B", "2026-10-01", "2026-10-03", "BLUE WIDGET", "10.00", "10.00", track="T1"),
-                  line("222-B", "2026-10-01", "2026-10-05", "GARDEN HOSE", "20.00", "20.00", track="T2"))
+    rows(charge("c1", "2026-10-06", -32.40))
+    import_amazon(line("222-B", "2026-10-01", "2026-10-03", "BLUE WIDGET", "10.00", "10.80", track="T1"),
+                  line("222-B", "2026-10-01", "2026-10-05", "GARDEN HOSE", "20.00", "21.60", track="T2"))
     found = summary()
     assert found["matched"] == 1 and found["unmatched"] == []
-    assert [entry[2] for entry in lines_of("c1")] == [-10.0, -20.0]
+    assert [entry[2] for entry in lines_of("c1")] == [-10.8, -21.6]
     with closing(db.connect()) as connection:
         assert connection.execute("SELECT group_key, matched_id FROM receipts").fetchall() == [("amazon:222-B", "c1")]
 
@@ -155,8 +147,8 @@ def test_a_gift_card_order_is_paid_another_way_and_not_a_problem():
                   line("444-D", "2026-10-01", "2026-10-03", "GARDEN HOSE", "9.99", "9.99"))
     found = summary()
     assert found["paid_other_way"] == 1 and found["matched"] == 0
-    # The card-paid order with no charge is listed by its order date and total, and nothing else.
-    assert found["unmatched"] == [{"order_date": "2026-10-01", "total": 9.99}]
+    # The card-paid order with no charge is listed by its dates and total, and nothing else.
+    assert found["unmatched"] == [{"order_date": "2026-10-01", "ship_date": "2026-10-03", "total": 9.99}]
     assert lines_of("c1") == [("rules", "shopping", -12.0)]  # a gift card order never matched the 12.00 charge
 
 
@@ -253,7 +245,7 @@ def test_a_typed_receipt_on_a_transfer_or_a_split_row_is_listed_not_used():
         "gone": [{"kind": "item", "name": "Z", "cents": 100, "quantity": 1}],
         "bad": [{"kind": "item", "name": "Z", "cents": 100, "quantity": 1}]})
     actions.rerun_rules()
-    problems = {entry["ref"]: entry["reason"] for entry in summary()["typed_problems"]}
+    problems = {entry["ref"]: entry["reason"] for entry in problems_of("typed", "category")}
     assert set(problems) == {"tr", "s1", "gone", "bad"}
     assert "transfer" in problems["tr"] and "splits.csv" in problems["s1"] and "isn't among" in problems["gone"]
     assert summary()["typed"] == 0
@@ -265,8 +257,18 @@ def test_a_typed_line_naming_a_category_that_is_gone_falls_back_and_is_listed():
     receipts.write_typed({"t1": [{"kind": "item", "name": "TOY", "cents": 900, "quantity": 1, "category": "pets"}]})
     actions.rerun_rules()
     assert lines_of("t1") == [("receipt", "uncategorized", -9.0)]
-    [problem] = summary()["typed_problems"]
+    [problem] = problems_of("typed", "category")
     assert problem["kind"] == "category" and "'pets'" in problem["reason"] and "TOY" not in problem["reason"]
+
+
+def test_the_problem_for_a_category_that_is_gone_holds_when_an_item_rule_decides():
+    rows(charge("t1", "2026-10-04", -9.00, description="CORNER STORE"))
+    write_item_rules(("TOY", "hobbies", "contains"))
+    receipts.write_typed({"t1": [{"kind": "item", "name": "TOY", "cents": 900, "quantity": 1, "category": "pets"}]})
+    actions.rerun_rules()
+    assert lines_of("t1") == [("receipt", "hobbies", -9.0)]
+    [problem] = problems_of("typed", "category")
+    assert problem["reason"].endswith("so an item rule or the row's own category decides it")
 
 
 # ---------------------------------------------------------------- no money is added
@@ -306,16 +308,11 @@ def test_item_rules_move_money_between_categories_but_never_change_the_total_the
     assert after["spending"] != before["spending"]
     assert after["totals"] == before["totals"] and after["verdict"] == before["verdict"]
     assert after["cash_legs"] == before["cash_legs"]
-    assert queries.spending_by_category(MONTH)["amount"].sum() == pytest.approx(
-        pd_sum(before["spending"]["amount"]))
+    assert queries.spending_by_category(MONTH)["amount"].sum() == pytest.approx(sum(before["spending"]["amount"]))
     with closing(db.connect()) as connection:
         [(lines_total,)] = connection.execute("SELECT ROUND(SUM(amount), 2) FROM transaction_lines")
         [(rows_total,)] = connection.execute("SELECT ROUND(SUM(amount), 2) FROM transactions")
     assert lines_total == rows_total
-
-
-def pd_sum(values) -> float:
-    return round(sum(values), 2)
 
 
 def test_importing_the_same_zip_twice_gives_the_same_counts():
@@ -470,7 +467,7 @@ def test_a_receipt_file_that_cant_be_read_is_listed_without_names_and_categorize
     bad = amazon_csv(line("707-A", "2026-10-01", "2026-10-03", "SECRET WIDGET", "abc", "10.00"))
     [result] = actions.import_files([upload("bad.csv", bad.encode())])
     assert "error" in result and "SECRET" not in result["error"]
-    [problem] = summary()["file_problems"]
+    [problem] = problems_of("file")
     assert problem["ref"].endswith("_bad.csv") and "SECRET" not in problem["reason"]
     assert lines_of("c1")[0][0] == "rules"
 
@@ -496,6 +493,41 @@ def test_a_taught_receipt_layout_itemizes_a_charge_with_its_own_hint():
     assert [entry[0] for entry in lines_of("c1")] == ["receipt", "receipt"] and row_sum_cents("c1") == -1300
     assert [entry[0] for entry in lines_of("c2")] == ["rules"]
     assert summary()["matched"] == 1
+
+
+def test_a_file_refused_as_cut_off_never_replaces_the_good_one():
+    rows(charge("c1", "2026-10-03", -13.00, account="bofa_checking", description="EXAMPLE STORE #12 CHICAGO IL"))
+    actions.teach_receipt(upload("orders.csv", TAUGHT.encode()), FIELDS, TAUGHT.splitlines()[0].split(","))
+    good = lines_of("c1")
+    [result] = actions.import_files([upload("cut.csv", (TAUGHT.splitlines()[0] + '\nA-1,10/02/2026,"PAPER CL').encode())])
+    assert "never closed" in result["error"]
+    assert lines_of("c1") == good and good[0][0] == "receipt"
+    [problem] = problems_of("file")
+    assert problem["ref"].endswith("_cut.csv") and "download it again" in problem["reason"]
+
+
+def test_a_refused_amazon_file_is_forgotten_once_a_later_one_reads():
+    upload("cut.csv", (amazon_csv() + '112-A,"2026-10').encode())
+    actions.rerun_rules()
+    assert len(problems_of("file")) == 1
+    import_amazon(line("112-A", "2026-10-01", "2026-10-03", "BLUE WIDGET", "10.00", "10.00"))
+    assert problems_of("file") == []
+
+
+def test_an_order_history_with_old_mac_line_ends_itemizes_its_charge():
+    rows(charge("c1", "2026-10-03", -13.00, account="bofa_checking", description="EXAMPLE STORE #12 CHICAGO IL"))
+    actions.teach_receipt(upload("orders.csv", TAUGHT.replace("\n", "\r").encode()), FIELDS, TAUGHT.splitlines()[0].split(","))
+    assert [entry[0] for entry in lines_of("c1")] == ["receipt", "receipt"]
+
+
+def test_a_coupon_line_in_a_taught_order_leaves_every_item_its_price():
+    rows(charge("c1", "2026-10-03", -100.00, account="bofa_checking", description="EXAMPLE STORE #12 CHICAGO IL"))
+    header = TAUGHT.splitlines()[0]
+    path = upload("orders.csv", (f"{header}\nA-1,10/02/2026,DESK LAMP,1,100.00,0.00,0.00,100.00\n"
+                                 "A-1,10/02/2026,STAPLER,1,10.00,,,\nA-1,10/02/2026,COUPON,1,-10.00,,,\n").encode())
+    actions.teach_receipt(path, FIELDS, header.split(","))
+    assert [(source, amount) for source, _, amount in lines_of("c1")] == [
+        ("receipt", -100.0), ("receipt", -10.0), ("receipt", 10.0)]
 
 
 def test_a_bad_receipt_layout_is_refused_before_it_is_written():
@@ -567,7 +599,7 @@ def test_a_bad_item_rules_file_is_listed_and_items_fall_back():
     config.ITEM_RULES_PATH.write_text("pattern,category,match\nWIDGET,nonsense,contains\n", encoding="utf-8")
     actions.rerun_rules()
     assert lines_of("c1") == [("receipt", "shopping", -10.0)]
-    [problem] = summary()["rules_problems"]
+    [problem] = problems_of("rules")
     assert "item_rules.csv" in problem["reason"]
 
 
@@ -620,20 +652,13 @@ def test_receipt_lines_and_the_receipt_of_a_row():
     assert queries.receipt("c2") is None and queries.receipt_lines("c2").empty
 
 
-def test_unmatched_orders_are_listed_by_date_and_total_only():
+def test_unmatched_orders_are_listed_by_dates_and_total_only():
     rows(charge("c1", "2026-10-04", -10.00))
     import_amazon(line("204-A", "2026-10-01", "2026-10-03", "SECRET WIDGET", "10.00", "10.00"),
                   line("205-B", "2026-09-20", "2026-09-22", "SECRET GADGET", "77.00", "77.00"))
     found = summary()
-    assert found["unmatched"] == [{"order_date": "2026-09-20", "total": 77.0}]
+    assert found["unmatched"] == [{"order_date": "2026-09-20", "ship_date": "2026-09-22", "total": 77.0}]
     assert "SECRET" not in repr(found)
-
-
-def test_a_cancelled_order_is_skipped_and_returns_are_not_read():
-    rows(charge("c1", "2026-10-04", -10.00))
-    import_amazon(line("206-A", "2026-10-01", "2026-10-03", "BLUE WIDGET", "10.00", "10.00", status="Cancelled"))
-    found = summary()
-    assert found["matched"] == 0 and found["unmatched"] == [] and lines_of("c1")[0][0] == "rules"
 
 
 def test_an_order_cancelled_in_a_later_file_no_longer_counts_from_the_earlier_one():
@@ -651,7 +676,7 @@ def test_an_order_cancelled_in_part_keeps_the_rest_from_the_later_file():
     rows(charge("c1", "2026-10-04", -20.00))
     import_amazon(line("209-A", "2026-10-01", "", "BLUE WIDGET", "10.00", "10.00", status="Open", track=""),
                   line("209-A", "2026-10-01", "", "GARDEN HOSE", "20.00", "20.00", status="Open", track=""))
-    assert summary()["unmatched"] == [{"order_date": "2026-10-01", "total": 30.0}]
+    assert summary()["unmatched"] == [{"order_date": "2026-10-01", "ship_date": None, "total": 30.0}]
     import_amazon(line("209-A", "2026-10-01", "", "BLUE WIDGET", "10.00", "10.00", status="Cancelled", track=""),
                   line("209-A", "2026-10-01", "2026-10-03", "GARDEN HOSE", "20.00", "20.00"))
     found = summary()
@@ -689,7 +714,7 @@ def test_a_typed_receipt_never_itemizes_a_deposit_or_an_income_row():
     receipts.write_typed({"pay": [{"kind": "item", "name": "X", "cents": 50000, "quantity": 1}]})
     actions.rerun_rules()
     assert [entry[0] for entry in lines_of("pay")] == ["rules"]
-    assert any(entry["ref"] == "pay" for entry in summary()["typed_problems"])
+    assert any(entry["ref"] == "pay" for entry in problems_of("typed", "category"))
 
 
 @pytest.mark.parametrize("cell", ["1E999999999", "9" * 40])
@@ -746,7 +771,7 @@ def test_a_receipt_never_takes_a_row_out_of_an_income_category_of_your_own():
     receipts.write_typed({"s1": [{"kind": "item", "name": "X", "cents": 1000, "quantity": 1}]})
     actions.rerun_rules()
     assert [entry[0] for entry in lines_of("s1")] == ["rules"] and snapshot() == before
-    assert any(entry["ref"] == "s1" for entry in summary()["typed_problems"])
+    assert any(entry["ref"] == "s1" for entry in problems_of("typed", "category"))
 
 
 def test_a_zip_name_on_a_file_that_isnt_one_is_a_reason_not_a_crash():

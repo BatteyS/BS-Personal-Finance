@@ -21,7 +21,8 @@
 #
 # Each [[transfer]] is a pair of your own accounts that money moves between. A move between them
 # nets out instead of counting as spending. Pairs are unordered, and matched top to bottom, so put
-# the more specific ones first. A hint, when given, must appear in that side's description.
+# the more specific ones first: those with a hint, then those without. A hint, when given, must appear
+# in that side's description.
 
 # Contributions a year toward each cap, for the pace check's one contribution of slack:
 # 26 if you're paid every two weeks, 24 twice a month, 12 monthly.
@@ -98,6 +99,14 @@ accounts = ["bofa_checking", "amex"]  # card payments
 hints = { bofa_checking = "AMERICAN EXPRESS", amex = "PAYMENT" }
 
 [[transfer]]
+accounts = ["bofa_checking", "fidelity_cash"]
+hints = { bofa_checking = "FID BKG SVC" }  # how Fidelity transfers read on a BofA statement
+
+[[transfer]]
+accounts = ["bofa_checking", "fidelity_brokerage"]
+hints = { bofa_checking = "FID BKG SVC" }
+
+[[transfer]]
 accounts = ["fidelity_cash", "fidelity_brokerage"]
 
 [[transfer]]
@@ -105,11 +114,3 @@ accounts = ["fidelity_cash", "fidelity_roth"]  # Roth contributions paid from ca
 
 [[transfer]]
 accounts = ["fidelity_brokerage", "fidelity_roth"]  # or from the brokerage
-
-[[transfer]]
-accounts = ["bofa_checking", "fidelity_brokerage"]
-hints = { bofa_checking = "FID BKG SVC" }  # how Fidelity transfers read on a BofA statement
-
-[[transfer]]
-accounts = ["bofa_checking", "fidelity_cash"]
-hints = { bofa_checking = "FID BKG SVC" }

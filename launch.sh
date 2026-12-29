@@ -19,7 +19,9 @@
 cd "$(dirname "$0")" || exit 1
 ROOT=$(pwd -P)
 LOG="$HOME/Library/Logs/Personal Finance.log"
-PIDFILE="$ROOT/.page.pid"   # "<pid> <port>" of the page this copy started; gitignored
+# "<pid> <port>" of the page this copy started; gitignored. While a launcher brings the copy up to
+# date, before its page has a port, "<the launcher's pid> <the first port> updating".
+PIDFILE="$ROOT/.page.pid"
 IDLE_MINUTES=${PF_IDLE_MINUTES:-20}
 FIRST_PORT=${PF_PORT:-8501}
 LAST_PORT=$((FIRST_PORT + 9))
@@ -44,9 +46,11 @@ notify() {
 }
 
 mkdir -p "$(dirname "$LOG")" 2>/dev/null
-# Keep the log from growing forever: past 1 MB, keep its last 200 KB.
+# Keep the log from growing forever: past 1 MB, keep its last 200 KB, in the same
+# file, since a running page still writes to it.
 if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 1000000 ]; then
-  tail -c 200000 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+  tail -c 200000 "$LOG" >"$LOG.tmp" && cat "$LOG.tmp" >"$LOG"
+  rm -f "$LOG.tmp"
 fi
 
 # After a move to a server (README, On a server), the page lives there: server.url in the data
@@ -107,10 +111,16 @@ sh \"$ROOT/install.sh\"
 
 It installs what is missing."
 
-# Whether something answers on port $1 ("up") or nothing does ("free").
+# Whether something answers on port $1 ("up") or nothing does ("free"). Never through a proxy.
 probe() {
-  curl -s -o /dev/null -m "${2:-2}" "http://127.0.0.1:$1/_stcore/health"
+  curl -s --noproxy '*' -o /dev/null -m "${2:-2}" "http://127.0.0.1:$1/_stcore/health"
   [ $? -eq 7 ] && echo free || echo up
+}
+
+# Whether another program holds port $1 on ::1, which a browser may try first for localhost.
+taken_on_ipv6() {
+  curl -g -s --noproxy '*' -o /dev/null -m 2 "http://[::1]:$1/"
+  [ $? -ne 7 ]
 }
 
 # Whether process $1 is a page, or the launcher (--serve) still getting one ready. The record
@@ -125,15 +135,30 @@ is_page() {
 # The port of the page this copy started, if it is still running and answering.
 our_port() {
   [ -f "$PIDFILE" ] || return 1
-  read -r pid port <"$PIDFILE" 2>/dev/null || return 1
-  is_page "$pid" && [ "$(probe "$port")" = up ] && echo "$port"
+  read -r pid port state <"$PIDFILE" 2>/dev/null || return 1
+  [ -z "$state" ] && is_page "$pid" && [ "$(probe "$port")" = up ] && echo "$port"
 }
 
 # The port of a page another click started in the last five minutes, which may not answer yet.
 starting_port() {
   [ -n "$(find "$PIDFILE" -mmin -5 2>/dev/null)" ] || return 1
-  read -r pid port <"$PIDFILE" 2>/dev/null || return 1
-  is_page "$pid" && echo "$port"
+  read -r pid port state <"$PIDFILE" 2>/dev/null || return 1
+  [ -z "$state" ] && is_page "$pid" && echo "$port"
+}
+
+# Whether the record is of a launcher that is still bringing the copy up to date. Its port says
+# nothing yet: another program may hold it.
+updating() {
+  [ -n "$(find "$PIDFILE" -mmin -5 2>/dev/null)" ] || return 1   # an older one was left behind
+  read -r launcher first_port state <"$PIDFILE" 2>/dev/null || return 1
+  [ "$state" = updating ] || return 1
+  case $(ps -ww -o command= -p "$launcher" 2>/dev/null) in *launch.sh*) return 0 ;; esac
+  return 1
+}
+
+# Whether the record is this launcher's own.
+own_record() {
+  [ "$(cut -d' ' -f1 "$PIDFILE" 2>/dev/null)" = "$$" ]
 }
 
 open_page() {
@@ -199,10 +224,12 @@ link_app() {
     link_app "$applet_pid" "$ROOT/install.sh" "$applet" >>"$LOG" 2>&1 </dev/null &
 }
 
-# --serve PORT: what start_on runs in the background. Runs the page and watches it: once it has
+# --serve PORT [LAUNCHER]: what start_on runs in the background, with its own pid. Runs the page and watches it: once it has
 # had no connections for IDLE_MINUTES, it stops it.
 if [ "${1:-}" = --serve ]; then
   port=$2
+  # --stop was run since the launcher looked. A launcher from before an update names no pid.
+  [ -z "${3:-}" ] || [ "$(cut -d' ' -f1 "$PIDFILE" 2>/dev/null)" = "$3" ] || exit 0
   # This process stands in the record until the page runs: the steps before it can take a while, as
   # the first uv run after an update installs its packages.
   echo "$$ $port" >"$PIDFILE"
@@ -235,7 +262,10 @@ if [ "${1:-}" = --serve ]; then
 fi
 
 if [ "${1:-}" = --stop ]; then
-  if [ -f "$PIDFILE" ] && read -r pid port <"$PIDFILE" && is_page "$pid" && kill "$pid" 2>/dev/null; then
+  if updating; then
+    # Its launcher sees that the record is gone, and starts no page. Ending it would end its update.
+    echo "Stopped a page that was still getting ready."
+  elif [ -f "$PIDFILE" ] && read -r pid port <"$PIDFILE" && is_page "$pid" && kill "$pid" 2>/dev/null; then
     echo "Stopped the page on port $port."
   else
     echo "This copy's page isn't running."
@@ -247,8 +277,32 @@ fi
 # Start the page on port $1 in the background and wait until it answers.
 start_on() {
   date "+--- %Y-%m-%d %H:%M:%S starting on port $1" >>"$LOG"
-  nohup /bin/sh "$ROOT/launch.sh" --serve "$1" >>"$LOG" 2>&1 </dev/null &
+  nohup /bin/sh "$ROOT/launch.sh" --serve "$1" "$$" >>"$LOG" 2>&1 </dev/null &
   wait_for "$1"
+}
+
+didnt_start() {
+  fail "The page didn't start. The last of what it printed:
+
+$(tail -n 12 "$LOG")
+
+All of it is in $LOG"
+}
+
+no_answer() {
+  fail "The page hasn't answered after five minutes. What it printed is in $LOG"
+}
+
+# While another click's launcher brings the copy up to date, wait until its page has a port.
+wait_for_update() {
+  waited=0
+  while updating; do
+    sleep 0.5
+    waited=$((waited + 1))
+    [ "$waited" -lt 600 ] || no_answer
+  done
+  # That launcher failed, or --stop was run.
+  [ "$waited" -eq 0 ] || [ -f "$PIDFILE" ] || didnt_start
 }
 
 # Wait until the page on port $1 answers, saying so if it takes a while, or fail.
@@ -259,20 +313,14 @@ wait_for() {
     sleep 0.5
     waited=$((waited + 1))
     [ "$waited" -eq 8 ] && notify "Getting the page ready. The first start, or one after an update, can take a minute."
-    if [ "$waited" -ge 600 ]; then
-      fail "The page hasn't answered after five minutes. What it printed is in $LOG"
-    fi
-    if [ "$waited" -ge 6 ] && [ ! -f "$PIDFILE" ]; then
-      fail "The page didn't start. The last of what it printed:
-
-$(tail -n 12 "$LOG")
-
-All of it is in $LOG"
-    fi
+    [ "$waited" -lt 600 ] || no_answer
+    # By now --serve has put its own record in place of this launcher's.
+    if [ "$waited" -ge 6 ] && { [ ! -f "$PIDFILE" ] || own_record; }; then didnt_start; fi
   done
 }
 
 retire_phone   # before our_port: a page the old agent kept is taken down, not opened
+wait_for_update
 if port=$(our_port); then
   link_app   # a page that's starting runs it in --serve
   open_page "$port"
@@ -284,10 +332,16 @@ if port=$(starting_port); then
   exit 0
 fi
 rm -f "$PIDFILE"
+trap 'if own_record; then rm -f "$PIDFILE"; fi' EXIT   # when this fails before --serve has a record
+echo "$$ $FIRST_PORT updating" >"$PIDFILE"
 update_copy
+if ! own_record; then
+  [ -f "$PIDFILE" ] || fail "The page was stopped before it started."
+  exec /bin/sh "$ROOT/launch.sh"   # a click at the same moment took the record over: wait for its page
+fi
 port=$FIRST_PORT
 while [ "$port" -le "$LAST_PORT" ]; do
-  if [ "$(probe "$port")" = free ]; then
+  if [ "$(probe "$port")" = free ] && ! taken_on_ipv6 "$port"; then
     start_on "$port"
     open_page "$port"
     exit 0

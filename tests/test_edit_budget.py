@@ -16,7 +16,7 @@ from streamlit.testing.v1 import AppTest
 
 import budget
 import config
-from test_budget import LINES, budget_file
+from test_budget import BUDGET, LINES, budget_file
 from test_queries import database
 
 HERE = Path(__file__).resolve().parent
@@ -31,10 +31,7 @@ BUDGET_TAB, ASSUMPTIONS_TAB, COMPARISON_TAB = 3, 4, 2
 def data_folder(tmp_path, monkeypatch):
     """A fresh data folder: the test accounts as accounts.toml, and no budget.toml yet."""
     shutil.copyfile(HERE / "accounts.toml", tmp_path / "accounts.toml")
-    for name, value in {"ACCOUNTS_PATH": tmp_path / "accounts.toml", "ACCOUNTS_SOURCE": tmp_path / "accounts.toml",
-                        "DB_PATH": tmp_path / "finance.db", "RULES_PATH": tmp_path / "rules.csv",
-                        "EXPORTS_DIR": tmp_path / "exports", "BUDGET_PATH": tmp_path / "budget.toml"}.items():
-        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
 
 
 def open_page() -> AppTest:
@@ -135,13 +132,43 @@ def test_the_year_picker_sets_the_annual_columns(tmp_path):
 
 
 def test_a_month_over_budget_in_any_year_is_named_whichever_year_is_picked(tmp_path):
-    with_adjustments(tmp_path, f'\n[[adjustment]]\nitem = "Gifts"\nyear = {THIS_YEAR + 1}\nmonths = [3]\nadd = 9_000\n')
+    with_adjustments(tmp_path, f'\n[[adjustment]]\nitem = "Gifts"\nyear = {THIS_YEAR + 1}\nmonths = [3, 4]\nadd = 9_000\n')
     page = open_page()
     banner = page.tabs[BUDGET_TAB].error[0].value
-    assert banner.startswith(f"Over budget in Mar {THIS_YEAR + 1} by $")
+    assert banner.startswith(f"Over budget in Mar {THIS_YEAR + 1} by \\$") and f" and Apr {THIS_YEAR + 1} by \\$" in banner
+    assert banner.count("$") == banner.count("\\$")  # two bare ones would be drawn as math
     assert "more than gross pay in those months" in banner
     page.selectbox(key="budget_year").select(THIS_YEAR).run()
     assert page.tabs[BUDGET_TAB].error[0].value == banner
+
+
+@pytest.mark.parametrize("in_surplus", ["", "Roth IRA"])
+def test_the_usual_month_over_budget_shows_wherever_the_surplus_line_is(tmp_path, in_surplus):
+    """The surplus line moved to another class, or with another line in its own."""
+    lines = [(group, item, "Surplus" if item == in_surplus else kind if in_surplus or item != "Unallocated" else "Discretionary", amount)
+             for group, item, kind, amount in LINES]
+    budget_file(tmp_path, [*lines[:-1], ("Lifestyle", "Big trip", "Discretionary", "monthly = 700"), lines[-1]])
+    assert [error.value for error in open_page().tabs[BUDGET_TAB].error] == [
+        "Over budget: the lines add up to $58.10 a month more than gross pay."]
+
+
+def test_zero_is_never_shown_with_a_minus(tmp_path):
+    zero = ("Food", "Nothing", "Discretionary", "monthly = -0.001")
+    budget_file(tmp_path, [*LINES[:-1], zero, LINES[-1]], BUDGET.replace("retirement_401k = 10_000", "retirement_401k = 0.0"))
+    page = open_page()
+    assert not page.exception
+    shown = " ".join(table.value.to_csv() for tab in (BUDGET_TAB, ASSUMPTIONS_TAB) for table in page.tabs[tab].table)
+    assert "-0.0%" not in shown and "$-0" not in shown and "-$0.00" not in shown
+    assert "Nothing" in shown and "$0.00" in shown
+
+
+def test_the_taxes_say_what_is_left_out_and_when_to_update_them(tmp_path):
+    with_adjustments(tmp_path)
+    page = open_page()
+    taxes = page.tabs[ASSUMPTIONS_TAB]
+    assert any("Medicare rate, without the extra 0.9% above $200,000" in table.value.to_csv() for table in taxes.table)
+    assert any("update them each January" in caption.value for caption in taxes.caption)
+    assert any("the taxes and limits as they are on that tab now" in caption.value for caption in page.tabs[BUDGET_TAB].caption)
 
 
 def test_budget_vs_actual_says_when_its_budgets_include_adjustments(tmp_path, monkeypatch):
@@ -157,18 +184,33 @@ def test_budget_vs_actual_says_when_its_budgets_include_adjustments(tmp_path, mo
 
 
 def test_assumptions_marks_the_inputs_and_taxes_no_line_takes(tmp_path):
-    lines = [line for line in LINES if line[1] not in ("401(k)", "Federal income tax")]
+    lines = [line for line in LINES if line[1] not in ("401(k)", "Federal income tax", "Illinois income tax")]
     budget_file(tmp_path, lines)
     page = open_page()
     assert not page.exception
     shown = {row.iloc[0]: row.iloc[1] for table in page.tabs[ASSUMPTIONS_TAB].table for _, row in table.value.iterrows()}
     assert "401(k) contribution, annual (pre-tax) (no line uses it)" in shown
     assert "Roth IRA contribution, annual (after-tax)" in shown  # still used
+    assert {"Federal standard deduction (single) (no line uses it)", "Illinois personal exemption (no line uses it)"} <= set(shown)
+    assert "Social Security wage base" in shown  # its tax has a line
+    assert "Federal brackets (single) (no line uses it)" in [header.value for header in page.tabs[ASSUMPTIONS_TAB].subheader]
     assert shown["Federal income tax"] == "not counted: no line takes it"
     assert shown["Medicare tax"] != "not counted: no line takes it"
     page.toggle(key="edit_assumptions").set_value(True).run()
     assert "(no line uses it)" in page.number_input(key="edit_income_retirement_401k").label
     assert "(no line uses it)" not in page.number_input(key="edit_income_roth_ira").label
+    assert "Federal brackets (single) (no line uses it)" in [header.value for header in page.tabs[ASSUMPTIONS_TAB].subheader]
+
+
+def test_assumptions_shows_the_decimals_of_a_rate(tmp_path):
+    path = budget_file(tmp_path)
+    changes = {"employer_match": {"rate": 0.505, "cap_share_of_salary": 0.045},
+               "tax": {"federal_brackets": [[0, 0.1], [50_000, 0.12345]]}}
+    path.write_text(budget.with_inputs(path.read_text(encoding="utf-8"), changes), encoding="utf-8")
+    shown = {row.iloc[0]: row.iloc[1] for table in open_page().tabs[ASSUMPTIONS_TAB].table for _, row in table.value.iterrows()}
+    assert (shown["401(k) match rate"], shown["Match cap (share of salary)"]) == ("50.5%", "4.5%")
+    rates = [value for label, value in shown.items() if label.startswith("Taxable income over")]
+    assert rates == ["10%", "12.345%"]
 
 
 # ---------------------------------------------------------------- the Lines section
@@ -251,7 +293,7 @@ def test_removing_a_group_needs_the_tick_and_names_the_group_and_its_lines(tmp_p
     page = edit_section("Groups")
     give(page, groups_table(path), edited={group_index("Taxes"): {"remove": True}})
     save(page, "save_groups")
-    assert "Taxes has 4 lines: tick Delete the lines of removed groups" in page.error[0].value
+    assert "Taxes has 4 lines\\: tick Delete the lines of removed groups" in page.error[0].value
     assert page.toggle(key="edit_lines").value and text_of(path) == before
     page.checkbox(key="delete_group_lines").check()
     save(page, "save_groups")
@@ -292,7 +334,7 @@ def test_the_starter_set_comes_back_at_zero(tmp_path):
     page.multiselect(key="add_back_starter").select(label)
     save(page, "save_groups")
     assert not page.exception and not page.error
-    assert page.toast[0].value.startswith("Saved to budget.toml. Added back at $0:")
+    assert page.toast[0].value.startswith("Saved to budget.toml. Added back at \\$0\\:")
     assert "Gifts & donations" in [line["item"] for line in budget.load(path)["line"]]
 
 
@@ -322,7 +364,7 @@ def test_an_adjustment_the_month_rules_refuse_names_it_and_writes_nothing(tmp_pa
          "funding": "Keep the year's total"}])
     save(page, "save_adjustments")
     assert not page.exception
-    assert re.search(r"adjustment 1 \(Gifts\).*Nov.Dec every year.*below \$0", page.error[0].value)
+    assert re.search(r"adjustment 1 \\\(Gifts\\\).*Nov.Dec every year.*below \\\$0", page.error[0].value)
     assert page.toggle(key="edit_lines").value and text_of(path) == before
 
 
@@ -343,7 +385,7 @@ def test_an_adjustment_row_missing_its_months_is_named(tmp_path):
     page = edit_section("Adjustments")
     give(page, "edit_adjustments_table", added=[{"line": "Gifts", "change": "Add $", "amount": 20}])
     save(page, "save_adjustments")
-    assert "Adjustment 1 (Gifts): choose at least one month" in page.error[0].value
+    assert "Adjustment 1 \\(Gifts\\)\\: choose at least one month" in page.error[0].value
 
 
 def test_editing_and_removing_adjustments(tmp_path):
@@ -439,21 +481,17 @@ def test_the_whole_page_renders_on_a_budget_with_every_kind_of_adjustment(tmp_pa
     page = open_page()
     assert not page.exception and not page.tabs[BUDGET_TAB].error
     page.toggle(key="edit_lines").set_value(True).run()
-    for section in budget_sections():
+    for section in ("Lines", "Groups", "Adjustments", "Classes"):
         page.radio(key="edit_budget_section").set_value(section).run()
         assert not page.exception, section
     page.toggle(key="edit_lines").set_value(False).run()
     assert not page.exception
 
 
-def budget_sections() -> list[str]:
-    return ["Lines", "Groups", "Adjustments", "Classes"]
-
-
 def test_a_typed_line_in_the_surplus_class_is_listed_in_month_by_month(tmp_path):
     lines = [*LINES[:-1], ("Lifestyle", "Gifts", "Surplus", "monthly = 50"), LINES[-1]]
     path = budget_file(tmp_path, lines)
-    path.write_text(path.read_text(encoding="utf-8") + HOLIDAY.replace("year", "year"), encoding="utf-8")
+    path.write_text(path.read_text(encoding="utf-8") + HOLIDAY, encoding="utf-8")
     page = open_page()
     assert not page.exception
     assert "Gifts" in rows_of(month_table(page))

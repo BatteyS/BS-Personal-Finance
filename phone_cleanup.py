@@ -8,8 +8,8 @@ page's own port, or to a port nothing listens on), the old service worker, the L
 and last the LaunchAgent itself, which stops its page. Where neither is there it does nothing and prints nothing. launch.sh and
 install.sh run it as a copy updates, so it also runs on its own.
 
-data/phone.json is left alone: nothing reads it now, but export_public.py keeps checking an export
-for what it holds, and it can be deleted by hand.
+data/phone.json is left alone. This reads it, for the Mac's name and the page's port, so delete it by
+hand only after this has run. export_public.py keeps checking an export for what it holds.
 """
 
 from __future__ import annotations
@@ -28,16 +28,11 @@ import config
 import icon
 
 LABEL = "io.github.batteys.bs-personal-finance.page"
-LOG = Path.home() / "Library" / "Logs" / "Personal Finance.log"
 TAILSCALE_APP = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 LOOPBACK = re.compile(r"http://(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)/?")  # a proxy to a port on this Mac
 OLD_WORKER = "// Personal Finance has no service worker."  # what sw.js began with, written by phone.py
 DONE = "Phone access was removed in this version: stopped its LaunchAgent and took down its Tailscale address."
 DONE_AGENT_ONLY = "Phone access was removed in this version: stopped its LaunchAgent."
-
-
-def say(text: str) -> None:
-    print(text, flush=True)
 
 
 def plist_path(home: Path | None = None) -> Path:
@@ -128,7 +123,7 @@ def port_in_use(port: int) -> bool:
         return False
 
 
-def take_down_address(port: int | None = None, in_use=port_in_use) -> tuple[bool, str | None]:
+def take_down_address(port: int | None) -> tuple[bool, str | None]:
     """Turn off the Tailscale address phone access made, when it is still there. Returns (whether it
     was turned off, a line to say when it was left forwarding or couldn't be asked). The root can
     point at another port on this Mac, because phone access moved it to whichever page ran last: that
@@ -148,7 +143,7 @@ def take_down_address(port: int | None = None, in_use=port_in_use) -> tuple[bool
         return False, None
     if port is None:
         return False, f"Tailscale forwards {host} to a page on this Mac, but which port the old page used isn't known, so it was left: if it is the old Personal Finance page, {manual}"
-    if target != port and in_use(target):
+    if target != port and port_in_use(target):
         return False, f"Tailscale forwards {host} to port {target} on this Mac, not the old page's {port}, so it was left: if that is a Personal Finance page, {manual}"
     handlers = web_site(serve, host).get("Handlers") or {}
     if set(handlers) == {"/"}:
@@ -182,14 +177,14 @@ def run(home: Path | None = None) -> list[str]:
 
     def tell(text: str) -> None:
         said.append(text)
-        say(text)
+        print(text, flush=True)
 
     remove_service_worker()
     if sys.platform != "darwin" or not agent_present(home):
         return said
     taken, problem = False, None
     try:
-        taken, problem = take_down_address(page_port(home), port_in_use)
+        taken, problem = take_down_address(page_port(home))
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         problem = f"Tailscale wasn't asked: {error}. If it still forwards to this Mac's old page: tailscale serve --https=443 off"
     plist_path(home).unlink(missing_ok=True)

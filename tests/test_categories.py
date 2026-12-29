@@ -4,8 +4,6 @@ existing data carrying on as it was. All made up; conftest gives each test an em
 the built-in lists."""
 
 import shutil
-from contextlib import closing
-from pathlib import Path
 
 import pytest
 
@@ -13,24 +11,11 @@ import actions
 import budget
 import categorize
 import config
-import db
 import queries
+from test_receipts_ui import app, store_rows as rows
+from test_subcategories import stored as stored_categories
 
-DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 VET_LINE = '\n[[line]]\ngroup = "Lifestyle"\nitem = "Vet"\nclass = "Discretionary"\nmonthly = 40\ncategory = "pets"\n'
-
-
-def rows(*entries: tuple) -> None:
-    """Store (id, account, date, amount, description, category) rows."""
-    with closing(db.connect()) as connection, connection:
-        connection.executemany(
-            "INSERT INTO transactions (id, account, date, amount, description, category, month, imported_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'test')", [(*entry, entry[2][:7]) for entry in entries])
-
-
-def stored_categories() -> dict[str, str]:
-    with closing(db.connect()) as connection:
-        return dict(connection.execute("SELECT id, category FROM transactions").fetchall())
 
 
 def budget_with_vet_line() -> None:
@@ -66,7 +51,7 @@ def test_a_new_category_is_saved_in_the_data_folder_and_offered_at_once():
     assert config.INCOME_CATEGORIES == ["income", "freelance"]
     assert "freelance" not in config.SPENDING_CATEGORIES
     assert {"pet care", "freelance"} <= set(config.all_categories())
-    assert not config.CATEGORIES_PATH.with_name("categories.toml.new").exists()
+    assert not list(config.CATEGORIES_PATH.parent.glob("*.new"))
 
 
 def test_rules_sort_rows_into_a_new_spending_category_and_spending_counts_it():
@@ -133,7 +118,7 @@ def test_a_name_that_is_taken_or_unusable_changes_nothing(name, kind, problem):
         actions.add_category(name, kind)
     assert config.CATEGORIES_PATH.read_text(encoding="utf-8") == before
     assert config.YOUR_CATEGORIES == {"spending": ["pets"], "income": []}
-    assert not config.CATEGORIES_PATH.with_name("categories.toml.new").exists()
+    assert not list(config.CATEGORIES_PATH.parent.glob("*.new"))
 
 
 # ---------------------------------------------------------------- renaming and removing
@@ -206,6 +191,113 @@ def test_a_broken_categories_file_is_named_and_changes_nothing(tmp_path):
     assert results[-1]["file"] == "categories.toml" and "files were loaded" in results[-1]["error"]
 
 
+HAND_EDITED = """\
+# My categories, by hand
+
+spending = [
+    "Pets",  # the dog
+    # outdoors
+    "garden",
+]  # that's all
+income = ["side work"]  # weekends
+
+# What Amex calls them
+[source_categories.amex]
+'Shops-Pets' = "Pets"  # most of it
+# none for travel
+"""
+
+
+def saved_text() -> str:
+    return config.CATEGORIES_PATH.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("change", "old", "new"), [
+    (lambda: actions.add_category("Boat", "spending"), '    "garden",\n', '    "garden",\n    "boat",\n'),
+    (lambda: actions.add_category("gifts", "income"), '["side work"]', '["side work", "gifts"]'),
+    (lambda: actions.rename_category("garden", "Yard"), '"garden"', '"yard"'),
+    (lambda: actions.remove_category("garden"), '    "garden",\n', ""),
+    (lambda: actions.map_source_category("amex", "Shops-Pets", "garden"), '= "Pets"  #', '= "garden" #'),  # its comment stays in its column
+    (lambda: actions.map_source_category("amex", "Food-Bar", "dining"), "# most of it\n", '# most of it\n"Food-Bar" = "dining"\n'),
+    (lambda: actions.map_source_category("amex", "Shops-Pets", "pets"), "", ""),  # as it was: "Pets" stays as typed
+    (lambda: actions.map_source_category("chase", "Food", "dining"), "# none for travel\n",
+     f'# none for travel\n\n[source_categories.chase]  {actions.SOURCE_NOTE}\n"Food" = "dining"\n'),
+])
+def test_a_save_changes_only_its_own_entry_in_a_hand_edited_file(change, old, new):
+    config.CATEGORIES_PATH.write_text(HAND_EDITED, encoding="utf-8")
+    change()
+    assert saved_text() == HAND_EDITED.replace(old, new)
+
+
+def test_a_list_the_file_does_not_have_yet_goes_above_the_tables():
+    config.CATEGORIES_PATH.write_text('# Mine\n\n# Bills\n[sub]\nutilities = ["power"]\n', encoding="utf-8")
+    actions.add_category("gifts", "income")
+    assert saved_text() == '# Mine\nincome = ["gifts"]\n\n# Bills\n[sub]\nutilities = ["power"]\n'
+    actions.add_category("pets", "spending")
+    assert saved_text().startswith('# Mine\nincome = ["gifts"]\nspending = ["pets"]\n\n# Bills\n')
+
+
+def test_a_first_categories_file_is_written_as_ever():
+    actions.add_category("pets", "spending")
+    actions.map_source_category("amex", "Shops-Pets", "pets")
+    assert saved_text() == (actions.CATEGORIES_HEADER + 'spending = ["pets"]\nincome = []\n\n[source_categories.amex]  '
+                            "# the bank's own category = the one a new rule is offered\n\"Shops-Pets\" = \"pets\"\n")
+
+
+@pytest.mark.parametrize("mapped", ['source_categories = { amex = { "Shops-Pets" = "pets" } }  # mine\n',
+                                    'source_categories.amex."Shops-Pets" = "pets"  # mine\n',
+                                    '[source_categories]\namex = { "Shops-Pets" = "pets" }  # mine\n'])
+def test_mappings_written_another_way_are_changed_right(mapped):
+    config.CATEGORIES_PATH.write_text('# Top\nspending = ["pets"]\n' + mapped, encoding="utf-8")
+    actions.map_source_category("amex", "Food-Bar", "dining")
+    actions.map_source_category("chase", "Food", "dining")
+    actions.map_source_category("amex", "Shops-Pets", "shopping")
+    assert config.read_source_categories(config.CATEGORIES_PATH) == {
+        "amex": {"Shops-Pets": "shopping", "Food-Bar": "dining"}, "chase": {"Food": "dining"}}
+    assert "# Top\n" in saved_text() and "# mine\n" in saved_text()
+
+
+def test_a_list_that_cannot_be_changed_in_place_is_written_right_all_the_same():
+    config.CATEGORIES_PATH.write_text('# Top\nspending = ["pets" # the dog\n, "garden" # outdoors\n]  # end\n', encoding="utf-8")
+    actions.add_category("boat", "spending")
+    assert saved_text() == '# Top\nspending = ["pets", "garden", "boat"]  # end\n'
+
+
+@pytest.mark.parametrize("under", ["", " # garden, too", '\n    # none after "garden"', "\n\n    # none after"])
+def test_a_new_name_after_a_last_one_without_a_comma_keeps_the_comments(under):
+    config.CATEGORIES_PATH.write_text(f'spending = [\n    "pets",  # cats\n    # last one\n    "garden"{under}\n]  # mine\n',
+                                      encoding="utf-8")
+    actions.add_category("boat", "spending")
+    text = config.CATEGORIES_PATH.read_text(encoding="utf-8")
+    assert config.read_categories(config.CATEGORIES_PATH)["spending"] == ["pets", "garden", "boat"]
+    assert all(comment in text for comment in ("# cats", "# last one", under.strip(), "]  # mine\n"))
+
+
+def test_adding_and_removing_a_subcategory_leaves_no_blank_lines_behind():
+    config.CATEGORIES_PATH.write_text('spending = ["pets"]\n', encoding="utf-8")
+    sizes = set()
+    for _ in range(3):
+        actions.add_subcategory("pets", "vet")
+        actions.remove_category("pets/vet")
+        sizes.add(config.CATEGORIES_PATH.stat().st_size)
+    assert len(sizes) == 1
+
+
+def test_a_file_that_reads_back_as_something_else_is_not_written(monkeypatch):
+    config.CATEGORIES_PATH.write_text(HAND_EDITED, encoding="utf-8")
+    monkeypatch.setattr(actions, "with_categories", lambda text, *_: text)
+    with pytest.raises(config.CategoriesError, match="didn't read back"):
+        actions.add_category("boat", "spending")
+    assert saved_text() == HAND_EDITED and "boat" not in config.SPENDING_CATEGORIES
+
+
+def test_a_categories_file_keeps_windows_line_ends():
+    config.CATEGORIES_PATH.write_bytes(HAND_EDITED.replace("\n", "\r\n").encode())
+    actions.add_category("boat", "spending")
+    assert config.CATEGORIES_PATH.read_bytes() == HAND_EDITED.replace(
+        '"garden",\n', '"garden",\n    "boat",\n').replace("\n", "\r\n").encode()
+
+
 # ---------------------------------------------------------------- on the page
 
 
@@ -226,8 +318,6 @@ WINDOWS_FILES = {
 
 
 def test_the_page_opens_with_a_category_of_yours_and_files_in_windows_encoding():
-    from streamlit.testing.v1 import AppTest
-
     rows(("v1", "amex", "2026-10-03", -80.0, "PAWS VET CLINIC 0042", "uncategorized"))
     actions.add_category("pets", "spending")
     for name, text in WINDOWS_FILES.items():
@@ -235,8 +325,7 @@ def test_the_page_opens_with_a_category_of_yours_and_files_in_windows_encoding()
         assert f"{getattr(config, name).name}, which can't be read right now" in actions.category_uses("pets")
     with pytest.raises(config.CategoriesError, match="can't be removed"):
         actions.remove_category("pets")
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     assert any("rules.csv, which can't be read right now" in caption.value for caption in page.sidebar.caption)
 
 
@@ -247,11 +336,8 @@ def test_a_budget_with_single_brackets_keeps_the_category_and_the_page():
 
 
 def test_the_page_adds_a_category_that_the_rule_table_offers_at_once():
-    from streamlit.testing.v1 import AppTest
-
     rows(("v1", "amex", "2026-10-03", -80.0, "PAWS VET CLINIC 0042", "uncategorized"))
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     assert "pets" not in rule_table_categories(page)
     [name] = [box for box in page.sidebar.text_input if box.label == "New category"]
     name.input("Pets")
@@ -274,12 +360,9 @@ def test_the_page_adds_a_category_that_the_rule_table_offers_at_once():
 
 
 def test_the_page_says_what_keeps_a_category_in_use(tmp_path):
-    from streamlit.testing.v1 import AppTest
-
     shutil.copyfile(categorize.RULES_EXAMPLE, config.RULES_PATH)
     actions.add_category("pets", "spending")
     rows(("v1", "amex", "2026-10-03", -80.0, "PAWS VET CLINIC 0042", "pets"))
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     assert any("Used by 1 transaction" in caption.value for caption in page.sidebar.caption)
     assert not [button for button in page.sidebar.button if button.label in ("Rename", "Remove")]

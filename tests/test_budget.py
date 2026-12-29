@@ -142,6 +142,16 @@ def test_an_overspent_budget_has_a_negative_surplus(tmp_path):
         (LINES, BUDGET.replace("medicare_rate = 0.0145", "medicare_rate = 1.45"), "medicare_rate is a fraction"),
         (LINES, BUDGET.replace("employer = 1_000", "employer = 5_000"), "employer can't be more than the limit"),
         ([*LINES, ("Food", "Coffee", "Necessary", 'monthly = "five"')], BUDGET, "monthly must be a number"),
+        ([*LINES, ("Food", "Coffee", "Necessary", "monthly = nan")], BUDGET, "monthly must be a number"),
+        ([*LINES, ("Food", "Coffee", "Necessary", "monthly = inf")], BUDGET, "monthly must be a number"),
+        (LINES, BUDGET.replace("salary = 60_000", "salary = nan"), r"\[income\] salary must be a number"),
+        (LINES, BUDGET.replace("[10_000, 0.20]", "[inf, 0.20]"), "federal_brackets is a list"),
+        (LINES, BUDGET + '\n[[line]]\ngroup = "Food"\nitem = 401\nclass = "Necessary"\nmonthly = 5\n', r"\(401\): item must be text"),
+        (LINES, BUDGET + '\n[[line]]\ngroup = "Food"\nitem = ["Tea"]\nclass = "Necessary"\nmonthly = 5\n', "item must be text"),
+        (LINES, BUDGET + '\n[[line]]\ngroup = 5\nitem = "Tea"\nclass = "Necessary"\nmonthly = 5\n', r"\(Tea\): group must be text"),
+        ([*LINES, ("Food", "Tea", "Necessary", "monthly = 5\nnote = 5")], BUDGET, r"\(Tea\): note must be text"),
+        ([*LINES, ("Pre-tax savings", "Copy", "Necessary", 'from = "retirement_401k"')], BUDGET,
+         r"401\(k\) and Copy both take retirement_401k"),
         (LINES, BUDGET + "\nnot toml at all", "isn't valid TOML"),
         (LINES, "income = 5\n" + BUDGET[BUDGET.index("[hsa]"):], r"write income as one \[income\] table"),
         (LINES, BUDGET.replace("[hsa]", "[[hsa]]"), r"write hsa as one \[hsa\] table"),
@@ -198,7 +208,7 @@ def test_enter_everywhere_keeps_every_value():
     prompt, asked = scripted({})
     assert budget.interview(plan, prompt, say=lambda *_: None) == plan
     assert any("Rent, monthly $ [1,800]" in question for question in asked)
-    assert any("Groceries, monthly (a placeholder in your spreadsheet) $" in question for question in asked)
+    assert any("Groceries, monthly (an example amount) $" in question for question in asked)
     assert not any("Federal income tax" in question for question in asked)  # calculated, never asked
 
 
@@ -236,7 +246,7 @@ def test_new_brackets_can_be_typed():
 def test_a_budget_that_would_not_load_is_not_saved(tmp_path):
     plan = budget.load(budget.BUDGET_EXAMPLE)
     plan["line"] = [line for line in plan["line"] if line.get("from") != "surplus"]
-    with pytest.raises(budget.BudgetError, match="exactly one"):
+    with pytest.raises(budget.BudgetError, match=r"^budget\.toml: exactly one"):  # its own name, not the trial's
         budget.save(plan, tmp_path / "budget.toml")
     assert not list(tmp_path.iterdir())
 
@@ -284,3 +294,232 @@ def test_the_summary_can_be_written_to_a_file_on_windows(tmp_path):
                          env={**os.environ, "FINANCE_DATA_DIR": str(tmp_path), "PYTHONIOENCODING": "cp1252"})
     assert run.returncode == 0, run.stderr
     assert "Surplus -> taxable brokerage" in run.stdout.decode("cp1252") and "Fun ?" in run.stdout.decode("cp1252")
+
+
+def run_budget(data: Path, *args: str, typed: str = "") -> subprocess.CompletedProcess:
+    """`uv run budget.py` as you'd run it, with a data folder of the test's own and typed answers."""
+    return subprocess.run([sys.executable, "budget.py", *args], cwd=Path(budget.__file__).parent, input=typed,
+                          capture_output=True, text=True, encoding="utf-8", timeout=60,
+                          env={**os.environ, "FINANCE_DATA_DIR": str(data), "PYTHONIOENCODING": "utf-8"})
+
+
+def typed_answers(answers: dict[str, str], save: str = "") -> str:
+    """What to type for the example's interview: these answers, Enter for every other question, and
+    `save` for the last, whether to save."""
+    prompt, asked = scripted({})
+    budget.interview(budget.load(budget.BUDGET_EXAMPLE), prompt, say=lambda *_: None)
+    lines = [next((answer for key, answer in answers.items() if key in question), "") for question in asked]
+    assert sum(line != "" for line in lines) == len(answers)
+    return "\n".join([*lines, save]) + "\n"
+
+
+def test_the_interview_as_a_whole_writes_the_budget_and_offers_it_the_next_time(tmp_path):
+    path = tmp_path / "budget.toml"
+    none = run_budget(tmp_path)
+    assert none.returncode == 1 and "No budget yet: run `uv run budget.py --interview`" in none.stderr
+
+    first = run_budget(tmp_path, "--interview", typed=typed_answers({"Annual salary": "$123,456", "Rent, monthly": "2,150.50"}))
+    assert first.returncode == 0, first.stderr
+    assert "Defaults come from the made-up example." in first.stdout and f"Saved {path}." in first.stdout
+    saved = budget.load(path)
+    assert saved["income"]["salary"] == 123_456
+    assert {line["item"]: line.get("monthly") for line in saved["line"]}["Rent"] == 2_150.5
+
+    summary = run_budget(tmp_path)
+    assert summary.returncode == 0 and summary.stdout and summary.stdout in first.stdout  # the summary it had shown
+
+    before = path.read_bytes()
+    second = run_budget(tmp_path, "--interview", typed=typed_answers({}, save="n"))
+    assert second.returncode == 1 and "Defaults come from your budget.toml." in second.stdout
+    assert "Annual salary, gross $ [123,456]" in second.stdout and "Not saved." in second.stdout
+    assert path.read_bytes() == before
+
+
+def commented_example() -> str:
+    """The example budget as someone has made it their own: a comment on a line, a key the code doesn't
+    know, an adjustment, and classes of its own."""
+    text = budget.BUDGET_EXAMPLE.read_text(encoding="utf-8")
+    text = text.replace('item = "Rent"\n', 'item = "Rent"  # the lease ends in June\nlandlord = "A. Example"\n', 1)
+    assert "landlord" in text
+    names = ("Necessary", "Discretionary", "Later", "Surplus")
+    return (text + '\n# Trips\n[[adjustment]]\nitem = "Travel"\nmonths = [6]\nadd = 500\n'
+            + "".join(f'\n[[class]]\nname = "{name}"\n' for name in names))
+
+
+REWRITES = "in a way the interview can't edit in place"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_the_interview_keeps_an_existing_files_comments_and_keys(tmp_path, newline):
+    path = tmp_path / "budget.toml"
+    path.write_text(commented_example(), encoding="utf-8", newline=newline)
+    start = budget.load(path)
+    typed = typed_answers({"Annual salary": "123,456", "Keep these brackets": "n", "Rent, monthly": "2,150.50"}).split("\n")
+    at = typed.index("n") + 1
+    typed[at:at] = ["10", "20,000", "4.5", ""]  # two brackets in place of the example's
+    typed[-3:-2] = ["Pet care", "Housing", "later", "60", "", ""]
+    run = run_budget(tmp_path, "--interview", typed="\n".join(typed))
+    assert run.returncode == 0, run.stderr
+    assert REWRITES not in run.stdout and f"Saved {path}." in run.stdout
+    written = path.read_bytes().decode("utf-8")
+    assert written.count("\n") == written.count(newline)
+    saved = budget.load(path)
+    rent = next(line for line in saved["line"] if line["item"] == "Rent")
+    assert (rent["monthly"], rent["landlord"]) == (2_150.5, "A. Example")
+    assert saved["income"]["salary"] == 123_456
+    assert saved["tax"]["federal_brackets"] == [[0, 0.1], [20_000, 0.045]]
+    assert [line for line in saved["line"] if line["item"] == "Pet care"] == [
+        {"group": "Housing", "item": "Pet care", "class": "Later", "monthly": 60, "category": ""}]
+    assert (saved["adjustment"], saved["class"]) == (start["adjustment"], start["class"])
+    comments = [line.partition("#")[2] for line in commented_example().splitlines() if "#" in line]
+    assert [line.partition("#")[2] for line in written.splitlines() if "#" in line] == comments
+
+
+def test_two_lines_of_one_name_each_keep_their_own_keys(tmp_path):
+    lines = [*LINES[:-1], ("Food", "Dining out", "Necessary", "monthly = 90\nplace = 2"), LINES[-1]]
+    text = budget_file(tmp_path, lines).read_text(encoding="utf-8")
+    start = budget.load(tmp_path / "budget.toml")
+    prompt, _ = scripted({"Dining out, monthly $ [90]": "95", "New line item name": "Boat"})
+    plan = budget.interview(start, prompt, say=lambda *_: None)
+    budget.save(plan, tmp_path / "budget.toml", budget.interview_text(text, start, plan))
+    saved = [line for line in budget.load(tmp_path / "budget.toml")["line"] if line["item"] in ("Dining out", "Boat")]
+    assert [(line["item"], line["monthly"], line.get("place")) for line in saved] == [
+        ("Dining out", 200, None), ("Dining out", 95, 2), ("Boat", 0, None)]
+
+
+def test_enter_on_every_question_leaves_the_file_byte_for_byte_the_same(tmp_path):
+    """Also with Windows' line ends and byte-order mark."""
+    path = tmp_path / "budget.toml"
+    before = b"\xef\xbb\xbf" + budget.BUDGET_EXAMPLE.read_text(encoding="utf-8").replace("\n", "\r\n").encode()
+    path.write_bytes(before)
+    run = run_budget(tmp_path, "--interview", typed="\n" * 100)
+    assert run.returncode == 0, run.stderr
+    assert f"Nothing changed, so {path} stays as it was." in run.stdout and REWRITES not in run.stdout
+    assert path.read_bytes() == before and [file.name for file in tmp_path.iterdir()] == ["budget.toml"]
+
+
+@pytest.mark.parametrize("save", ["", "n"])
+def test_a_file_the_interview_must_write_anew_says_so_before_the_save_question(tmp_path, save):
+    """An adjustment above the lines it stands between is a layout the page can't edit either."""
+    path = tmp_path / "budget.toml"
+    mixed = '[[adjustment]]\nitem = "Travel"\nmonths = [6]\nadd = 500\n\n[[line]]\n'
+    before = mixed.join(budget.BUDGET_EXAMPLE.read_text(encoding="utf-8").rsplit("[[line]]\n", 1))
+    path.write_text(before, encoding="utf-8", newline="")
+    run = run_budget(tmp_path, "--interview", typed=typed_answers({"Rent, monthly": "2,150.50"}, save=save))
+    assert run.stdout.index(REWRITES) < run.stdout.index("Save to ")
+    if save:
+        assert run.returncode == 1 and "Not saved." in run.stdout
+        assert path.read_bytes() == before.encode()
+    else:
+        assert run.returncode == 0, run.stderr
+        saved = budget.load(path)
+        assert {line["item"]: line.get("monthly") for line in saved["line"]}["Rent"] == 2_150.5
+        assert saved["adjustment"] == [{"item": "Travel", "months": [6], "add": 500}]
+
+
+@pytest.mark.parametrize(("typed", "kept"), [("1.45", 0.0145), ("2.9%", 0.029), ("6.2", 0.062)])
+def test_a_typed_percent_is_kept_without_float_noise(typed, kept):
+    assert repr(budget.parse(typed, "percent")) == repr(kept)
+
+
+def test_a_brackets_rate_shows_its_decimals():
+    said: list[str] = []
+    budget.ask_brackets([[0, 0.045], [10_000, 0.22]], prompt=lambda _: "", say=said.append)
+    assert said[1:] == ["  over $0: 4.5%", "  over $10,000: 22%"]
+
+
+def test_an_interview_that_ends_early_saves_nothing(tmp_path):
+    (tmp_path / "budget.toml").write_bytes(budget.BUDGET_EXAMPLE.read_bytes())
+    stopped = run_budget(tmp_path, "--interview", typed="90,000\n")
+    assert stopped.returncode == 1 and "Stopped; nothing saved." in stopped.stdout
+    assert [path.name for path in tmp_path.iterdir()] == ["budget.toml"]
+    assert (tmp_path / "budget.toml").read_bytes() == budget.BUDGET_EXAMPLE.read_bytes()
+
+
+def test_an_answer_the_budget_cannot_use_is_asked_again_and_nothing_typed_is_lost(tmp_path):
+    """One bad answer after another, each followed by a good one, in the program as it is run."""
+    lines = typed_answers({"Annual salary": "$123,456", "HSA annual limit": "4,000", "Employer HSA contribution": "9,000",
+                           "Social Security rate": "nan", "Medicare rate": "145", "Rent, monthly": "1e400"}).split("\n")
+    for bad, good in {"9,000": "600", "nan": "6.2", "145": "1.45", "1e400": "2,000"}.items():
+        lines.insert(lines.index(bad) + 1, good)
+    run = run_budget(tmp_path, "--interview", typed="\n".join(lines))
+    assert run.returncode == 0, run.stderr
+    assert "It can't be more than the HSA limit, $4,000, which covers both." in run.stdout
+    assert run.stdout.count("That is more than 100%.") == 1 and run.stdout.count("Type a number, like") == 2
+    saved = budget.load(tmp_path / "budget.toml")
+    assert (saved["income"]["salary"], saved["hsa"]["limit"], saved["hsa"]["employer"]) == (123_456, 4_000, 600)
+    assert saved["tax"]["social_security_rate"] == pytest.approx(0.062)
+    assert saved["tax"]["medicare_rate"] == pytest.approx(0.0145)
+    assert {line["item"]: line.get("monthly") for line in saved["line"]}["Rent"] == 2_000
+
+
+@pytest.mark.parametrize("answer", ["nan", "inf", "1e400", "1e30", "1,000,000,001", "-5", "ten"])
+@pytest.mark.parametrize("kind", ["dollars", "percent"])
+def test_what_is_not_a_usable_number_is_refused(answer, kind):
+    with pytest.raises(ValueError):
+        budget.parse(answer, kind)
+
+
+def test_a_default_an_earlier_answer_rules_out_is_asked_again():
+    plan = budget.load(budget.BUDGET_EXAMPLE)  # the employer's 500 is the default
+    prompt, asked = scripted({"HSA annual limit": "400", "Employer HSA contribution": "", "Employer HSA contribution, ": "300"})
+    result = budget.interview(plan, prompt, say=lambda *_: None)
+    assert result["hsa"] == {"limit": 400, "employer": 300}
+    assert sum("Employer HSA" in question for question in asked) == 2
+
+
+def test_typed_brackets_go_up_and_their_rates_are_at_most_100_percent():
+    answers = iter(["n", "110", "10", "0", "nan", "20,000", "20", "20,000", "15,000", "50,000", "2000", "30", ""])
+    messages: list[str] = []
+    brackets = budget.ask_brackets([[0, 0.1]], prompt=lambda _: next(answers), say=messages.append)
+    assert brackets == [[0, 0.1], [20_000, 0.2], [50_000, 0.3]]
+    assert sum("starts above the one before it" in message for message in messages) == 3
+    assert "  Each bracket starts above the one before it, $20,000." in messages
+
+
+def test_an_amount_an_adjustment_cannot_be_paid_for_with_is_asked_again(tmp_path):
+    path = budget_file(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8") + '\n[[adjustment]]\nitem = "Rent"\nmonths = [11, 12]\nset = 2_000\n'
+                    'funding = "year"\n', encoding="utf-8")
+    messages: list[str] = []
+    prompt, _ = scripted({"Rent, monthly": "100", "Rent, monthly ": "1,600"})
+    result = budget.interview(budget.load(path), prompt, say=messages.append)
+    assert {line["item"]: line.get("monthly") for line in result["line"]}["Rent"] == 1_600
+    assert any("adjustment 1 (Rent)" in message and "below $0" in message for message in messages)
+    budget.save(result, path)
+
+
+def test_a_new_lines_name_can_not_be_one_that_is_taken():
+    names = iter(["Rent", "Federal income tax", "Pet care", "Pet care", "Boat", ""])
+    messages: list[str] = []
+    result = budget.interview(budget.load(budget.BUDGET_EXAMPLE), say=messages.append,
+                              prompt=lambda question: next(names) if question.startswith("New line item name") else "")
+    items = [line["item"] for line in result["line"]]
+    assert items[-3:-1] == ["Pet care", "Boat"] and len(set(items)) == len(items)
+    assert [message.split(".")[0] for message in messages if "already a line" in message] == [
+        f"  There is already a line called {name}" for name in ("Rent", "Federal income tax", "Pet care")]
+
+
+def test_a_new_line_with_a_character_the_file_cannot_hold_is_asked_again(tmp_path):
+    names, groups = iter(["Pet\x7fs", "Caf\udce9", "Boat", "Pets", ""]), iter(["", "", "Fun\x7f", "Fun"])
+    messages: list[str] = []
+    result = budget.interview(budget.load(budget.BUDGET_EXAMPLE), say=messages.append, prompt=lambda question: next(
+        names if question.startswith("New line item name") else groups if question.startswith("  Group") else iter([""])))
+    assert sum("can't be saved" in message for message in messages) == 3
+    assert [line["item"] for line in result["line"]][-2] == "Pets"
+    budget.save(result, tmp_path / "budget.toml")
+
+
+def test_the_printed_summary_has_no_negative_zero(tmp_path, capsys):
+    plan = budget.load(budget_file(tmp_path, [*LINES[:-1], ("Food", "Nothing", "Odd", "monthly = -0.001"), LINES[-1]],
+                                   "".join(f'[[class]]\nname = "{name}"\n\n' for name in ("Necessary", "Discretionary", "Odd", "Surplus"))
+                                   + BUDGET))
+    budget.print_summary(plan)
+    printed = capsys.readouterr().out
+    assert "Odd" in printed and "-0.0" not in printed
+
+
+def test_the_interview_and_the_example_say_the_extra_medicare_tax_is_left_out():
+    prompt, asked = scripted({})
+    budget.interview(budget.load(budget.BUDGET_EXAMPLE), prompt, say=lambda *_: None)
+    assert any("Medicare rate, without the extra 0.9% above $200,000" in question for question in asked)

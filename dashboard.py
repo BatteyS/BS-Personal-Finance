@@ -11,11 +11,13 @@ import html
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
 import threading
 import zlib
+from collections.abc import Collection
 from decimal import Decimal
 from datetime import date
 from pathlib import Path
@@ -25,7 +27,6 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-import streamlit.components.v1 as components
 
 # ---------------------------------------------------------------- a page older than its files
 # Streamlit reads this file afresh on every click but keeps the app's other modules in memory, and
@@ -131,21 +132,32 @@ def restart_page() -> str:
 
 
 def restarted(done: str) -> None:
-    """Restart the page after an update, saying what happens next."""
+    """Restart the page, saying what was done first, if anything, and what happens next."""
     how = restart_page()
     if how == "other":
-        st.success(f"{done} This page can't restart itself: restart it where it was started (in Flightdeck, its "
-                   "Restart button; in a Terminal window, Ctrl+C, then start it again).")
+        say = st.success if done else st.warning
+        say(f"{done} This page can't restart itself: restart it where it was started (in Flightdeck, its "
+            "Restart button; in a Terminal window, Ctrl+C, then start it again).".lstrip())
     else:
-        st.success(f"{done} The page is restarting; it comes back by itself in a few seconds.")
+        st.success(f"{done} The page is restarting; it comes back by itself in a few seconds.".lstrip())
+
+
+TITLE = "Finance"  # the browser tab's name
+
+
+def early_markdown(text: str) -> str:
+    """queries.plain_markdown, for what is shown before queries can be imported."""
+    return re.sub(r"([\\`*_\[\]()#!|~<>$&:])", r"\\\1", str(text))
 
 
 def show_stale(reason: str) -> None:
     """Instead of a crash: this page is running code from before an update, and a Restart button."""
-    st.warning("This page was updated while it was running, and needs a restart to use the new version.")
-    if st.button("Restart", type="primary", key="restart_stale"):
-        restarted("Restarting.")
-    st.caption(f"(What it ran into: {reason})")
+    st.set_page_config(page_title=TITLE)  # frame, which names the tab, may not have run
+    with st.container(key="standin"):  # what the arrival stylesheet (icon.arrival_css) fades in
+        st.warning("This page was updated while it was running, and needs a restart to use the new version.")
+        if st.button("Restart", type="primary", key="restart_stale"):
+            restarted("")
+        st.caption(f"(What it ran into: {early_markdown(reason)})")
 
 
 if stale := stale_modules():
@@ -176,9 +188,11 @@ except Exception as error:
     # imported to be caught. The next refresh imports it again, with the file as it is then.
     if type(error).__module__ != "config":
         raise
-    st.error(f"{error}")
-    st.info("The page can't start until that file in your data folder is put right. Correct it, save it, then "
-            "refresh this page.")
+    st.set_page_config(page_title=TITLE)
+    with st.container(key="standin"):
+        st.error(early_markdown(error))
+        st.info("The page can't start until that file in your data folder is put right. Correct it, save it, then "
+                "refresh this page.")
     st.stop()
 stale_modules()  # note the modules just imported, as they are now
 
@@ -226,6 +240,46 @@ LOGO = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='10 -12 86 208' width='
         "</g></svg>") % theme_colors("primaryColor")
 # A click on the monogram takes you home to the site, in place of the page (see the head script below).
 SITE = "https://seanbattey.com"
+# Where a finger does the pointing: fields in 16 px, since an iPhone zooms in on a smaller one, and everything that
+# takes a tap as high as the design system's touch size.
+TOUCH_CSS = (" @media (pointer: coarse) {"
+             " [data-testid='stApp'] :is(input, textarea), [data-testid='stDateInputField'] span {font-size: 1rem;}"
+             " .gdg-input {font-size: 1rem !important;}"  # a table's cell being edited, which lies outside the app's own box
+             " [data-testid='stApp'] :is([role='tab'], summary, [data-testid='stButtonGroup'] button,"
+             " [data-testid^='stBaseButton-']:not([data-testid='stBaseButton-elementToolbar']),"
+             " [data-testid='stRadioOption'], [data-testid='stCheckbox'] label, [data-testid='stSelectbox'] [role='group'],"
+             " [data-testid='stTextInputRootElement'], [data-testid='stNumberInputContainer'], [data-testid='stDateInputField'])"
+             " {min-height: var(--size-touch);}"
+             " [data-testid='stApp'] :is([data-testid='stRadioOption'], [data-testid='stCheckbox'] label) {align-items: center;}"
+             " [data-testid='stApp'] [data-testid='stExpandSidebarButton'] {min-width: var(--size-touch); min-height: var(--size-touch);}"
+             " [data-testid='stLogoLink'] {display: inline-flex; align-items: center;"
+             " min-width: var(--size-touch); min-height: var(--size-touch);}}")
+# Streamlit's own movements that a stylesheet can stop: the sidebar, a switch's knob, and values going pale while the
+# page works. (Its expanders open by script, and its toasts stand still by themselves.)
+CALM_CSS = (" @media (prefers-reduced-motion: reduce) {:is([data-testid='stSidebar'], [data-testid='stCheckbox']),"
+            " :is([data-testid='stSidebar'], [data-testid='stCheckbox']) *,"
+            " :is([data-testid='stElementContainer'], [role='tablist'], [data-testid='stExpander'])"
+            " {transition: none !important;}}")
+# What moves, by the design system's motion rules. A change of tab, of Personal or Finance, or of the Budget's Edit
+# section slides the new content in from the side the row runs to: the head script finds the rows below and sets
+# --pf-from and --pf-dim. Streamlit takes the old content away at once, so only the new can move. Each section has a
+# keyframe name of its own, or going from one to the next would not start the slide again.
+# The page fades in once, when it is styled and its tabs hold content, not Streamlit's grey bars. Until then the stylesheet in Streamlit's own page
+# (icon.arrival_css) holds it out of sight, 2.5 seconds at most; without that stylesheet --pf-arrive is not set and
+# the page is simply there.
+SLIDING_ROWS = ["[role='tablist']", ".st-key-mode [role='radiogroup']", ".st-key-edit_budget_section [role='radiogroup']"]
+SLIDES = {"[data-testid='stTabPanel']": "pf-tab", **{f".st-key-section-{number}": f"pf-section-{number}" for number in range(4)}}
+MOTION_CSS = (" @media (prefers-reduced-motion: no-preference) {[data-testid='stMainBlockContainer'] {overflow-x: clip;}"
+              + "".join(f" {part} {{animation: {name} var(--motion-long) var(--motion-ease);}}" for part, name in SLIDES.items())
+              + " :root:not([data-arrived]) [data-testid='stApp']:has([data-testid='stTabs']):not(:has([data-testid='stSkeleton']))"
+              " {animation: var(--pf-arrive, none) var(--motion-long) var(--motion-ease);}}"
+              + "".join(f" @keyframes {name} {{from {{opacity: var(--pf-dim, 0); transform: translateX(var(--pf-from, 0px));}}}}"
+                        for name in SLIDES.values()))
+
+
+# The plain tables' figures stand on the right (static_table, which names their columns in its container's key).
+FIGURES_CSS = "".join(f" [class*='st-key-table-'][class*='-c{column}-'] :is(td, th):nth-child({column}) {{text-align: right !important;}}"
+                      for column in range(2, 15))
 
 
 @st.cache_resource(show_spinner=False)
@@ -239,6 +293,10 @@ def tab_icon() -> bytes:
     return icon.draw(icon.FAVICON_SIZE, square=True)
 
 
+# In front of a script in st.iframe: nothing in the frame's one pixel to scroll, so no scrollbar shows there.
+BARE_FRAME = "<style>html {overflow: hidden;} body {margin: 0;}</style>"
+
+
 @st.cache_resource(show_spinner=False)
 def icon_version() -> str:
     """The icon's hash (icon.version), for the home-screen icon's address below."""
@@ -249,31 +307,93 @@ def frame() -> None:
     """What every page shows first: its tab, the monogram, the head script and the style rules.
     Called inside the guard at the bottom, so a module from before an update gets the Restart
     button here too."""
-    st.set_page_config(page_title="Finance", page_icon=tab_icon(), layout="wide")
+    st.set_page_config(page_title=TITLE, page_icon=tab_icon(), layout="wide")
     st.logo(LOGO, size="large", link=SITE)  # the top-left corner, where the site's header has it
     # The home-screen icon and full-screen mode, for "Add to Home Screen" on a phone. Streamlit owns
-    # the page's <head>, so a zero-height component adds the tags to it. Streamlit's own page names the
+    # the page's <head>, so a frame adds the tags to it, one empty pixel high (st.iframe takes no less) and
+    # no stop for the Tab key. Streamlit's own page names the
     # icon already where icon.install_favicon could write to it (Safari's Favorites find it only there),
     # and then the script leaves that link be. The icon's address carries its
     # hash, as the tab's does: Safari can show this icon in a tab, and keeps each address's picture for
     # good, so an unversioned one kept the tab on the old green ring. It also makes the monogram
     # open the site in this tab, in place of the page: Streamlit's logo link opens a new one. The link
     # keeps Streamlit's rel="noreferrer", so the site's server never learns the page's address.
-    # Each run swaps in its own click handler, so one stays however often this frame is drawn again.
-    components.html("""<script>
+    # Each run swaps in its own handlers, so one of each stays however often this frame is drawn again.
+    # The same script does what the style rules cannot (SLIDING_ROWS and what follows it): the page fades out before
+    # it goes to the site, a slide gets its direction, and the arrival is marked as over, so it plays once.
+    st.iframe(BARE_FRAME + """<script>
 const page = window.parent.document;
-page.removeEventListener("click", page.logoInThisTab, true);
-page.logoInThisTab = (event) => {
-  const link = event.target.closest && event.target.closest('a[href^=%(site)s]');
-  if (!link) return;
-  link.target = "_self";
+const root = page.documentElement;
+const calm = () => window.parent.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const on = (event, name, act) => {
+  page.removeEventListener(event, page[name], true);
+  page[name] = act;
+  page.addEventListener(event, act, true);
 };
-page.addEventListener("click", page.logoInThisTab, true);
+on("click", "logoInThisTab", (event) => {
+  const link = event.target.closest && event.target.closest('a[href^=%(site)s]');
+  if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  link.target = "_self";
+  if (calm() || event.defaultPrevented) return;
+  event.preventDefault();
+  if (page.leaving) return;
+  // Fade the app out, then click a copy of the link that is not on the page: it keeps the rel and meets no handler.
+  // Going away, or still being here after 3 seconds, shows the app again, so Back never finds it faded.
+  const copy = link.cloneNode(false);
+  const length = parseFloat(window.parent.getComputedStyle(root).getPropertyValue("--motion-short")) || 0;
+  page.leaving = page.querySelector("[data-testid='stApp']").animate({opacity: 0}, {duration: length, easing: "ease-in", fill: "forwards"});
+  const stay = () => { if (page.leaving) page.leaving.cancel(); page.leaving = null; };
+  window.parent.addEventListener("pagehide", stay, {once: true});
+  window.parent.setTimeout(() => { copy.click(); window.parent.setTimeout(stay, 3000); }, length);
+});
+// A slide plays only when a row's choice moves, from the side it moves to. At any other time new content is just there:
+// when a box comes or goes above the tabs, Streamlit builds them anew.
+const still = () => { root.style.removeProperty("--pf-from"); root.style.setProperty("--pf-dim", "1"); };
+// The arrival is the stylesheets' own work. Once it is over, or where nothing moves, it is marked, so that it never plays
+// again; a slide that a tap started meanwhile goes on.
+const arrived = () => {
+  root.setAttribute("data-arrived", "");
+  if (root.style.getPropertyValue("--pf-dim") !== "0") still();
+};
+const slide = (changes) => {
+  const left = changes.map((change) => change.target).filter((choice) => !choice.hasAttribute("data-selected"));
+  for (const {target: chosen} of changes) {
+    const row = chosen.parentElement;
+    if (!chosen.hasAttribute("data-selected") || !row || !row.matches(%(rows)s)) continue;
+    const old = left.find((choice) => choice.parentElement === row);
+    if (!old) continue;
+    const onward = old.compareDocumentPosition(chosen) & Node.DOCUMENT_POSITION_FOLLOWING;
+    root.style.setProperty("--pf-from", onward ? "var(--space-8)" : "calc(-1 * var(--space-8))");
+    root.style.setProperty("--pf-dim", "0");
+  }
+};
+on("animationend", "movementOver", (event) => {
+  if (event.animationName === "pf-arrive") arrived();
+  else if (/^pf-(tab|section)/.test(event.animationName)) still();
+});
+// The monogram's link is an image, which Streamlit calls only "Logo": name where it goes, also when the sidebar
+// opens or closes and Streamlit draws it anew.
+const nameLogo = () => {
+  for (const link of page.querySelectorAll("[data-testid='stLogoLink']:not([aria-label])")) {
+    link.setAttribute("aria-label", new URL(link.href).host);
+  }
+};
+if (page.watcher) page.watcher.disconnect();
+page.watcher = new window.parent.MutationObserver((changes) => {
+  slide(changes.filter((change) => change.type === "attributes"));
+  nameLogo();
+});
+page.watcher.observe(page.body, {subtree: true, childList: true, attributeFilter: ["data-selected"]});
+nameLogo();
+const app = page.querySelector("[data-testid='stApp']");
+if (calm() || (page.querySelector("[data-testid='stTabs']") && !app.getAnimations().some((one) => /^pf-/.test(one.animationName || "")))) arrived();
 for (const [tag, attrs] of [
     ["link", {rel: "apple-touch-icon", href: "./app/static/apple-touch-icon.png?v=%(icon)s"}],
     ["meta", {name: "apple-mobile-web-app-capable", content: "yes"}],
     ["meta", {name: "mobile-web-app-capable", content: "yes"}],
-    ["meta", {name: "apple-mobile-web-app-title", content: "Finance"}],
+    ["meta", {name: "apple-mobile-web-app-title", content: "%(title)s"}],
+    ["meta", {media: "(prefers-color-scheme: dark)", name: "theme-color", content: "%(dark)s"}],
+    ["meta", {media: "(prefers-color-scheme: light)", name: "theme-color", content: "%(light)s"}],
 ]) {
   const key = Object.keys(attrs)[0];
   if (page.head.querySelector(`${tag}[${key}="${attrs[key]}"]`)) continue;
@@ -281,10 +401,11 @@ for (const [tag, attrs] of [
   for (const [name, value] of Object.entries(attrs)) element.setAttribute(name, value);
   page.head.appendChild(element);
 }
-</script>""" % {"site": json.dumps(SITE), "icon": icon_version()}, height=0)
+</script>""" % {"site": json.dumps(SITE), "icon": icon_version(), "title": TITLE, "rows": json.dumps(", ".join(SLIDING_ROWS)),
+                "dark": tokens.read()["dark"]["bg"], "light": tokens.read()["light"]["bg"]}, height=1, tab_index=-1)
     # Streamlit leaves a tall empty band above the page; a laptop screen needs that room for the data.
     # Its button rows scroll sideways when full, hiding the last categories; wrap them instead.
-    # Finance mode's statements right-align their figures, as statements do; a static table writes its
+    # The statements and the plain tables right-align their figures; a static table writes its
     # own left alignment on every cell, so the rule has to come from outside it.
     # Then what the theme can't say: headings as the site's gold monospace section labels (--accent,
     # the text gold), primary buttons filled with --accent-fill (light's mustard) under --on-accent ink,
@@ -301,7 +422,7 @@ for (const [tag, attrs] of [
                 " [data-testid='stButtonGroup'] > div {flex-wrap: wrap;}"
                 " .st-key-new_files {scroll-margin-top: calc(var(--space-14) + var(--space-2));}"
                 " [class*='st-key-statement-'] td:not(:first-child), [class*='st-key-statement-'] th:not(:first-child)"
-                " {text-align: right !important;}"
+                " {text-align: right !important;}" + FIGURES_CSS +
                 " [data-testid='stHeading'] :is(h2, h3) {color: var(--accent); font-family: var(--font-mono);"
                 " font-size: var(--text-sm); font-weight: var(--weight-semibold); letter-spacing: var(--tracking-eyebrow);"
                 " text-transform: uppercase;}"
@@ -310,15 +431,13 @@ for (const [tag, attrs] of [
                 " :is([data-testid='stBaseButton-primary'], [data-testid='stBaseButton-primaryFormSubmit']):is(:hover, :focus-visible, :active, [aria-expanded='true']):not(:disabled)"
                 " {background-color: var(--accent-fill-hover); border-color: var(--accent-fill-hover); color: var(--on-accent);}"
                 " [role='tablist'] [role='tab'][data-selected] .react-aria-SelectionIndicator {background-color: var(--accent-fill);}"
+                " [data-testid='stApp'] [data-testid='stButtonGroup'] button[data-selected] {background-color: var(--accent-soft);}"
+                " [data-testid='stApp'] [data-testid] code {color: inherit; background: none;}"
+                " [data-testid='stLogoLink']:focus-visible {outline: 2px solid var(--accent); outline-offset: 3px;}"
                 " ::selection {background: var(--accent-fill); color: var(--on-accent);}"
                 " [data-testid='stPlotlyChart'] :is(.slicetext, .annotation-text-g, .legend) text {fill: var(--text) !important;}"
                 " [data-testid='stPlotlyChart'] :is(.xaxislayer-above, .yaxislayer-above) text {fill: var(--muted) !important;}"
-                # A tab's content fades in when the tab changes: its panel is put on the page anew, which starts the
-                # animation, and a redraw keeps the panel, so nothing replays unless something above the tabs appears or
-                # goes (Streamlit then builds the tabs anew). Opacity only, so nothing shifts.
-                " @media (prefers-reduced-motion: no-preference) {[data-testid='stTabPanel']"
-                " {animation: pf-tab-fade var(--motion-long) var(--motion-ease);}}"
-                " @keyframes pf-tab-fade {from {opacity: 0;} to {opacity: 1;}}"
+                + TOUCH_CSS + CALM_CSS + MOTION_CSS +
                 "</style>", unsafe_allow_html=True)
 
 
@@ -328,7 +447,7 @@ def import_panel() -> None:
         if config.ACCOUNTS_SOURCE == config.ACCOUNTS_EXAMPLE:
             st.info("No accounts set up yet. Import an export from your bank below: the first time, the page "
                     "asks which account it's for and learns the file's layout. (Or describe your accounts by "
-                    f"hand: copy accounts.example.toml to {config.ACCOUNTS_PATH}.)")
+                    f"hand: copy accounts.example.toml to {queries.plain_markdown(config.ACCOUNTS_PATH)}.)")
         st.header("Import")
         inbox_panel()
         round_number = st.session_state.get("upload_round", 0)
@@ -337,35 +456,43 @@ def import_panel() -> None:
         if st.button("Import", type="primary", disabled=not uploads):
             paths = [actions.save_upload(upload.name, upload.getvalue()) for upload in uploads]
             results = actions.import_files(paths)
-            actions.open_forms_for_skipped_again(results, st.session_state.get("import_results", []))
-            st.session_state["import_results"] = results
+            earlier = st.session_state.get("import_results", [])
+            actions.open_forms_for_skipped_again(results, earlier)
+            st.session_state["import_results"] = actions.with_waiting_forms(results, earlier)
             if any(result.get("unknown") for result in results):
                 st.session_state["show_form"] = True
             st.session_state.pop("desk_note", None)  # an earlier send's line, no longer news
             st.session_state["upload_round"] = round_number + 1  # a fresh key empties the uploader
             st.rerun()
         for result in st.session_state.get("import_results", []):
+            file = queries.plain_markdown(result["file"])
             if result.get("inbox_error"):
                 st.warning(queries.plain_markdown(result["inbox_error"]))
             if result.get("unknown") == "fidelity" and not result.get("skipped"):
                 one = len(result["labels"]) == 1
-                st.warning(f"{result['file']}: {'a Fidelity account' if one else 'Fidelity accounts'} not among "
+                st.warning(f"{file}: {'a Fidelity account' if one else 'Fidelity accounts'} not among "
                            f"yours yet. Say what {'it is' if one else 'each is'} in the form at the top of the page.")
             elif result.get("unknown") in load.BUILT_IN_ACCOUNTS:
-                st.warning(f"{result['file']}: {load.BANK_NAMES[result['unknown']]}'s account isn't among yours yet. "
+                st.warning(f"{file}: {load.BANK_NAMES[result['unknown']]}'s account isn't among yours yet. "
                            "Add it in the form at the top of the page.")
+            elif result.get("unknown") == "account":
+                st.warning(f"{file}: more than one account could have this file. Say which one in the form at "
+                           "the top of the page.")
             elif result.get("unknown") and not result.get("skipped"):
-                st.warning(f"{result['file']}: a layout this tracker doesn't know yet. Teach it in the form at the top "
+                st.warning(f"{file}: a layout this tracker doesn't know yet. Teach it in the form at the top "
                            "of the page.")
             elif "error" in result:
                 held = " It waits in the inbox's held folder." if result.get("held") else ""
-                st.error(f"{result['file']}: {queries.plain_markdown(result['error'])}{held}")
+                st.error(f"{file}: {queries.plain_markdown(result['error'])}{held}")
             elif result.get("receipt"):
-                st.caption(f"{result['file']}: receipts, {result['rows_read']} item{'s' * (result['rows_read'] != 1)} read.")
+                st.caption(f"{file}: receipts, {result['rows_read']} item{'s' * (result['rows_read'] != 1)} read.")
             elif result.get("institution") == load.POSITIONS:
-                if result.get("skipped"):  # part of it is in: the box below says what is left to do
+                if not result["accounts"] and result.get("unread"):
+                    pass  # nothing of it is in, and the box below says why
+                elif result.get("skipped"):  # part of it is in: the box below says what is left to do
                     day = date.fromisoformat(result["as_of"])
-                    st.caption(f"{result['file']}: Fidelity positions, {result['accounts']} accounts as of {day:%b} {day.day}.")
+                    st.caption(f"{file}: Fidelity positions, {result['accounts']} account{'s' * (result['accounts'] != 1)} "
+                               f"as of {day:%b} {day.day}.")
                 else:
                     import_line(result)
                 form_open = result.get("unknown") == "fidelity"
@@ -375,7 +502,8 @@ def import_panel() -> None:
                     else:
                         desk_line(result["desk_state"], result["desk"])
                 if result.get("skipped"):
-                    skipped = f"{result['file']}: not among your accounts yet, so skipped: {', '.join(result['skipped'])}."
+                    names = queries.plain_markdown(", ".join(result["skipped"]))
+                    skipped = f"{file}: not among your accounts yet, so skipped: {names}."
                     if form_open:
                         st.warning(f"{skipped} Say what {'it is' if len(result['skipped']) == 1 else 'each is'} in the "
                                    "form at the top of the page.")
@@ -392,9 +520,15 @@ def import_panel() -> None:
             elif result.get("institution") == "ofx" and result.get("accounts"):
                 day = date.fromisoformat(result["as_of"])
                 count = result["accounts"]
-                st.caption(f"{result['file']}: holdings for {count} account{'s' * (count != 1)} as of {day:%b} {day.day}.")
-            elif "rows_read" in result:
+                st.caption(f"{file}: holdings for {count} account{'s' * (count != 1)} as of {day:%b} {day.day}.")
+            elif "rows_read" in result and (
+                    result["rows_read"] or not (result.get("unread") or result.get("left_out"))):
                 import_line(result)
+            if result.get("unread"):
+                st.warning(f"{file}: {queries.plain_markdown(load.unread_words(result['unread']))}")
+            if result.get("left_out"):
+                st.warning(f"{queries.upload_name(result['file'])}: "
+                           f"{queries.plain_markdown(load.left_out_words(result['left_out']))}")
         desk_panel()
         split_warnings()
         receipt_status()
@@ -404,12 +538,19 @@ def import_panel() -> None:
         if st.button("Re-run rules"):
             try:
                 counts = actions.rerun_rules()
-                st.session_state.pop("import_results", None)  # the rules work now: old errors are stale
+                keep_waiting_results()  # the rules work now: old errors are stale
                 st.toast(f"Recategorized {sum(counts.values())} rows")
             except (categorize.RulesError, config.CategoriesError) as error:
                 st.error(queries.plain_markdown(error))
         categories_panel()
         update_panel()
+
+
+def keep_waiting_results() -> None:
+    """Clear the last import's results, but for the files that wait for an answer: an open form, or
+    accounts Add them offers."""
+    st.session_state["import_results"] = [result for result in st.session_state.get("import_results", [])
+                                          if result.get("unknown") or result.get("skipped")]
 
 
 def import_line(result: dict) -> None:
@@ -462,18 +603,19 @@ def split_warnings() -> None:
     """Each itemized row in splits.csv that isn't counted, and why: its row is gone, it no longer
     adds up, or a line names a category that is gone. Until fixed, the row counts as the rules sort it."""
     for problem in queries.split_problems():
-        row = f"{problem['date']} {queries.plain_markdown(problem['description'])}" if problem["description"] else (problem["id"] or "splits.csv")
-        st.warning(f"Itemized {row} isn't counted: {problem['reason']}. Itemize it again, or fix splits.csv "
+        row = f"{problem['date']} {queries.plain_markdown(problem['description'])}" if problem["description"] else queries.plain_markdown(problem["id"] or "splits.csv")
+        st.warning(f"Itemized {row} isn't counted: {queries.plain_markdown(problem['reason'])}. Itemize it again, or fix splits.csv "
                    "and click Re-run rules.")
 
 
 def receipt_status() -> None:
     """Under the import results, whenever receipts exist: per source how many charges matched, were
-    paid another way or didn't match, the unmatched orders by date and total only, and what is wrong
+    paid another way or didn't match, the unmatched orders by date and total only (those shipped,
+    or ordered when no ship date is known, before the first imported transaction, as one count), and what is wrong
     with typed receipts, receipts.csv's source files and item_rules.csv. Never a product name."""
     found = queries.receipt_problems()
     for entry in queries.receipt_counts():
-        name = "Amazon" if entry["source"] == "amazon" else entry["source"]
+        name = "Amazon" if entry["source"] == "amazon" else queries.plain_markdown(entry["source"])
         parts = [f"{entry['matched']} charge{'s' * (entry['matched'] != 1)} matched"]
         if entry["paid_other_way"]:
             parts.append(f"{entry['paid_other_way']} paid another way")
@@ -482,20 +624,28 @@ def receipt_status() -> None:
         st.caption(f"{name}: {', '.join(parts)}")
     if found["typed"]:
         st.caption(f"Typed receipts: {found['typed']} in use")
+    first = queries.first_transaction_day()
+    old = [order for order in found["unmatched"] if first and (order.get("ship_date") or order["order_date"] or first) < first]
+    if old:
+        day = date.fromisoformat(first)
+        st.caption(f"No charge found for {len(old)} order{'s' * (len(old) != 1)} from before your first imported "
+                   f"transaction ({day:%b} {day.day}, {day.year}).")
     for order in found["unmatched"]:
+        if order in old:
+            continue
         try:
             day = date.fromisoformat(order["order_date"])
-            ordered = f"{day:%b} {day.day}"
+            ordered = f"{day:%b} {day.day}, {day.year}"
         except (TypeError, ValueError):
-            ordered = str(order["order_date"] or "no date")
+            ordered = queries.plain_markdown(order["order_date"] or "no date")
         st.caption(f"No charge found for the order of {ordered}, {queries.money_cents(order['total'])}.")
     for problem in found["problems"]:
         if problem["kind"] in ("typed", "category"):
-            row = f"{problem['date']} {queries.plain_markdown(problem['description'])}" if problem["description"] else (problem["ref"] or "receipts.csv")
-            st.warning(f"The typed receipt for {row} isn't counted: {problem['reason']}. Itemize it again, or fix "
+            row = f"{problem['date']} {queries.plain_markdown(problem['description'])}" if problem["description"] else queries.plain_markdown(problem["ref"] or "receipts.csv")
+            st.warning(f"The typed receipt for {row} isn't counted: {queries.plain_markdown(problem['reason'])}. Itemize it again, or fix "
                        "receipts.csv and click Re-run rules.")
         else:
-            st.warning(f"{problem['reason']}")
+            st.warning(queries.plain_markdown(problem["reason"]))
 
 
 def check_inbox(settled: list[str] | None = None, clicked: bool = False) -> None:
@@ -515,7 +665,9 @@ def check_inbox(settled: list[str] | None = None, clicked: bool = False) -> None
     st.session_state["inbox_checked"] = True
     st.session_state.pop("inbox_busy", None)
     if outcome["results"]:  # beside an earlier import's results, so a form still waiting stays
-        st.session_state["import_results"] = [*st.session_state.get("import_results", []), *outcome["results"]]
+        again = {result["file"] for result in outcome["results"]}  # a file that couldn't leave the inbox comes back
+        earlier = [result for result in st.session_state.get("import_results", []) if result["file"] not in again]
+        st.session_state["import_results"] = [*earlier, *outcome["results"]]
         st.session_state.pop("desk_note", None)
         if clicked and any(result.get("unknown") for result in outcome["results"]):
             st.session_state["show_form"] = True
@@ -533,14 +685,17 @@ def inbox_panel() -> None:
     waiting, held = len(actions.inbox_files()), len(actions.held_files())
     words = [f"{waiting} file{'s' * (waiting != 1)} waiting"] if waiting else []
     words += [f"{held} held back"] if held else []
-    st.caption(f"Inbox: {', '.join(words) or 'empty'}. Save exports to {queries.plain_markdown(config.INBOX_DIR)} and they import here.")
+    st.caption(f"Inbox: {', '.join(words) or 'empty'}. Save exports to `` {config.INBOX_DIR} `` and they import here.")
     check, retry = st.columns(2)
     if check.button("Check inbox", help="Import what is waiting in the inbox now."):
         check_inbox(clicked=True)
         st.rerun()
     if held and retry.button("Try held files again", help="Held files go back in the inbox and import; one that "
                                                           "needs teaching then asks at the top of the page."):
-        check_inbox(actions.retry_held(), clicked=True)
+        names = actions.retry_held()
+        st.session_state["import_results"] = [result for result in st.session_state.get("import_results", [])
+                                              if not result.get("held")]  # each held file gets a new result
+        check_inbox(names, clicked=True)
         st.rerun()
 
 
@@ -563,7 +718,7 @@ def categories_panel() -> None:
     with st.expander("Categories"):
         done = st.session_state.pop("category_done", None)
         if done:
-            st.success(done)
+            st.success(queries.plain_markdown(done))
         built_in = [name for name in config.BUILT_IN_SPENDING if name != "uncategorized"]
         st.caption(f"Built in: {', '.join(built_in)} (spending) and income.")
         with st.form("add_category", clear_on_submit=True, border=False):
@@ -573,7 +728,7 @@ def categories_panel() -> None:
                                  "income; income counts toward the month's income.")
             if st.form_submit_button("Add category"):
                 try:
-                    added = actions.add_category(name, kind)
+                    added = queries.plain_markdown(actions.add_category(name, kind))
                     st.success(f"Added {added}. Rules can use it now, and so can a budget line's category."
                                if kind == "spending" else f"Added {added}. Rules can use it now; it counts as income.")
                 except config.CategoriesError as error:
@@ -586,7 +741,7 @@ def categories_panel() -> None:
                                        "also show it on its own.")
             if st.form_submit_button("Add subcategory"):
                 try:
-                    st.success(f"Added {actions.add_subcategory(under, child)}. Rules, budget lines and "
+                    st.success(f"Added {queries.plain_markdown(actions.add_subcategory(under, child))}. Rules, budget lines and "
                                "itemized rows can use it now.")
                 except config.CategoriesError as error:
                     st.error(queries.plain_markdown(error))
@@ -598,7 +753,7 @@ def categories_panel() -> None:
         pick = st.selectbox("Yours", list(kinds), key="category_pick", format_func=lambda name: f"{name} ({kinds[name]})")
         uses = actions.category_uses(pick)
         if uses:
-            st.caption(f"Used by {uses}, so it stays as it is. To rename or remove it, move those to another "
+            st.caption(f"Used by {queries.plain_markdown(uses)}, so it stays as it is. To rename or remove it, move those to another "
                        "category first.")
             return
         with st.form("change_category", clear_on_submit=True, border=False):
@@ -654,43 +809,79 @@ def update_panel() -> None:
     found = newer_version()
     if found and found["behind"]:
         current = this_version()["version"]
-        st.info(f"{found['latest'] or 'A newer version'} is out; this copy is {current or 'older'}.")
+        st.info(f"{queries.plain_markdown(found['latest'] or 'A newer version')} is out; "
+                f"this copy is {queries.plain_markdown(current or 'older')}.")
         if st.button("Update"):
             changed, message = updates.update()
             newer_version.clear()
             this_version.clear()
             if changed:
-                restarted(message.split(". Restart")[0] + ".")
+                restarted(queries.plain_markdown(message.split(". Restart")[0] + "."))
             else:
-                st.warning(message)
+                st.warning(queries.plain_markdown(message))
 
 
-def account_picker(prefix: str, institution: str) -> dict | None:
-    """Pick one of your accounts for a file, or describe a new one. Returns {"key": ...} for an
-    existing account, the new account's fields, or None while a new one is missing its name."""
+def limit_question(kind: str, name: str, key: str) -> str | None:
+    """For a new retirement account, which yearly limit its deposits count toward, first guessed
+    from its name; None for one without a limit and for any other kind."""
+    if kind != "retirement":
+        return None
+    caps, guess = list(actions.RETIREMENT_CAPS), actions.fidelity_guess(name)["cap"]
+    return st.radio("Which kind?", caps, horizontal=True, index=caps.index(guess if guess in caps else None),
+                    format_func=actions.RETIREMENT_CAPS.get, key=key)
+
+
+def account_labels(accounts: dict[str, dict]) -> dict[str, str]:
+    """Each account's name for a picker, which tells its choices apart by what it shows. An account
+    whose name one before it has gets its institution too, or its key where that is taken as well.
+    Only those before it count: a label an open page holds must not change when an account is added."""
+    labels = {}
+    for key, spec in accounts.items():
+        others = [accounts[each] for each in labels if accounts[each]["name"] == spec["name"]]
+        known_by = key if spec["institution"] in [other["institution"] for other in others] else spec["institution"]
+        label = f"{spec['name']} ({known_by})" if others else spec["name"]
+        labels[key] = f"{spec['name']} ({key})" if label in labels.values() else label
+    return labels
+
+
+def account_picker(prefix: str, institution: str, fits: list[str] | None = None) -> dict | None:
+    """Pick one of your accounts for a file, or describe a new one. With `fits`, only those are
+    listed and none is chosen to start with; Amex or Bank of America checking can be among them
+    without being yours yet, and is then added as its own form does. Returns {"key": ...} for an
+    existing account, the new account's fields (built_in_fields' for one of those two), or None while
+    nothing is chosen or a new one is missing its name."""
     yours = actions.your_accounts()  # never the example accounts: they aren't the user's
-    keys = list(yours)
+    built_in = {key: bank for bank, key in load.BUILT_IN_ACCOUNTS.items() if key not in yours}
+    keys = list(yours) if fits is None else [key for key in fits if key in yours or key in built_in]
+    names = {"new": "A new account…", **account_labels(yours),
+             **{key: f"{load.BANK_NAMES[bank]}, not among your accounts yet" for key, bank in built_in.items()}}
     choice = st.selectbox("Which account is this file for?", [*keys, "new"], key=f"{prefix}_account",
-                          index=len(keys), format_func=lambda key: "A new account…" if key == "new"
-                          else yours[key]["name"])
+                          index=len(keys) if fits is None else None, placeholder="Choose an account",
+                          format_func=names.get)
+    if choice is None:
+        return None
+    if choice in built_in:
+        return built_in_fields(built_in[choice], f"{prefix}_{choice}")
     if choice != "new":
         return {"key": choice}
     name, kind = st.columns(2)
     account_name = name.text_input("New account's name", key=f"{prefix}_name", placeholder="Chase Freedom")
     kind_key = kind.radio("It's", list(actions.KINDS), format_func=actions.KINDS.get, key=f"{prefix}_kind")
+    cap = limit_question(kind_key, account_name, f"{prefix}_cap")
     bank = st.text_input("Institution, as one short word", value=institution, key=f"{prefix}_institution")
     paid_from, hint = payer_picker(prefix, yours) if kind_key == "credit" else (None, "")
     if not account_name.strip() or not bank.strip():
         return None
-    return {"name": account_name, "kind": kind_key, "institution": bank, "paid_from": paid_from, "hint": hint}
+    return {"name": account_name, "kind": kind_key, "institution": bank, "paid_from": paid_from, "hint": hint, "cap": cap}
 
 
 def payer_picker(prefix: str, yours: dict[str, dict], placeholder: str = "CHASE CREDIT CRD") -> tuple[str | None, str]:
     """For a new card: which of your checking or savings accounts pays it (None for none of them),
     and how the payment reads there, which may be left empty."""
     payers = [key for key, spec in yours.items() if spec["kind"] == "cash"]
+    labels = account_labels(yours)
     paid_from = st.selectbox("Which account pays this card?", [None, *payers], key=f"{prefix}_payer",
-                             format_func=lambda key: "None of these" if key is None else yours[key]["name"],
+                             format_func=lambda key: "None of these" if key is None else labels[key],
                              help="If it's one you haven't added yet, choose None of these: the card's payments "
                                   "show as uncategorized until that account is taught too.")
     hint = ""
@@ -700,12 +891,18 @@ def payer_picker(prefix: str, yours: dict[str, dict], placeholder: str = "CHASE 
     return paid_from, hint
 
 
-def chosen_account(account: dict) -> str:
-    """The key of the picked account, adding the new one to accounts.toml first."""
+def chosen_account(account: dict, account_ends: str = "") -> str:
+    """The key of the picked account, adding the new one to accounts.toml first. A formats.toml that
+    can't be read, or that has the OFX file's `account_ends` for another account, stops it before that,
+    or every click would add the account again."""
     if "key" in account:
         return account["key"]
+    for match in formats.read_formats()["ofx"]:
+        if match["account_ends"] == account_ends:
+            raise formats.FormatsError(f"{config.ACCOUNTS[match['account']]['name']} has account_ends {account_ends} already: "
+                                       "choose it, or give both more of their last digits in formats.toml")
     return actions.add_account(account["name"], account["kind"], account["institution"],
-                               account["paid_from"], account["hint"])
+                               account["paid_from"], account["hint"], account["cap"])
 
 
 def finish_teaching(result: dict, outcome: list[dict], replaced: list[dict] = ()) -> None:
@@ -723,17 +920,116 @@ def finish_teaching(result: dict, outcome: list[dict], replaced: list[dict] = ()
     st.rerun()
 
 
+def leave_out(result: dict) -> None:
+    """Close a waiting file's form, and redraw. The saved copy, and one the inbox holds, stay as they are."""
+    st.session_state["import_results"] = [other for other in st.session_state["import_results"] if other is not result]
+    st.rerun()
+
+
 def teach_ofx(result: dict) -> None:
     """Match an OFX file's account, by its last four digits, to one of yours."""
-    st.markdown(f"An OFX file for an account ending **{result['account_ends'] or '(no number)'}**. "
+    st.markdown(f"An OFX file for an account ending **{queries.plain_markdown(result['account_ends'] or '(no number)')}**. "
                 "Which of your accounts is it? Only those four digits are kept.")
+    if len(result["account_ends"]) < 4:  # the match needs four, so saving could only fail
+        st.error("This file doesn't give four digits of its account number, so it can't be taught. Import the bank's "
+                 "CSV instead.")
+        return
     words = actions.plain_name(result["file"])
     account = account_picker(f"ofx_{result['file']}", (words[0] if words else "").lower())
     if st.button("Save and import", type="primary", disabled=account is None, key=f"ofx_{result['file']}_save"):
         try:
-            finish_teaching(result, actions.teach_ofx(Path(result["path"]), result["account_ends"], chosen_account(account)))
+            finish_teaching(result, actions.teach_ofx(Path(result["path"]), result["account_ends"],
+                                                      chosen_account(account, result["account_ends"])))
         except (config.AccountsError, formats.FormatsError, load.LoadError) as error:
             st.error(queries.plain_markdown(error))
+
+
+def show_first_rows(header: list[str], rows: list[list[str]]) -> None:
+    """A file's first rows, as the file has them."""
+    width = len(header)
+    names: list[str] = []
+    for cell in header:  # a table can't show two columns of the same name, so spaces tell them apart
+        name = cell or " "
+        while name in names:
+            name += " "
+        names.append(name)
+    st.dataframe(pd.DataFrame([(row + [""] * width)[:width] for row in rows], columns=names),
+                 hide_index=True, width="stretch")
+
+
+def ask_account(result: dict) -> None:
+    """Ask which account a file in a layout already taught is for, when several of yours fit it."""
+    path, prefix = Path(result["path"]), f"which_{result['file']}"
+    try:
+        taught = actions.taught_fields(path)
+    except formats.FormatsError as error:
+        st.error(queries.plain_markdown(error))
+        return
+    if taught is None:  # its layout was taken out of formats.toml since
+        st.error("This file's layout isn't saved any more. Import the file again to teach it.")
+        return
+    header, fields = taught["header"], taught["fields"]
+    show_first_rows(header, taught["rows"])
+    words = actions.plain_name(result["file"])
+    account = account_picker(prefix, (words[0] if words else "").lower(), result["accounts"])
+    ready = account is not None
+    # A new account, or one of yours without a layout for these columns, gets a layout of its own: its files may
+    # write amounts and dates another way than those of the account this layout is from.
+    chosen = st.session_state.get(f"{prefix}_account")
+    own = chosen == "new" or (chosen in actions.your_accounts() and chosen not in taught["accounts"]
+                              and chosen not in load.BUILT_IN_ACCOUNTS.values())
+    if own:
+        if fields["mode"] == "amount":
+            fields["spending_is"] = spending_question(st, prefix, taught["spending_is"])
+        fields["day_first"] = day_first_question(path, header, fields["date"], prefix)
+        ready = show_preview(path, fields, header) and ready
+    if st.button("Save and import", type="primary", disabled=not ready, key=f"{prefix}_save"):
+        if "built_in" in account:
+            save_built_in(result, account)
+            return
+        try:
+            key = chosen_account(account)
+            finish_teaching(result, actions.teach_csv(path, {**fields, "name": config.ACCOUNTS[key]["name"]}, header, key)
+                            if own else actions.import_files([path], key))
+        except (config.AccountsError, formats.FormatsError, load.LoadError) as error:
+            st.error(queries.plain_markdown(error))
+
+
+def spending_question(place, prefix: str, guess: str) -> str:
+    """Which way spending shows in the amount column, asked in `place` (a column, or the page)."""
+    signs = ["negative", "positive"]
+    return place.radio("Spending shows as", signs, key=f"{prefix}_spending", index=signs.index(guess),
+                       format_func={"negative": "negative, like -12.50", "positive": "positive, like 12.50"}.get)
+
+
+def day_first_question(path: Path, header: list[str], date_name: str, prefix: str) -> bool | None:
+    """Whether the day comes first in a file's dates, asked only when the file itself can't tell;
+    None when it can."""
+    question = actions.day_question(path, header, date_name)
+    if question is None:
+        return None
+
+    def describe(day_first: bool) -> str:
+        words, day = ("day first", question["day_first"]) if day_first else ("month first", question["month_first"])
+        return f"{words}: {date.fromisoformat(day):%B} {date.fromisoformat(day).day}" if day else words
+
+    st.markdown("This file doesn't show whether the month or the day comes first in its dates. "
+                f"What is {queries.plain_markdown(question['example'])}?")
+    return st.radio("Its dates have the", [False, True], key=f"{prefix}_day_first", format_func=describe,
+                    help="Check one purchase you remember. Later files with this layout are read the same way.")
+
+
+def show_preview(path: Path, fields: dict, header: list[str]) -> bool:
+    """The first rows as a layout would store them, or what is wrong with it; whether it can be saved."""
+    try:
+        preview = actions.preview_layout(path, fields, header)
+    except load.LoadError as error:
+        st.error(f"This can't be read: {queries.plain_markdown(error)}")
+        return False
+    st.caption("The first transactions as they'll be stored (money out negative):")
+    st.dataframe(pd.DataFrame(preview, columns=["date", "description", "amount"]), hide_index=True,
+                 width="stretch", column_config={"amount": st.column_config.NumberColumn("amount", format="dollar")})
+    return True
 
 
 def teach_csv(result: dict) -> None:
@@ -744,15 +1040,7 @@ def teach_csv(result: dict) -> None:
         st.error("No header row with dates under it was found, so this file can't be taught. Is it a CSV export?")
         return
     header, rows, guess = info["header"], info["rows"], info["suggest"]
-    width = len(header)
-    names: list[str] = []
-    for cell in header:  # a table can't show two columns of the same name, so spaces tell them apart
-        name = cell or " "
-        while name in names:
-            name += " "
-        names.append(name)
-    st.dataframe(pd.DataFrame([(row + [""] * width)[:width] for row in rows], columns=names),
-                 hide_index=True, width="stretch")
+    show_first_rows(header, rows)
     columns = [name for name in (formats.header_key(cell) for cell in header) if name]
     words = actions.plain_name(result["file"])
     kinds = ["account", "receipt"]
@@ -773,10 +1061,7 @@ def teach_csv(result: dict) -> None:
     if fields["mode"] == "amount":
         fields["amount"] = left.selectbox("Amount column", columns, key=f"{prefix}_amount",
                                           index=columns.index(guess["amount"]) if guess["amount"] in columns else 0)
-        signs = ["negative", "positive"]
-        fields["spending_is"] = right.radio("Spending shows as", signs, key=f"{prefix}_spending",
-                                            index=signs.index(guess["spending_is"]),
-                                            format_func={"negative": "negative, like -12.50", "positive": "positive, like 12.50"}.get)
+        fields["spending_is"] = spending_question(right, prefix, guess["spending_is"])
     else:
         fields["debit"] = left.selectbox("Debit (money out) column", columns, key=f"{prefix}_debit",
                                          index=columns.index(guess["debit"]) if guess["debit"] in columns else 0)
@@ -784,17 +1069,11 @@ def teach_csv(result: dict) -> None:
                                            index=columns.index(guess["credit"]) if guess["credit"] in columns else 0)
     fields["description"] = st.multiselect("Description column(s)", columns, key=f"{prefix}_description",
                                            default=[name for name in guess["description"] if name in columns])
+    fields["day_first"] = day_first_question(path, header, fields["date"], prefix)
     account = account_picker(prefix, (words[0] if words else "").lower())
     ready = bool(fields["description"]) and account is not None and bool(fields["name"].strip())
     if fields["description"]:
-        try:
-            preview = actions.preview_layout(path, fields, header)
-            st.caption("The first transactions as they'll be stored (money out negative):")
-            st.dataframe(pd.DataFrame(preview, columns=["date", "description", "amount"]), hide_index=True,
-                         width="stretch", column_config={"amount": st.column_config.NumberColumn("amount", format="dollar")})
-        except load.LoadError as error:
-            st.error(f"That column doesn't hold amounts: {queries.plain_markdown(error)}")
-            ready = False
+        ready = show_preview(path, fields, header) and ready
     if st.button("Save and import", type="primary", disabled=not ready, key=f"{prefix}_save"):
         try:
             finish_teaching(result, actions.teach_csv(path, fields, header, chosen_account(account)))
@@ -847,6 +1126,7 @@ def teach_fidelity(result: dict) -> None:
                 f"yet. Say what {'it is' if one else 'each is'}, and it's added to your accounts by the name in the "
                 "file's Account column. The account number isn't kept.")
     yours = actions.your_accounts()  # never the example accounts: they aren't the user's
+    labeled = account_labels(yours)
     unclaimed = actions.unclaimed_accounts()
     renamed = [key for key, spec in yours.items()
                if spec["institution"] == "fidelity" and key not in result.get("matched", [])]
@@ -856,12 +1136,12 @@ def teach_fidelity(result: dict) -> None:
             return "A new account…"
         if option in unclaimed:
             return f"{unclaimed[option]['name']}, holding the rows imported before"
-        return f"{yours[option]['name']}, which Fidelity now calls this"
+        return f"{labeled[option]}, which Fidelity now calls this"
 
     choices, ready = {}, True
     for label in labels:
         row = f"{prefix}_{load.normalize(label)}"  # by the Account, so an answer stays with it when the list changes
-        st.markdown(f"**{label}**")
+        st.markdown(f"**{queries.plain_markdown(label)}**")
         earlier = actions.unclaimed_match(label)
         choice = st.selectbox("Which account is it?", [*([earlier] if earlier else []), "new", *renamed],
                               key=f"{row}_account", format_func=describe)
@@ -897,10 +1177,18 @@ def teach_fidelity(result: dict) -> None:
 
 
 def teach_built_in(result: dict) -> None:
-    """Add the account a Bank of America or Amex file goes to, which isn't among yours yet: the
-    example's, under the key the file's rows always have (load.BUILT_IN_ACCOUNTS), so rows filed
-    there before are found again."""
+    """Add the account a Bank of America or Amex file goes to, which isn't among yours yet."""
     institution, prefix = result["unknown"], f"{result['unknown']}_{result['file']}"
+    account = built_in_fields(institution, prefix)
+    if st.button("Save and import", type="primary", disabled=account is None, key=f"{prefix}_save"):
+        save_built_in(result, account)
+
+
+def built_in_fields(institution: str, prefix: str) -> dict | None:
+    """The questions for adding the account a Bank of America or Amex file goes to: the example's,
+    under the key the file's rows always have (load.BUILT_IN_ACCOUNTS), so rows filed there before
+    are found again. Returns {"built_in": institution, "name", "paid_from", "hint"}, or None while
+    the name is empty."""
     key, bank = load.BUILT_IN_ACCOUNTS[institution], load.BANK_NAMES[institution]
     example = actions.example_setup()[0][key]
     yours = actions.your_accounts()  # never the example accounts: they aren't the user's
@@ -911,29 +1199,34 @@ def teach_built_in(result: dict) -> None:
     name = st.text_input("Its name on this page", value=example["name"], key=f"{prefix}_name")
     others = [side for pair in actions.example_pairs(key, yours) for side in pair["accounts"] if side != key]
     if others:
-        st.caption(f"Money moving between it and {', '.join(yours[other]['name'] for other in others)} is matched "
+        names = queries.plain_markdown(", ".join(yours[other]["name"] for other in others))
+        st.caption(f"Money moving between it and {names} is matched "
                    "up as transfers, never spending.")
     paid_from, hint = None, ""
     if example["kind"] == "credit" and not others:
         paid_from, hint = payer_picker(prefix, yours, placeholder="AMERICAN EXPRESS")
-    if st.button("Save and import", type="primary", disabled=not name.strip(), key=f"{prefix}_save"):
-        # Other files for the same account are imported again too, so no form is left asking for it.
-        waiting = [other for other in st.session_state.get("import_results", [])
-                   if other is not result and other.get("unknown") == institution and "path" in other]
-        try:
-            outcome = actions.teach_built_in(Path(result["path"]), institution, name, paid_from, hint,
-                                             [Path(other["path"]) for other in waiting])
-        except (config.AccountsError, load.LoadError) as error:
-            st.error(queries.plain_markdown(error))
-        else:
-            finish_teaching(result, outcome, waiting)
+    return {"built_in": institution, "name": name, "paid_from": paid_from, "hint": hint} if name.strip() else None
+
+
+def save_built_in(result: dict, account: dict) -> None:
+    """Add that account (built_in_fields) and import the file, and with it the other files that wait
+    for the same account, so no form is left asking for it."""
+    waiting = [other for other in st.session_state.get("import_results", [])
+               if other is not result and other.get("unknown") == account["built_in"] and "path" in other]
+    try:
+        outcome = actions.teach_built_in(Path(result["path"]), account["built_in"], account["name"], account["paid_from"],
+                                         account["hint"], [Path(other["path"]) for other in waiting])
+    except (config.AccountsError, load.LoadError) as error:
+        st.error(queries.plain_markdown(error))
+    else:
+        finish_teaching(result, outcome, waiting)
 
 
 def bring_to_the_form() -> None:
     """Put the form on screen after a click or an upload in the sidebar opened it: on a phone the
     sidebar covers the page, so it is closed, and the page scrolls to the form."""
     count = st.session_state["shown_forms"] = st.session_state.get("shown_forms", 0) + 1
-    components.html("""<script>
+    st.iframe(BARE_FRAME + """<script>
 // opening %d: a new number makes the browser run this again
 const page = window.parent.document;
 if (window.parent.matchMedia("(max-width: 767.98px)").matches) {
@@ -942,13 +1235,13 @@ if (window.parent.matchMedia("(max-width: 767.98px)").matches) {
 }
 const form = page.querySelector(".st-key-new_files");
 if (form) form.scrollIntoView();
-</script>""" % count, height=0)
+</script>""" % count, height=1, tab_index=-1)
 
 
 def teach_panel() -> None:
-    """Above the tabs, while an import has files no layout matches, Fidelity accounts none of
-    yours does, or a Bank of America or Amex file whose account isn't yours: a form for each, to
-    teach it."""
+    """Above the tabs, while an import has files no layout matches, files that fit several
+    accounts, Fidelity accounts none of yours does, or a Bank of America or Amex file whose account
+    isn't yours: a form for each, to teach it."""
     pending = [result for result in st.session_state.get("import_results", []) if result.get("unknown")]
     if not pending:
         return
@@ -958,14 +1251,23 @@ def teach_panel() -> None:
             st.subheader("Add a Fidelity account" if count == 1 else f"Add {count} Fidelity accounts")
             st.caption("Say what each one is, then Save and import. They don't count until then. They are saved to "
                        "data/accounts.toml.")
+        elif all(result["unknown"] == "account" for result in pending):
+            st.subheader("Which account is this file for?" if len(pending) == 1 else
+                         f"Which accounts are these {len(pending)} files for?")
+            st.caption("More than one account could have files like this. Nothing is imported until you say.")
         else:
             st.subheader("Teach this file" if len(pending) == 1 else f"Teach these {len(pending)} files")
             st.caption("Once taught, files with the same layout import by themselves. Layouts are saved to "
                        "data/formats.toml, and new accounts to data/accounts.toml.")
-        forms = {"ofx": teach_ofx, "fidelity": teach_fidelity, **dict.fromkeys(load.BUILT_IN_ACCOUNTS, teach_built_in)}
+        forms = {"ofx": teach_ofx, "fidelity": teach_fidelity, "account": ask_account,
+                 **dict.fromkeys(load.BUILT_IN_ACCOUNTS, teach_built_in)}
         for result in pending:
-            with st.expander(result["file"], expanded=True):
+            with st.expander(queries.plain_markdown(result["file"]), expanded=True):
                 forms.get(result["unknown"], teach_csv)(result)
+                if st.button("Leave this file out", key=f"leave_out_{result['file']}",
+                             help="Closes this form and imports nothing more from the file. Its saved copy stays as "
+                                  "it is: import the file again to get the form back."):
+                    leave_out(result)
     if st.session_state.pop("show_form", False):
         bring_to_the_form()
 
@@ -1006,10 +1308,11 @@ def ramp_colors(categories: list[str], amounts) -> list[str]:
     return [RAMP[min(rank[name] * RAMP_STEP, len(RAMP) - 1)] for name in categories]
 
 
-def spending_pie(spending, categories: list[str]) -> go.Figure:
+def spending_pie(spending, categories: list[str], height: int = 440) -> go.Figure:
     """The month's spending as a ring, a slice per category in `categories` order, colored by size
     from darkest yellow to lightest off-white with a gap of background between slices, each labeled
-    outside with its name and amount, and the month's total in the middle."""
+    outside with its name and amount. In the middle, the month's spending after refunds, as the
+    verdict counts it: a category that came to a refund has no slice, but lowers it (refunds_note)."""
     amounts = spending.set_index("category")["amount"]
     figure = go.Figure(go.Pie(
         labels=[name.capitalize() for name in categories], values=[amounts[name] for name in categories],
@@ -1018,10 +1321,18 @@ def spending_pie(spending, categories: list[str]) -> go.Figure:
         textposition="outside", texttemplate="<b>%{label}</b><br>%{value:$,.0f}",
         hovertemplate="%{label}: %{value:$,.0f} (%{percent})<extra></extra>",
     ))
-    total = sum(amounts[name] for name in categories)
+    total = queries.cents(amounts.sum())
     figure.add_annotation(text=f"<b>{queries.money(total)}</b><br>spent", showarrow=False, font={"size": 18})
-    figure.update_layout(height=440, margin={"l": 20, "r": 20, "t": 20, "b": 20}, showlegend=False)
+    figure.update_layout(height=height, margin={"l": 20, "r": 20, "t": 20, "b": 20}, showlegend=False)
     return figure
+
+
+def refunds_note(spending: pd.DataFrame) -> str | None:
+    """Why the ring's slices add up to more than its middle, in a month when more came back in a
+    category than went out: "Not in the ring, but taken off its total: Shopping, $205 back."."""
+    back = [f"{row.category.capitalize()}, {queries.money(-row.amount)} back" for row in spending.itertuples()
+            if row.amount <= -0.5]  # less shows as $0
+    return queries.plain_markdown(f"Not in the ring, but taken off its total: {'; '.join(back)}.") if back else None
 
 
 def trend_chart(frame) -> go.Figure:
@@ -1065,7 +1376,7 @@ def rules_table(loose: pd.DataFrame, month: str) -> None:
                           "so COSTCO under $80 can be gas and the rest groceries. The first rule that matches decides, so "
                           "save the narrower rule first; to narrow a rule already saved, edit rules.csv.")
     conditions = ["account", "min", "max"] if more else []
-    accounts = {key: spec["name"] for key, spec in config.ACCOUNTS.items()}
+    accounts = account_labels(config.ACCOUNTS)
     edited = st.data_editor(
         table, hide_index=True, width="stretch", key=f"rules_{month}_{round_number}_{rows_seen}",
         column_order=["save", "merchant", "count", "total", "pattern", "category", "match", *conditions, "hint"],
@@ -1099,7 +1410,7 @@ def rules_table(loose: pd.DataFrame, month: str) -> None:
             return
         st.session_state["rules_refused"] = {"month": month, "refused": refused}
         st.session_state["rules_round"] = round_number + 1
-        st.session_state.pop("import_results", None)
+        keep_waiting_results()
         st.rerun()
     last = st.session_state.get("rules_refused", {})
     for merchant, reason in (last.get("refused", {}) if last.get("month") == month else {}).items():
@@ -1140,7 +1451,7 @@ def item_rules_table(month: str) -> None:
                      help="Make an item rule apply only to one account's charges, or only to items in an amount range "
                           "(the item's share of the charge). The first rule that matches decides.")
     conditions = ["account", "min", "max"] if more else []
-    accounts = {key: spec["name"] for key, spec in config.ACCOUNTS.items()}
+    accounts = account_labels(config.ACCOUNTS)
     edited = st.data_editor(
         table, hide_index=True, width="stretch", key=f"item_rules_{month}_{round_number}_{rows_seen}",
         column_order=["save", "merchant", "count", "total", "pattern", "category", "match", *conditions, "hint"],
@@ -1212,28 +1523,32 @@ def mapped_sources() -> dict[str, str]:
         return {}
 
 
+def empty(text: str) -> None:
+    """A tab with nothing to show yet: one muted, centered sentence without a box, as the design system has it."""
+    st.caption(text, text_alignment="center")
+
+
 def month_page() -> None:
     """The first tab: the verdict, where the month went, brokerage, the trend and what is uncategorized."""
     available = queries.months()
     if not available:
-        st.title("Finance")
-        st.info("No data yet. Import your bank exports from the sidebar.")
+        empty("No data yet. Import your bank exports from the sidebar.")
         return
 
     choices = list(reversed(available))
-    pick, banner = st.columns([1, 5], vertical_alignment="bottom")
+    pick, banner = st.columns([2, 7], vertical_alignment="bottom")
     month = pick.selectbox("Month", choices, index=choices.index(queries.default_month()), format_func=queries.month_label)
     inflow_by_month = queries.brokerage_inflow_by_month()
     totals = queries.income_and_spending()
     try:
         verdict = queries.verdict(month, inflow_by_month=inflow_by_month, totals=totals)
     except queries.MissingCapsError as error:
-        banner.error(str(error))
-        return
-    if verdict["green"]:
-        banner.success(verdict["text"], icon=":material/check_circle:")
+        banner.error(queries.plain_markdown(error))  # only the verdict needs the caps: the rest is shown
     else:
-        banner.error(verdict["text"], icon=":material/error:")
+        if verdict["green"]:
+            banner.success(verdict["text"], icon=":material/check_circle:")
+        else:
+            banner.error(verdict["text"], icon=":material/error:")
 
     st.subheader("Where the month went")
     spending = queries.spending_by_category(month)
@@ -1242,14 +1557,18 @@ def month_page() -> None:
         st.caption("No spending recorded this month.")
     else:
         ring, items = st.columns([5, 7], gap="large")
-        ring.plotly_chart(spending_pie(spending, categories), width="stretch", config=CHART_CONFIG, key="pie")
+        # A phone's width gives a smaller ring, which leaves bands of nothing above and below at the full height.
+        ring.plotly_chart(spending_pie(spending, categories, height=340 if phone_browser() else 440), width="stretch",
+                          config=CHART_CONFIG, key="pie")
+        if note := refunds_note(spending):
+            ring.caption(note)
         with items:
             # Streamlit doesn't report clicks on pie slices, so a row of buttons picks the category instead.
             amounts = spending.set_index("category")["amount"]
             by_size = sorted(categories, key=lambda name: -amounts[name])
             largest = by_size[0]
             category = st.pills("Show the biggest items in", by_size, default=largest, key=f"category_{month}",
-                                format_func=lambda name: f"{name.capitalize()} {queries.money(amounts[name])}") or largest
+                                format_func=lambda name: f"{queries.plain_markdown(name.capitalize())} {queries.money(amounts[name])}") or largest
             subcategory_bars(month, category)
             every = st.toggle("Every row", key=f"every_{month}_{category}",
                               help="Every row in the category this month, not just the ten biggest.")
@@ -1320,7 +1639,7 @@ def receipt_panel(row_id: str) -> None:
         source = "A receipt you typed in"
     else:
         name = "Amazon" if found["source"] == "amazon" else found["source"]
-        source = f"{name} order of {found['order_date']}" if found["order_date"] else f"{name} order"
+        source = queries.plain_markdown(f"{name} order of {found['order_date']}" if found["order_date"] else f"{name} order")
     st.markdown(f"**Receipt**: {source}, {queries.money_cents(found['total'])}")
     lines = found["lines"]
     st.dataframe(lines, hide_index=True, width="stretch", height=35 * (min(len(lines), 12) + 1) + 3,
@@ -1453,7 +1772,7 @@ def item_rules_or_none() -> list[dict]:
         return []
 
 
-def receipt_start(typed: list[dict], own: str | None) -> tuple[pd.DataFrame, dict[str, float]]:
+def receipt_start(typed: list[dict]) -> tuple[pd.DataFrame, dict[str, float]]:
     """The receipt table's first rows (item name, quantity, price, category) and the tax, shipping and
     discount boxes' values, from the row's saved receipt, or one empty item."""
     items = [line for line in typed if line["kind"] == "item"]
@@ -1480,7 +1799,7 @@ def receipt_form(row_id: str, where: str, row: dict, total: float, own: str | No
     """Itemize from a receipt: items (name, quantity, price as spent, category) with tax, shipping and
     discount boxes; the spread lines are previewed, Rest is the row's amount less their total, and Save
     receipt is offered at zero. A category left empty is the item rule's, else the row's own."""
-    start, extras = receipt_start(typed, own)
+    start, extras = receipt_start(typed)
     suffix = f"{where}_{row_id}_{round_number}"
     names = [name for name in config.spending_names() if name != "uncategorized"]
     names += [line["category"] for line in typed if line["category"] and line["category"] not in names]
@@ -1576,10 +1895,14 @@ def finish_itemize(row_id: str, lines: list[dict] | None, done: str) -> None:
     st.rerun()
 
 
-def static_table(frame: pd.DataFrame, headers: dict[str, str]) -> None:
-    """A plain table with the given columns, renamed to their headers. The budget tabs use these
-    instead of interactive tables, which lay themselves out at zero width inside a hidden tab."""
-    st.table(frame[list(headers)].rename(columns=headers), hide_index=True, border="horizontal")
+def static_table(key: str, frame: pd.DataFrame, headers: dict[str, str], figures: Collection[str]) -> None:
+    """A plain table with the given columns, renamed to their headers, those in `figures` on the right
+    (FIGURES_CSS, through the container's key: `key`, the table's own on the page, and their places). The budget
+    tabs use these instead of interactive tables, which lay themselves out at zero width inside a hidden tab.
+    Its cells are read as markdown, so names in them come through queries.plain_markdown."""
+    places = "".join(f"-c{place}" for place, column in enumerate(headers, start=1) if column in figures)
+    with st.container(key=f"table-{key}{places}-"):
+        st.table(frame[list(headers)].rename(columns=headers), hide_index=True, border="horizontal")
 
 
 # ---------------------------------------------------------------- net worth
@@ -1672,7 +1995,8 @@ def net_worth_chart(by_account: pd.DataFrame, total: pd.Series, shown: list[str]
     # A single point has no spread of its own: from zero, the axis doesn't repeat one figure on every tick.
     figure.update_yaxes(tickprefix="$", tickformat=",.0f", gridcolor=GRID, zerolinecolor=TAN, autorange=True,
                         rangemode="tozero" if from_zero else "normal")
-    figure.update_layout(height=360, margin={"l": 0, "r": 120, "t": 30, "b": 0}, hovermode="x unified",
+    # No margin for the names on the right: the axis already ends far enough out to hold them.
+    figure.update_layout(height=360, margin={"l": 0, "r": 0, "t": 30, "b": 0}, hovermode="x unified",
                          showlegend=False)
     return figure
 
@@ -1698,7 +2022,7 @@ def accounts_table(accounts: pd.DataFrame, month: str, today: date | None = None
     investment = accounts["kind"].isin(config.INVESTMENT_KINDS)
     growth, money_in = accounts.loc[investment, "growth"], accounts.loc[investment, "money_in"]
     shown = pd.DataFrame({
-        "name": accounts["name"], "kind": accounts["kind"].map(KIND_LABELS),
+        "name": accounts["name"].map(queries.plain_markdown), "kind": accounts["kind"].map(KIND_LABELS),
         "balance": accounts["balance"].map(queries.money),
         "as_of": [as_of_label(row, month, today) for row in accounts.to_dict("records")],
         "change": accounts["change"].map(optional_money),
@@ -1711,34 +2035,50 @@ def accounts_table(accounts: pd.DataFrame, month: str, today: date | None = None
         "money_in": optional_money(money_in.sum()) if len(money_in) and money_in.notna().all() else DASH,
         "growth": optional_money(growth.sum()) if len(growth) and growth.notna().all() else DASH,
     }
-    static_table(shown, {"name": "Account", "kind": "Kind", "balance": "Balance", "as_of": "As of",
-                         "change": "Change", "money_in": "Money in", "growth": "Growth"})
+    static_table("accounts", shown, {"name": "Account", "kind": "Kind", "balance": "Balance", "as_of": "As of",
+                                     "change": "Change", "money_in": "Money in", "growth": "Growth"},
+                 figures=("balance", "change", "money_in", "growth"))
 
 
 def record_balance_form() -> None:
     """Type a balance for one of your accounts, or for a new one: the Amex balance, a loan, an HSA
-    held elsewhere. For a card or loan it asks what is owed."""
+    held elsewhere. For a card or loan it asks what is owed. A save says what it stored and empties
+    the amount, so it isn't offered for the next account; a new account stays picked, so a second
+    Save can't add it again."""
     st.subheader("Record a balance")
+    added = st.session_state.pop("balance_added", None)
+    if added and st.session_state.get("balance_account") == "new":  # not over another account picked since
+        st.session_state["balance_account"] = added
+    saved = st.session_state.pop("balance_saved", None)
+    if saved:
+        st.session_state["balance_amount"] = None
+        st.toast(queries.plain_markdown(saved))
     yours = actions.your_accounts()
-    keys = list(yours)
+    keys, labels = list(yours), account_labels(yours)
     choice = st.selectbox("Account", [*keys, "new"], key="balance_account",
-                          format_func=lambda key: "A new account…" if key == "new" else yours[key]["name"])
-    name = institution = ""
+                          format_func=lambda key: "A new account…" if key == "new" else labels[key])
+    name, institution, cap = "", "", None
     kind = yours[choice]["kind"] if choice != "new" else None
     if choice == "new":
         name = st.text_input("New account's name", key="balance_name", placeholder="Student loan")
         kind = st.radio("It's", list(actions.KINDS), format_func=actions.KINDS.get, key="balance_kind")
+        cap = limit_question(kind, name, "balance_cap")
         institution = st.text_input("Institution, as one short word", key="balance_institution", placeholder="nelnet")
     debt = kind in config.DEBT_KINDS
     as_of = st.date_input("As of", value=date.today(), max_value=date.today(), key="balance_date")
     amount = st.number_input("Owed" if debt else "Balance", min_value=0.0 if debt else None, step=100.0,
-                             format="%.2f", key="balance_amount",
+                             value=None, format="%.2f", key="balance_amount",
                              help="What the statement says you owe." if debt else "What the account holds.")
     ready = choice != "new" or bool(name.strip() and institution.strip())
     if st.button("Save", type="primary", key="balance_save", disabled=not ready):
         try:
-            key = choice if choice != "new" else actions.add_account(name, kind, institution)
-            actions.record_balance(key, as_of, amount)
+            if amount is None:
+                raise config.AccountsError("Type what is owed first." if debt else "Type the balance first.")
+            if choice == "new":
+                choice = st.session_state["balance_added"] = actions.add_account(name, kind, institution, cap=cap)
+            actions.record_balance(choice, as_of, amount)
+            st.session_state["balance_saved"] = (f"Saved: {config.ACCOUNTS[choice]['name']}, {queries.money_cents(amount)}"
+                                                 f"{' owed' if debt else ''}, as of {as_of:%b} {as_of.day}, {as_of.year}.")
             st.rerun()
         except config.AccountsError as error:
             st.error(queries.plain_markdown(error))
@@ -1753,7 +2093,7 @@ def shares(quantity: float | None) -> str:
     return f"{quantity:,.4f}".rstrip("0").rstrip(".")
 
 
-def holdings_table(held: pd.DataFrame) -> None:
+def holdings_table(key: str, held: pd.DataFrame) -> None:
     """One account's holdings, largest first, then their total, which is what the reading said.
     Cost basis and gain total the holdings that have one, as the brokerage's own page does."""
     known = held["cost_basis"].notna()
@@ -1771,15 +2111,16 @@ def holdings_table(held: pd.DataFrame) -> None:
         "cost_basis": queries.money(queries.cents(held.loc[known, "cost_basis"].sum())) if known.any() else "",
         "gain": optional_money(queries.cents(held.loc[known, "gain"].sum())) if known.any() else "",
     }
-    static_table(shown, {"symbol": "Symbol", "description": "Description", "shares": "Shares", "price": "Price",
-                         "value": "Value", "cost_basis": "Cost basis", "gain": "Gain"})
+    static_table(f"holdings-{key}", shown, {"symbol": "Symbol", "description": "Description", "shares": "Shares",
+                                            "price": "Price", "value": "Value", "cost_basis": "Cost basis", "gain": "Gain"},
+                 figures=("shares", "price", "value", "cost_basis", "gain"))
 
 
 def holdings_section(accounts: pd.DataFrame, month: str, today: date | None = None) -> None:
     """What each investment account held at the month end, one expander per account titled with
     the balance and as-of label the accounts table shows. Its holdings add up to that balance, or
-    a line under them names the money that came in (or went out) after the month end, since the
-    balance is from before that."""
+    a line under them names the money that came in (or went out) between their day and the month
+    end: a balance read after the month end is from before that money, and one read earlier counts it."""
     held = queries.holdings(accounts)
     if held.empty:
         return
@@ -1788,17 +2129,23 @@ def holdings_section(accounts: pd.DataFrame, month: str, today: date | None = No
         own = held[held["key"] == row["key"]]
         if own.empty:
             continue
-        with st.expander(f"{row['name']} · {queries.money(row['balance'])} · {as_of_label(row, month, today)}"):
-            holdings_table(own.reset_index(drop=True))
-            later = queries.cents(own["value"].sum() - row["balance"])
+        with st.expander(f"{queries.plain_markdown(row['name'])} · {queries.money(row['balance'])} · {as_of_label(row, month, today)}"):
+            holdings_table(row["key"], own.reset_index(drop=True))
             if row["adjusted"]:
-                moved = "came in" if later > 0 else "went out"
+                more = queries.cents(own["value"].sum() - row["balance"])  # than the balance above
+                if row["as_of"] > (today or queries.month_end(month)):
+                    moved = "came in" if more > 0 else "went out"
+                    told = f"{moved} after the {when(month, today)}; the balance above is from before that."
+                else:
+                    moved = "went out" if more > 0 else "came in"
+                    until = when(month, today) if today else f"the {when(month, today)}"
+                    told = f"{moved} after that, by {until}; the balance above counts it."
                 st.caption(queries.plain_markdown(
-                    f"What the account held on {row['as_of']:%b} {row['as_of'].day}. {queries.money(abs(later))} "
-                    f"{moved} after the {when(month, today)}; the balance above is from before that."))
+                    f"What the account held on {row['as_of']:%b} {row['as_of'].day}. {queries.money(abs(more))} {told}"))
     st.caption("Each account's holdings come with the reading its balance is (a positions download, or a brokerage's "
-               "OFX file), so they add up to its balance above, but for money that moved after the month ended. Gain is "
-               "value less cost basis, for the holdings that have one; OFX carries no cost basis.")
+               "OFX file), so they add up to its balance above, but for money that moved between the reading and the day "
+               "the balance is for. Gain is value less cost basis, for the holdings that have one; OFX carries no "
+               "cost basis.")
 
 
 def history_start_control(worth: dict) -> None:
@@ -1864,11 +2211,11 @@ def net_worth_page() -> None:
     what each investment account held."""
     worth = queries.net_worth()
     if not worth["months"] and config.NET_WORTH_START and not queries.readings().empty:
-        st.info(f"The history starts on {statements.day_words(config.NET_WORTH_START)}, and there is no balance from "
-                "then yet.")
+        empty(f"The history starts on {statements.day_words(config.NET_WORTH_START)}, and there is no balance from "
+              "then yet.")
     elif not worth["months"]:
-        st.info("No balances yet. Import a Fidelity positions download or a Bank of America export from the "
-                "sidebar, or record a balance below.")
+        empty("No balances yet. Import a Fidelity positions download or a Bank of America export from the "
+              "sidebar, or record a balance below.")
     else:
         latest = worth["latest"]
         head, you, market = st.columns([2, 1, 1])
@@ -1876,6 +2223,9 @@ def net_worth_page() -> None:
         if worth["change"] is not None:
             delta = f"{queries.signed_money(worth['change'])} since {queries.month_label(worth['previous'])[:3]}"
         head.metric(f"Net worth, {when(latest, worth['today'])}", queries.money(worth["total"][latest]), delta=delta)
+        if worth.get("first_counted"):
+            head.caption(queries.plain_markdown(f"Of that change, {queries.signed_money(worth['first_counted'])} is accounts "
+                                                "counted for the first time."))
         if worth["market"] is not None:
             you.metric("You", queries.signed_money(worth["you"]),
                        help="The change that wasn't the market: money saved, spent and paid down.")
@@ -1886,8 +2236,10 @@ def net_worth_page() -> None:
             prices = fund_prices.prices(config.NET_WORTH_START)
             index = queries.index_line(worth, prices)
         lines = ["total", *([INDEX] if len(index) else []), *worth["by_account"].columns]
+        labels = account_labels(config.ACCOUNTS)
         shown = st.pills("Lines", lines, selection_mode="multi", default=lines, key=f"net_worth_lines_{'_'.join(lines)}",
-                         format_func=lambda key: {"total": "Net worth", INDEX: INDEX_NAME}.get(key) or config.ACCOUNTS[key]["name"],
+                         format_func=lambda key: {"total": "Net worth", INDEX: INDEX_NAME}.get(key)
+                         or queries.plain_markdown(labels[key]),
                          label_visibility="collapsed")
         if shown:
             st.plotly_chart(net_worth_chart(worth["by_account"], worth["total"], shown, worth["estimated"], worth["today"],
@@ -1905,11 +2257,14 @@ def net_worth_page() -> None:
         if worth["months"]:
             st.subheader(f"Accounts, {when(worth['latest'], worth['today'])}")
             accounts_table(worth["accounts"], worth["latest"], worth["today"])
-            st.caption("Change, money in and growth are since the month before. An investment balance read after the "
-                       "month ended leaves out the money put in since. An investment account's growth is "
-                       "its change minus the money put in, and shows only between two real readings. Before an "
-                       "account's first reading its balance is estimated: that reading less the money put in "
-                       "since, as if the market stood still.")
+            st.caption("Change, money in and growth are since the month before. An investment balance read before the "
+                       "month ended adds the money put in since, and one read after it leaves that out. An "
+                       "investment account's growth is its change minus the money put in, and shows only between two "
+                       "real readings. Before an account's first reading its balance is estimated: that reading less "
+                       "the money put in since, as if the market stood still.")
+            if missing := worth.get("without_balance"):
+                names = ", ".join(queries.plain_markdown(labels[key]) for key in missing)
+                st.caption(f"Not counted yet: {names}. Record a balance for {'it' if len(missing) == 1 else 'each'}.")
             if worth["before_start"]:
                 rows_now = worth["accounts"].set_index("key")
                 carried = ", ".join(f"{queries.plain_markdown(rows_now.loc[key, 'name'])} "
@@ -1926,9 +2281,10 @@ def net_worth_page() -> None:
 
 def money_table(frame: pd.DataFrame, label: str) -> None:
     """A summary table of label, monthly, annual and share of gross, formatted as the spreadsheet does."""
-    shown = frame.assign(monthly=frame["monthly"].map(dollars), annual=frame["annual"].map(dollars),
-                         share=frame["share"].map(lambda share: f"{share:.1%}"))
-    static_table(shown, {"label": label, "monthly": "Monthly", "annual": "Annual", "share": "% gross"})
+    shown = frame.assign(label=frame["label"].map(queries.plain_markdown), monthly=frame["monthly"].map(dollars), annual=frame["annual"].map(dollars),
+                         share=frame["share"].map(lambda share: f"{share:z.1%}"))
+    static_table(label.lower().replace(" ", "-"), shown, {"label": label, "monthly": "Monthly", "annual": "Annual", "share": "% gross"},
+                 figures=("monthly", "annual", "share"))
 
 
 def rows(pairs: list[tuple[str, str]]) -> pd.DataFrame:
@@ -1938,7 +2294,12 @@ def rows(pairs: list[tuple[str, str]]) -> pd.DataFrame:
 
 def dollars(amount: float) -> str:
     """Dollars and cents, as the spreadsheet shows them: "$1,234.56", "-$500.00"."""
-    return f"-${-amount:,.2f}" if amount < 0 else f"${amount:,.2f}"
+    return queries.money_cents(amount)
+
+
+def percent(rate: float) -> str:
+    """A rate or share as typed, to as many as four decimals: "6%", "4.5%", "4.125%"."""
+    return f"{rate * 100:.4f}".rstrip("0").rstrip(".") + "%"
 
 
 def read_budget() -> tuple[dict | None, bool]:
@@ -1948,14 +2309,14 @@ def read_budget() -> tuple[dict | None, bool]:
     try:
         return budget.load(budget.BUDGET_EXAMPLE if example else path), example
     except budget.BudgetError as error:
-        st.error(str(error))
+        st.error(queries.plain_markdown(error))
         return None, example
 
 
 def under_or_over(difference: float) -> str:
-    """Budget minus spent in words, so the state never rests on color: "$80 under", "⚠️ $120 over"."""
+    """Budget minus spent in words, so the state never rests on color: "$80 under", "$120 over"."""
     if round(difference) < 0:
-        return f"⚠️ {queries.money(-difference)} over"
+        return f"{queries.money(-difference)} over"
     return f"{queries.money(difference)} under" if round(difference) > 0 else "on budget"
 
 
@@ -1963,12 +2324,12 @@ def comparison_page(plan: dict, example: bool) -> None:
     """The Budget vs actual tab: each spending category's monthly budget against what was spent, for
     one month and for the year so far."""
     if example:
-        st.info("Fill in your budget first (Edit on the Budget tab, or `uv run budget.py --interview`); comparing "
-                "your spending with the made-up example would mean nothing.")
+        empty("Fill in your budget first (Edit on the Budget tab, or `uv run budget.py --interview`); comparing "
+              "your spending with the made-up example would mean nothing.")
         return
     available = queries.months()
     if not available:
-        st.info("No spending yet. Import your bank exports from the sidebar.")
+        empty("No spending yet. Import your bank exports from the sidebar.")
         return
     choices = list(reversed(available))
     pick, summary_month, summary_year = st.columns([1, 2, 2], vertical_alignment="bottom")
@@ -1982,25 +2343,26 @@ def comparison_page(plan: dict, example: bool) -> None:
     summary_year.metric(f"{span} {month[:4]}, against budget", under_or_over(total["ytd_difference"]))
 
     shown = frame.assign(
-        category=[category_label(name) for name in frame["category"]],
+        category=[queries.plain_markdown(category_label(name)) for name in frame["category"]],
+        lines=frame["lines"].map(queries.plain_markdown),
         budget=frame["budget"].map(queries.money), spent=frame["spent"].map(queries.money),
         difference=frame["difference"].map(under_or_over),
         ytd_budget=frame["ytd_budget"].map(queries.money), ytd_spent=frame["ytd_spent"].map(queries.money),
         ytd_difference=frame["ytd_difference"].map(under_or_over),
     )
     short_month = queries.month_label(month)[:3]
-    static_table(shown, {
+    static_table("compared", shown, {
         "category": "Category", "budget": "Monthly budget", "spent": f"Spent in {short_month}",
         "difference": f"{short_month}, under or over", "ytd_budget": "Budget, year to date",
         "ytd_spent": "Spent, year to date", "ytd_difference": "Year to date, under or over", "lines": "Budget lines",
-    })
+    }, figures=("budget", "spent", "difference", "ytd_budget", "ytd_spent", "ytd_difference"))
     st.caption(f"Year to date is {span} {month[:4]}: it starts in {queries.month_label(first)}, the first month with data this year. Spending "
                "is net, so refunds count against it. Each category's budget is the sum of the budget lines beside "
                "it; change which line counts where with Edit on the Budget tab (Compared with)."
                + (" Each month's budget includes its adjustments." if budget.adjustments_of(plan) else ""))
     left_out = budget.uncompared_lines(plan)
     if left_out:
-        st.caption(f"Not compared with any category: {', '.join(left_out)}.")
+        st.caption(f"Not compared with any category: {queries.plain_markdown(', '.join(left_out))}.")
 
 
 def category_label(name: str) -> str:
@@ -2017,7 +2379,7 @@ def edit_switch(key: str) -> bool:
     done = st.session_state.pop(f"{key}_done", None)
     if done:
         st.session_state[key] = False
-        st.toast(done)
+        st.toast(queries.plain_markdown(done))
     return st.toggle("Edit", key=key)
 
 
@@ -2060,7 +2422,7 @@ def save_budget_edit(make_edit, plan: dict) -> None:
         edit = make_edit()
         written = actions.save_budget(edit, plan)
     except budget.BudgetError as error:
-        st.error(str(error))
+        st.error(queries.plain_markdown(error))
         return
     st.session_state["edit_budget_section_saved"] = st.session_state.get("edit_budget_section")  # the radio is gone once Edit is off
     finish_edit("edit_lines", saved_message(edit, written))
@@ -2227,8 +2589,9 @@ def budget_editor(plan: dict) -> None:
                        label_visibility="collapsed")
     st.caption("Each section saves on its own. Changing section or group, or turning Edit off, drops edits you "
                "haven't saved.")
-    {"Lines": lines_editor, "Groups": groups_editor, "Adjustments": adjustments_editor,
-     "Classes": classes_editor}[section](plan)
+    with st.container(key=f"section-{BUDGET_SECTIONS.index(section)}"):  # slides in (SLIDES)
+        {"Lines": lines_editor, "Groups": groups_editor, "Adjustments": adjustments_editor,
+         "Classes": classes_editor}[section](plan)
     st.session_state["edit_budget_shown"] = budget_shown(plan)  # as the next edits are typed
 
 
@@ -2244,13 +2607,13 @@ def year_picker(plan: dict) -> int | None:
 def over_budget_banners(plan: dict, lines: pd.DataFrame) -> None:
     """The usual month over budget, today's message; and with adjustments, every month of every year
     the picker offers, whichever year is picked."""
-    surplus = budget.surplus_monthly(lines)
+    surplus = budget.surplus_monthly(plan, lines)
     if round(surplus, 2) < 0:
-        st.error(f"Over budget: the lines add up to {queries.money(-surplus)} a month more than gross pay.",
+        st.error(f"Over budget: the lines add up to {queries.money_cents(-surplus)} a month more than gross pay.",
                  icon=":material/error:")
     over = budget.over_budget_months(plan, budget.budget_years(plan, date.today().year))
     if over:
-        st.error(budget.over_budget_text(over), icon=":material/error:")
+        st.error(queries.plain_markdown(budget.over_budget_text(over)), icon=":material/error:")
 
 
 def month_by_month(plan: dict, year: int) -> None:
@@ -2275,12 +2638,12 @@ def month_by_month(plan: dict, year: int) -> None:
 
     for position, item in enumerate(lines["item"]):
         if touched[position] and not surplus[position]:
-            add(item, amounts.iloc[position], marked.get(item, set()))
+            add(queries.plain_markdown(item), amounts.iloc[position], marked.get(item, set()))
     add("Surplus", amounts[surplus].sum())
     add("Total allocated", amounts.sum())
     headers = {"item": "Line item", **{f"m{month}": name for month, name in enumerate(budget.MONTH_ABBR, start=1)},
                "year": f"{year}"}
-    static_table(pd.DataFrame(shown), headers)
+    static_table("months", pd.DataFrame(shown), headers, figures=headers.keys() - {"item"})
     st.caption(f"{year}, in whole dollars. * An adjustment decides that month. Where an adjustment keeps the "
                "year's total, the line's other months are lowered to pay for it, and they are not marked.")
 
@@ -2289,7 +2652,7 @@ def budget_page(plan: dict, example: bool) -> None:
     """The Budget tab: the spreadsheet's summary by class, summary by group and every line, and with
     adjustments a Year picker and the month-by-month table. Edit opens the four sections."""
     if example:
-        st.warning(f"Showing the made-up example. Copy budget.example.toml to {budget.budget_path()} "
+        st.warning(f"Showing the made-up example. Copy budget.example.toml to {queries.plain_markdown(budget.budget_path())} "
                    "and fill in your amounts to see your own budget, or Edit it here: saving starts yours.")
     if edit_switch("edit_lines"):
         budget_editor(plan)
@@ -2303,7 +2666,8 @@ def budget_page(plan: dict, example: bool) -> None:
     st.caption("Every dollar of gross pay is assigned to a line; whatever is left is surplus for the taxable "
                "brokerage. Calculated lines (taxes, payroll savings, the premium and the commuter benefit) "
                "come from the Assumptions & taxes tab."
-               + (f" Monthly is the usual month; Annual is {year}'s, with its adjustments." if year else ""))
+               + (f" Monthly is the usual month; Annual is {year}'s, with its adjustments, and the taxes "
+                  "and limits as they are on that tab now." if year else ""))
     by_class, by_group = st.columns(2, gap="large")
     with by_class:
         st.subheader("Summary by class")
@@ -2313,11 +2677,13 @@ def budget_page(plan: dict, example: bool) -> None:
         st.subheader("Summary by group")
         money_table(budget.summary_by_group(lines, gross), "Group")
     st.subheader("Line items")
-    shown = lines.assign(monthly=lines["monthly"].map(dollars), annual=lines["annual"].map(dollars),
-                         share=lines["share"].map(lambda share: f"{share:.1%}"),
+    shown = lines.assign(**{column: lines[column].map(queries.plain_markdown) for column in ("group", "item", "class", "note")},
+                         monthly=lines["monthly"].map(dollars), annual=lines["annual"].map(dollars),
+                         share=lines["share"].map(lambda share: f"{share:z.1%}"),
                          calculated=lines["calculated"].map(lambda calculated: "calculated" if calculated else ""))
-    static_table(shown, {"group": "Group", "item": "Line item", "class": "Class", "monthly": "Monthly",
-                         "annual": "Annual", "share": "% gross", "calculated": "Source", "note": "Notes"})
+    static_table("lines", shown, {"group": "Group", "item": "Line item", "class": "Class", "monthly": "Monthly",
+                                  "annual": "Annual", "share": "% gross", "calculated": "Source", "note": "Notes"},
+                 figures=("monthly", "annual", "share"))
     if year:
         month_by_month(plan, year)
 
@@ -2353,7 +2719,7 @@ def assumptions_editor(plan: dict) -> None:
                 value=float(plan[section][key]) * (100 if percent else 1),
                 step=0.01 if percent else 1.0 if key.endswith("monthly") else 100.0,
                 help=f"The IRS limit for {year} is {queries.money(cap)}." if cap else None, key=f"edit_{section}_{key}")
-        parameters.subheader("Federal brackets (single)")
+        parameters.subheader("Federal brackets (single)" + (NO_LINE_USES_IT if ("tax", "federal_brackets") in unused else ""))
         brackets = parameters.data_editor(
             pd.DataFrame([{"over": float(over), "rate": rate * 100} for over, rate in shown_brackets]),
             key="edit_brackets", num_rows="dynamic", hide_index=True, width="stretch", column_config={
@@ -2362,7 +2728,8 @@ def assumptions_editor(plan: dict) -> None:
             })
         inputs.subheader("Pay schedule")
         per_year = {cap: int(inputs.number_input(
-            f"{label} contributions a year", min_value=1, max_value=52, value=int(config.CONTRIBUTIONS_PER_YEAR[cap]),
+            f"{label} contributions a year", min_value=1, value=int(config.CONTRIBUTIONS_PER_YEAR[cap]),
+            max_value=max(52, int(config.CONTRIBUTIONS_PER_YEAR[cap]), int(shown_schedule[0][cap])),
             disabled=not yours, help="26 if you're paid every two weeks, 24 twice a month, 12 monthly.",
             key=f"edit_per_year_{cap}")) for cap, label in queries.CAP_LABELS.items()}
         planned = inputs.multiselect(
@@ -2386,7 +2753,7 @@ def assumptions_editor(plan: dict) -> None:
         if yours and actions.save_pay_schedule(per_year, planned, tuple(shown_schedule)):
             written.append("accounts.toml")
     except (budget.BudgetError, config.AccountsError) as error:
-        st.error(f"{error}" + (f" ({' and '.join(written)} saved.)" if written else ""))
+        st.error(queries.plain_markdown(error) + (f" ({' and '.join(written)} saved.)" if written else ""))
         return
     finish_edit("edit_assumptions", f"Saved to {' and '.join(written)}." if written else "Nothing changed.")
 
@@ -2410,47 +2777,51 @@ def assumptions_page(plan: dict, example: bool) -> None:
     def tax_amount(key: str) -> str:
         """A tax's annual amount, or why it isn't counted when no line takes it."""
         return dollars(calc[key]) if key in taken else NOT_COUNTED
-    value = {"label": "Input", "value": "Value"}
+
+    def values(key: str, pairs: list[tuple[str, str]], label: str = "Input", value: str = "Value") -> None:
+        """A table of labels and their values."""
+        static_table(key, rows(pairs), {"label": label, "value": value}, figures=("value",))
     inputs, parameters = st.columns(2, gap="large")
     with inputs:
         st.subheader("Income and savings")
-        static_table(rows([
+        values("income", [
             ("Annual salary", dollars(income["salary"])),
             (unmarked("401(k) contribution, annual (pre-tax)", "income", "retirement_401k"), dollars(income["retirement_401k"])),
             (unmarked("HSA contribution, annual via payroll (the limit minus the employer's)", "hsa", "limit"), dollars(calc["hsa_payroll"])),
             (unmarked("Roth IRA contribution, annual (after-tax)", "income", "roth_ira"), dollars(income["roth_ira"])),
             (unmarked("HDHP premium, monthly (pre-tax)", "income", "hdhp_premium_monthly"), dollars(income["hdhp_premium_monthly"])),
             (unmarked("Employer commuter benefit cap, monthly", "income", "commuter_benefit_cap_monthly"), dollars(income["commuter_benefit_cap_monthly"])),
-        ]), value)
+        ])
         st.subheader("Employer money")
-        static_table(rows([
-            ("401(k) match rate", f"{match['rate']:.0%}"),
-            ("Match cap (share of salary)", f"{match['cap_share_of_salary']:.0%}"),
+        values("employer", [
+            ("401(k) match rate", percent(match["rate"])),
+            ("Match cap (share of salary)", percent(match["cap_share_of_salary"])),
             ("Annual employer match", dollars(calc["employer_match"])),
             ("Monthly employer match", dollars(calc["employer_match"] / 12)),
             (unmarked("HSA annual limit (self-only)", "hsa", "limit"), dollars(hsa["limit"])),
             (unmarked("Employer HSA contribution, annual", "hsa", "employer"), dollars(hsa["employer"])),
-        ]), value)
+        ])
         st.subheader("Pay schedule")
         planned = [label for cap, label in queries.CAP_LABELS.items() if cap in config.PLANNED_CAPS]
-        static_table(rows([(f"{label} contributions a year", str(config.CONTRIBUTIONS_PER_YEAR[cap]))
-                           for cap, label in queries.CAP_LABELS.items()]
-                          + [("Assumed maxed, with no export to measure yet", ", ".join(planned) or "None")]), value)
+        values("schedule", [(f"{label} contributions a year", str(config.CONTRIBUTIONS_PER_YEAR[cap]))
+                            for cap, label in queries.CAP_LABELS.items()]
+               + [("Assumed maxed, with no export to measure yet", ", ".join(planned) or "None")])
     with parameters:
         st.subheader("Tax parameters")
-        static_table(rows([
-            ("Federal standard deduction (single)", dollars(tax["federal_standard_deduction"])),
-            ("Social Security rate", f"{tax['social_security_rate']:.2%}"),
-            ("Social Security wage base", dollars(tax["social_security_wage_base"])),
-            ("Medicare rate", f"{tax['medicare_rate']:.2%}"),
-            ("Illinois income tax rate (flat)", f"{tax['illinois_rate']:.2%}"),
-            ("Illinois personal exemption", dollars(tax["illinois_exemption"])),
-        ]), value)
-        st.subheader("Federal brackets (single)")
-        static_table(rows([(f"Taxable income over {dollars(over)}", f"{rate:.0%}") for over, rate in tax["federal_brackets"]]),
-              {"label": "Bracket", "value": "Rate"})
+        values("tax", [
+            (unmarked("Federal standard deduction (single)", "tax", "federal_standard_deduction"), dollars(tax["federal_standard_deduction"])),
+            (unmarked("Social Security rate", "tax", "social_security_rate"), f"{tax['social_security_rate']:.2%}"),
+            (unmarked("Social Security wage base", "tax", "social_security_wage_base"), dollars(tax["social_security_wage_base"])),
+            (unmarked("Medicare rate, without the extra 0.9% above $200,000", "tax", "medicare_rate"), f"{tax['medicare_rate']:.2%}"),
+            (unmarked("Illinois income tax rate (flat)", "tax", "illinois_rate"), f"{tax['illinois_rate']:.2%}"),
+            (unmarked("Illinois personal exemption", "tax", "illinois_exemption"), dollars(tax["illinois_exemption"])),
+        ])
+        st.caption("The taxes and limits stay as they are until you change them: update them each January.")
+        st.subheader(unmarked("Federal brackets (single)", "tax", "federal_brackets"))
+        values("brackets", [(f"Taxable income over {dollars(over)}", percent(rate)) for over, rate in tax["federal_brackets"]],
+               "Bracket", "Rate")
     st.subheader("Tax calculation (annual)")
-    static_table(rows([
+    values("calculation", [
         ("Gross salary", dollars(calc["gross_salary"])),
         ("Less: 401(k)", dollars(-calc["retirement_401k"])),
         ("Less: HSA (payroll)", dollars(-calc["hsa_payroll"])),
@@ -2467,7 +2838,7 @@ def assumptions_page(plan: dict, example: bool) -> None:
         ("Effective tax rate on gross", f"{calc['effective_tax_rate']:.1%}"),
         ("Annual take-home pay", dollars(calc["take_home"])),
         ("Monthly take-home pay (compare with a real paycheck)", dollars(calc["take_home"] / 12)),
-    ]), {"label": "Step", "value": "Amount"})
+    ], "Step", "Amount")
 
 
 # ---------------------------------------------------------------- finance mode
@@ -2482,7 +2853,8 @@ def mode_toggle() -> str:
     # A right-aligned row, not a narrow column: a fifth of the page is too narrow for both labels
     # on a laptop with the sidebar open, and the button rows' wrap rule then stacked them.
     corner = st.container(horizontal=True, horizontal_alignment="right")
-    chosen = corner.segmented_control("Mode", MODES, default=saved, key="mode", label_visibility="collapsed") or "Personal"
+    chosen = corner.segmented_control("Mode", MODES, default=saved, required=True, key="mode",
+                                      label_visibility="collapsed")
     if chosen == "Finance":
         st.query_params["mode"] = "finance"
     elif "mode" in st.query_params:
@@ -2497,7 +2869,6 @@ def period_picker() -> dict | None:
     kind = kind_column.radio("Period", queries.PERIOD_KINDS, horizontal=True, key="period_kind", label_visibility="collapsed")
     options = queries.periods(kind)
     if not options:
-        which_column.info(f"No complete {kind.lower()} with data yet." + (" Year to date covers the year so far." if kind == "Year" else ""))
         return None
     return which_column.selectbox("Which", options, format_func=lambda period: period["label"], key=f"period_{kind}",
                                   label_visibility="collapsed")
@@ -2509,7 +2880,7 @@ def statement_table(lines: pd.DataFrame, period: dict, key: str) -> None:
     container's key), parentheses for negatives, dashes for the unknown."""
     shown = pd.DataFrame({
         "Line": [row.label if row.level in ("section", "subtotal", "total")
-                 else INDENT * (2 if row.level == "detail" else 1) + row.label for row in lines.itertuples()],
+                 else INDENT * (2 if row.level == "detail" else 1) + queries.plain_markdown(row.label) for row in lines.itertuples()],
         period["label"]: ["" if level == "section" else statements.accounting(amount)
                           for level, amount in zip(lines["level"], lines["amount"])],
         period["previous"]["label"]: ["" if level == "section" else statements.accounting(prior)
@@ -2531,11 +2902,11 @@ def balance_sheet_page(period: dict) -> None:
     sheet = statements.balance_sheet(period)
     note = statements.start_note(period)
     if note and queries.month_end(period["end"]) < config.NET_WORTH_START:
-        st.info(f"{note} The day is set on the Net worth tab in Personal mode.")
+        empty(f"{note} The day is set on the Net worth tab in Personal mode.")
         return
     if sheet["end"] is None:
-        st.info(f"No balances at the end of {period['label']} yet. Balances come from a Fidelity positions download, "
-                "Bank of America's export, or Record a balance on the Net worth tab in Personal mode.")
+        empty(f"No balances at the end of {period['label']} yet. Balances come from a Fidelity positions download, "
+              "Bank of America's export, or Record a balance on the Net worth tab in Personal mode.")
         return
     ends = f"as of {queries.month_label(sheet['end'])}"
     if sheet["prior_end"]:
@@ -2546,10 +2917,12 @@ def balance_sheet_page(period: dict) -> None:
     statement_table(sheet["lines"], period, "balance-sheet")
     for label, accounts in sheet["accounts"].items():
         with st.expander(f"{label}: {len(accounts)} account{'s' * (len(accounts) != 1)}"):
-            shown = accounts.assign(amount=accounts["amount"].map(statements.accounting),
+            shown = accounts.assign(name=accounts["name"].map(queries.plain_markdown),
+                                    amount=accounts["amount"].map(statements.accounting),
                                     prior=accounts["prior"].map(statements.accounting))
-            static_table(shown, {"name": "Account", "amount": period["label"], "as_of": "As of",
-                                 "prior": period["previous"]["label"], "prior_as_of": "Prior, as of"})
+            static_table(f"sheet-{label.lower().replace(' ', '-')}", shown,
+                         {"name": "Account", "amount": period["label"], "as_of": "As of",
+                          "prior": period["previous"]["label"], "prior_as_of": "Prior, as of"}, figures=("amount", "prior"))
 
 
 def income_statement_page(period: dict) -> None:
@@ -2567,7 +2940,7 @@ def cash_flow_page(period: dict) -> None:
     flow = statements.cash_flow(period)
     opens = queries.month_label(queries.period_before(period["kind"], period)["end"])
     st.caption(f"Cash flow for {period['label']}, from the end of {opens}, beside {period['previous']['label']}, by the "
-               "indirect method, reconciled to the balance sheet. The last line is zero when every transaction is categorized and every transfer matched.")
+               "indirect method, reconciled to the balance sheet. The last line is zero when every transaction is categorized and every transfer matched within the period.")
     note = statements.flow_start_note(period)
     if note:
         st.info(f"{note} Cash at those days and the change in card balances show as —, as do the totals that need "
@@ -2580,6 +2953,10 @@ def finance_page() -> None:
     period = period_picker()
     sheet_tab, income_tab, flow_tab = st.tabs(["Balance sheet", "Income statement", "Cash flow"])
     if period is None:
+        kind = st.session_state["period_kind"]
+        for tab in (sheet_tab, income_tab, flow_tab):
+            with tab:
+                empty(f"No complete {kind.lower()} with data yet." + (" Year to date covers the year so far." if kind == "Year" else ""))
         return
     with sheet_tab:
         balance_sheet_page(period)

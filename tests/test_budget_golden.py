@@ -1,9 +1,8 @@
 """Golden figures for Phase 8: what main's budget code gave, before Phase 8 changed any code, on
 budget.example.toml and on the tests' own made-up budget. With no adjustments, no [[class]] and no
 `saving`, every figure and label must equal the recorded one exactly (==, never approximately).
-budget_vs_actual is compared on CHECKED_MONTHS only.
 
-tests/golden_budget.json was written by running compute_figures() on main (then for all 13 months). To see how, read
+tests/golden_budget.json was written by running compute_figures() on main. To see how, read
 compute_figures; it uses only the functions main already had, so it runs on either side of the change.
 """
 
@@ -109,7 +108,4 @@ def test_the_figures_match_the_ones_recorded_from_main_exactly(monkeypatch):
     assert set(now) == set(recorded)
     for name in recorded:
         for figure in recorded[name]:
-            expected = recorded[name][figure]
-            if figure == "budget_vs_actual":
-                expected = {month: expected[month] for month in CHECKED_MONTHS}
-            assert now[name][figure] == expected, (name, figure)
+            assert now[name][figure] == recorded[name][figure], (name, figure)

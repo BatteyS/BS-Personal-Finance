@@ -24,6 +24,7 @@ has, which is how the tests run it.
 
 from __future__ import annotations
 
+import http.client
 import os
 import shutil
 import signal
@@ -42,7 +43,10 @@ ROOT = Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
 LOCAL = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
 LOG = LOCAL / "Personal Finance" / "Personal Finance.log"
-PIDFILE = ROOT / ".page.pid"  # "<pid> <port>" of the page this copy started; gitignored
+# "<pid> <port>" of the page this copy started; gitignored. While a launcher brings the copy up to
+# date, before its page has a port, "<the launcher's pid> <the first port> updating".
+PIDFILE = ROOT / ".page.pid"
+UPDATING = "updating"
 IDLE_MINUTES = int(os.environ.get("PF_IDLE_MINUTES") or 20)
 FIRST_PORT = int(os.environ.get("PF_PORT") or 8501)
 LAST_PORT = FIRST_PORT + 9
@@ -166,21 +170,31 @@ def answers(port: int, timeout: float = 2) -> bool:
     try:
         with opener.open(f"http://127.0.0.1:{port}/_stcore/health", timeout=timeout) as answer:
             return answer.status == 200
-    except OSError:
+    except (OSError, http.client.HTTPException):  # the second: something that doesn't speak HTTP
         return False
 
 
 def recorded() -> tuple[int, int] | None:
-    """The pid and port in .page.pid, or None without a record."""
+    """The pid and port in .page.pid, or None without a record of a page."""
     try:
-        pid, port = PIDFILE.read_text(encoding="utf-8").split()[:2]
+        pid, port = PIDFILE.read_text(encoding="utf-8").split()
         return int(pid), int(port)
     except (OSError, ValueError):
         return None
 
 
-def record(pid: int, port: int) -> None:
-    PIDFILE.write_text(f"{pid} {port}\n", encoding="utf-8")
+def updating() -> int | None:
+    """The pid of a launcher that is still bringing the copy up to date, when the record is of one.
+    Its port says nothing yet: another program may hold it."""
+    try:
+        pid, _, mark = PIDFILE.read_text(encoding="utf-8").split()
+        return int(pid) if mark == UPDATING and alive(int(pid)) else None
+    except (OSError, ValueError):
+        return None
+
+
+def record(pid: int, port: int, mark: str = "") -> None:
+    PIDFILE.write_text(f"{pid} {port} {mark}".rstrip() + "\n", encoding="utf-8")
 
 
 def forget() -> None:
@@ -343,6 +357,28 @@ def serve(port: int, uv: str, env: dict[str, str]) -> None:
         forget()
 
 
+def didnt_start() -> NoReturn:
+    fail(f"The page didn't start. The last of what it printed:\n\n{tail(12)}\n\nAll of it is in {LOG}")
+
+
+def no_answer() -> NoReturn:
+    fail(f"The page hasn't answered after five minutes. What it printed is in {LOG}")
+
+
+def wait_for_update() -> None:
+    """While another click's launcher brings the copy up to date, wait until its page has a port.
+    A mark older than starting() allows is one left behind, whose pid is another program's now."""
+    if not (updating() and starting()):
+        return
+    for _ in range(600):  # half seconds: five minutes
+        time.sleep(0.5)
+        if not (updating() and starting()):
+            if not PIDFILE.exists():
+                didnt_start()  # that launcher failed, or --stop was run
+            return
+    no_answer()
+
+
 def wait_for(port: int) -> None:
     """Wait until the page answers on the port, saying so if it takes a while, or fail."""
     for waited in range(1, 601):  # half seconds: five minutes
@@ -351,15 +387,16 @@ def wait_for(port: int) -> None:
         time.sleep(0.5)
         if waited == 8:
             notify(READYING)
-        if waited >= 10 and not PIDFILE.exists():
-            fail(f"The page didn't start. The last of what it printed:\n\n{tail(12)}\n\nAll of it is in {LOG}")
-    fail(f"The page hasn't answered after five minutes. What it printed is in {LOG}")
+        # By now --serve has put its page's record in place of this launcher's.
+        if waited >= 10 and (not PIDFILE.exists() or updating()):
+            didnt_start()
+    no_answer()
 
 
 def start_on(port: int, env: dict[str, str]) -> None:
     """Start the page on the port in the background, and wait until it answers."""
     log(f"starting on port {port}")
-    spawn([pythonw(), str(ROOT / "launch.pyw"), "--serve", str(port)], env)
+    spawn([pythonw(), str(ROOT / "launch.pyw"), "--serve", str(port), str(os.getpid())], env)
     wait_for(port)
 
 
@@ -400,7 +437,10 @@ def stop_page() -> None:
     """--stop: stop the page this copy started. The record outlives a crash or a restart of the PC,
     and its pid may be another program's by then, so the page has to answer, or be just starting."""
     found = recorded()
-    if found and alive(found[0]) and (answers(found[1], 10) or starting()):
+    if updating() and starting():
+        # Its launcher sees that the record is gone, and starts no page. Ending it would end its update.
+        print("Stopped a page that was still getting ready.")
+    elif found and alive(found[0]) and (answers(found[1], 10) or starting()):
         stop(found[0])
         print(f"Stopped the page on port {found[1]}.")
     else:
@@ -424,7 +464,11 @@ def launch(argv: list[str]) -> int:
     if not uv:
         fail("Personal Finance needs uv, which is not installed. Open PowerShell and run:\n\n"
              f'powershell -ExecutionPolicy Bypass -File "{ROOT / "install.ps1"}"\n\nIt installs what is missing.')
-    if args[:1] == ["--serve"] and len(args) == 2:
+    if args[:1] == ["--serve"] and len(args) in (2, 3):
+        # A launcher from before an update names no pid. One that does has its record there still,
+        # unless --stop was run since it looked.
+        if len(args) == 3 and updating() != int(args[2]):
+            return 0
         serve(int(args[1]), uv, env)
         return 0
     if args == ["--stop"]:
@@ -434,10 +478,11 @@ def launch(argv: list[str]) -> int:
         print(__doc__.split("\n\n")[1])
         return 2
 
+    wait_for_update()
     found = recorded()
     if found and alive(found[0]):
         port = found[1]
-        if answers(port):
+        if answers(port, 10):  # as --stop does: a page of its own may be slow
             open_page(port)
             return 0
         if starting():
@@ -445,12 +490,21 @@ def launch(argv: list[str]) -> int:
             open_page(port)
             return 0
     forget()
-    update_copy(uv, env)
-    for port in range(FIRST_PORT, LAST_PORT + 1):
-        if not listening(port):
-            start_on(port, env)
-            open_page(port)
-            return 0
+    record(os.getpid(), FIRST_PORT, UPDATING)
+    try:
+        update_copy(uv, env)
+        if updating() != os.getpid():
+            if PIDFILE.exists():
+                return launch([])  # a click at the same moment took the record over: wait for its page
+            fail("The page was stopped before it started.")
+        for port in range(FIRST_PORT, LAST_PORT + 1):
+            if not listening(port):
+                start_on(port, env)
+                open_page(port)
+                return 0
+    finally:
+        if updating() == os.getpid():  # it failed before --serve had a record
+            forget()
     fail(f"Ports {FIRST_PORT} to {LAST_PORT} are all taken by other programs, so the page has nowhere to run. "
          "Quit one of them, then open Personal Finance again.")
 

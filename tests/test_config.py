@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 import config
+import queries
 
 HERE = Path(__file__).resolve().parent
 GOOD = """
@@ -78,6 +79,17 @@ def test_a_good_file_reads_into_the_shapes_the_code_uses(tmp_path):
         (('fidelity_label = "CASH MANAGEMENT"', 'fidelity_names = []'), "needs a fidelity_label"),
         (('kind = "credit"', 'kind = "credit"\nfidelity_label = "cash  management"'), "is cash's too"),
         (('kind = "credit"', 'kind = "credit"\nfidelity_names = ["Cash Management"]'), "is cash's too"),
+        (('fidelity_label = "CASH MANAGEMENT"', 'fidelity_label = 401'), "fidelity_label must be text in quotes"),
+        (('kind = "credit"', 'kind = ["credit"]'), "kind must be text in quotes"),
+        (('name = "Cash Management"', 'name = 401'), "name must be text in quotes"),
+        (('key = "card"', 'key = 5'), "key must be text in quotes"),
+        (('key = "card"', 'key = ["card"]'), "key must be text in quotes"),
+        (('accounts = ["cash", "card"]', 'accounts = 5'), "two different accounts"),
+        (('accounts = ["cash", "card"]', 'accounts = [["cash"], "card"]'), "two different accounts"),
+        (('hints = { card = "PAYMENT" }', 'hints = 5'), "hints must be a table"),
+        (('hints = { card = "PAYMENT" }', 'hints = { card = 5 }'), "hints must be a table"),
+        (('caps = ["hsa"]', 'caps = 5'), r"\[planned\] caps"),
+        (('caps = ["hsa"]', 'caps = [["hsa"]]'), r"\[planned\] caps"),
     ],
 )
 def test_problems_are_named(tmp_path, change, message):
@@ -129,15 +141,52 @@ def test_the_image_keeps_the_code_and_every_example_file():
 
 @pytest.mark.parametrize("folder", ["", "old/", "old/2026/october/"])
 def test_no_folder_lets_real_data_into_the_image(folder):
-    ignored = (HERE.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
     for kind in ("csv", "xls", "xlsx", "ofx", "qfx", "qbo", "db", "sqlite", "sqlite3"):
-        assert f"*.{kind}" in ignored
         for name in (f"stmt.{kind}", f"Chase1234.{kind.upper()}"):
             assert not in_image(folder + name), folder + name
     for name in ("finance.db-wal", "budget.toml", "accounts.toml", ".env", "data/rules.toml", "exports/notes.txt",
                  "orders.zip", "Orders.ZIP", "finance.db.bak", ".env.local"):
         assert not in_image(folder + name), folder + name
     assert in_image(f"{folder}notes.toml") and not in_image("CLAUDE.local.md")
+
+
+def git_ignores(*paths: str) -> set[str]:
+    """Which of these paths .gitignore covers, whether they are tracked or not. Upper and lower case differ,
+    as on Linux, also where git's own setting for this machine says otherwise (macOS, Windows)."""
+    asked = subprocess.run(["git", "-c", "core.ignorecase=false", "-c", "core.excludesFile=", "check-ignore", "--no-index", "-z", "--stdin"],
+                           cwd=HERE.parent, input="\0".join(paths).encode(), capture_output=True)  # bytes: Windows would write \r\n
+    assert asked.returncode in (0, 1), asked.stderr
+    return {path for path in asked.stdout.decode().split("\0") if path}
+
+
+@pytest.mark.parametrize("folder", ["", "old/", "old/2026/october/", "samples/", "tests/"])
+def test_git_never_takes_a_bank_file_in_capitals_or_not(folder):
+    if not (HERE.parent / ".git").exists():
+        pytest.skip("not a git checkout")
+    names = [f"{folder}{name}" for kind in ("csv", "xls", "xlsx", "ofx", "qfx", "qbo")
+             for name in (f"stmt.{kind}", f"Chase1234.{kind.upper()}", f"Export.{kind.capitalize()}")]
+    names += [f"{folder}finance.{kind}" for kind in ("db", "sqlite", "sqlite3")]
+    assert git_ignores(*names) == set(names)
+
+
+@pytest.mark.parametrize("folder", ["", "old/", "old/2026/october/", "samples/", "old/tests/"])
+def test_git_never_takes_a_personal_settings_file_or_an_order_zip(folder):
+    if not (HERE.parent / ".git").exists():
+        pytest.skip("not a git checkout")
+    names = [f"{folder}{name}" for name in ("accounts.toml", "budget.toml", "categories.toml", "formats.toml",
+                                            "orders.zip", "Orders.ZIP", "Your Orders.Zip")]
+    assert git_ignores(*names) == set(names)
+
+
+def test_git_still_takes_the_examples_and_the_scrubbed_samples():
+    if not (HERE.parent / ".git").exists():
+        pytest.skip("not a git checkout")
+    assert git_ignores("rules.example.csv", "item_rules.example.csv", "samples/made-up.scrubbed.csv", "accounts.example.toml",
+                       "categories.example.toml", "formats.example.toml", "tests/accounts.toml", "samples/raw.csv",
+                       "samples/raw.txt", "samples/raw.pdf") == {"samples/raw.csv", "samples/raw.txt", "samples/raw.pdf"}
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=HERE.parent, capture_output=True, check=True).stdout.decode().split("\0")
+    tracked = [path for path in tracked if path]
+    assert "rules.example.csv" in tracked and not git_ignores(*tracked)
 
 
 def test_the_tests_never_use_the_data_folders_accounts():
@@ -188,7 +237,7 @@ print(page.error[0].value)
 assert "refresh this page" in page.info[0].value and not page.tabs
 broken.unlink()
 page.run()  # put right (here: gone), a refresh starts the page
-assert not page.exception and not page.error and page.title
+assert not page.exception and not page.error and page.tabs
 """
 
 
@@ -202,4 +251,4 @@ def test_the_page_names_a_file_it_can_t_start_with(tmp_path, name, text, message
                          cwd=HERE.parent, env={**os.environ, "FINANCE_DATA_DIR": str(tmp_path)},
                          capture_output=True, text=True, encoding="utf-8", timeout=120)
     assert run.returncode == 0, run.stderr
-    assert run.stdout.startswith(message)
+    assert run.stdout.startswith(queries.plain_markdown(message))

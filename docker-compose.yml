@@ -21,6 +21,8 @@ services:
       - "${FINANCE_BIND:?set FINANCE_BIND in .env (deploy/env.example)}:8501"
     environment:
       FINANCE_DATA_DIR: /data
+      # The page's "today": on UTC, a container's own time, an evening in the US is already tomorrow.
+      TZ: ${FINANCE_TZ:-America/Chicago}
       # The name the page is reached by, which the page answers besides localhost (deploy/env.example).
       FINANCE_ALLOWED_HOSTS: ${FINANCE_ALLOWED_HOSTS:?set FINANCE_ALLOWED_HOSTS in .env (deploy/env.example)}
     volumes:
