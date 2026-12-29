@@ -90,11 +90,14 @@ def import_words(result: dict, today: date, newest: date | None = None) -> str:
     if not result["rows_read"]:
         return f"**Nothing to import.** {name} has no rows in it."
     known = result["rows_new"] == 0
-    start = "**Already imported.**" if known else "**Imported.**"
+    start = "**Already imported.**" if known and not result.get("kept") else "**Imported.**"
     if result["institution"] == POSITIONS:
         day = date.fromisoformat(result["as_of"])
         words = (f"{start} {name}: Fidelity positions, {result['accounts']} account{'s' * (result['accounts'] != 1)} "
                  f"as of {day:%b} {day.day}.")
+        if result.get("kept"):
+            some = f" for {result['kept']} of them" if result["kept"] < result["accounts"] else ""
+            return f"{words} Your own balance of that day stays{some}."
         if not known or result.get("unread"):  # an account whose value couldn't be read isn't in
             return words
         words += " Every account in it is set up, and the account totals were here already."
@@ -105,6 +108,13 @@ def import_words(result: dict, today: date, newest: date | None = None) -> str:
         return words
     rows = f"{result['rows_read']} row{'s' * (result['rows_read'] != 1)}"
     return f"{start} {name}: {rows}, {'none' if known else result['rows_new']} new."
+
+
+def feed_words(results: list[dict]) -> str:
+    """One line for all the bank feed files of an import: "Bank feeds: 3 accounts, 12 new rows"."""
+    accounts = len({result["feed"] for result in results if result["feed"]})
+    new = sum(result["rows_new"] for result in results)
+    return f"Bank feeds: {accounts} account{'s' * (accounts != 1)}, {new or 'no'} new row{'s' * (new != 1)}"
 
 
 def money_cents(value: float) -> str:
@@ -727,8 +737,8 @@ def balance_at(kind: str, account_readings: pd.DataFrame, account_rows: pd.DataF
 
 
 def newest_positions_day(db_path: Path | None = None) -> date | None:
-    """The day of the newest positions download's readings, or None without one."""
-    day = read("SELECT MAX(as_of) AS day FROM balances WHERE source = 'fidelity_positions'", db_path=db_path)["day"].iloc[0]
+    """The day of the newest Fidelity positions, downloaded or from a bank feed, or None without any."""
+    day = read("SELECT MAX(as_of) AS day FROM balances WHERE source IN ('fidelity_positions', 'snaptrade')", db_path=db_path)["day"].iloc[0]
     return date.fromisoformat(day) if day else None
 
 

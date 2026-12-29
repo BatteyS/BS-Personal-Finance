@@ -169,6 +169,7 @@ try:
     import categorize
     import config
     import desk_send
+    import feeds
     import fund_prices
     import formats
     import icon
@@ -484,6 +485,8 @@ def import_panel() -> None:
             elif "error" in result:
                 held = " It waits in the inbox's held folder." if result.get("held") else ""
                 st.error(f"{file}: {queries.plain_markdown(result['error'])}{held}")
+            elif "feed" in result:
+                pass  # one line for them all, below
             elif result.get("receipt"):
                 st.caption(f"{file}: receipts, {result['rows_read']} item{'s' * (result['rows_read'] != 1)} read.")
             elif result.get("institution") == load.POSITIONS:
@@ -529,6 +532,9 @@ def import_panel() -> None:
             if result.get("left_out"):
                 st.warning(f"{queries.upload_name(result['file'])}: "
                            f"{queries.plain_markdown(load.left_out_words(result['left_out']))}")
+        from_feeds = [result for result in st.session_state.get("import_results", []) if "feed" in result]
+        if from_feeds:
+            st.caption(queries.feed_words(from_feeds))
         desk_panel()
         split_warnings()
         receipt_status()
@@ -556,7 +562,10 @@ def keep_waiting_results() -> None:
 def import_line(result: dict) -> None:
     """The box for a file that imported whole: green, or a plain notice when there was nothing in it."""
     words = queries.import_words(result, date.today(), queries.newest_positions_day())
-    (st.success if result["rows_read"] else st.info)(words)
+    if result.get("fed"):  # one comes every day
+        st.caption(words)
+    else:
+        (st.success if result["rows_read"] else st.info)(words)
 
 
 def desk_line(state: str, text: str) -> None:
@@ -686,6 +695,8 @@ def inbox_panel() -> None:
     words = [f"{waiting} file{'s' * (waiting != 1)} waiting"] if waiting else []
     words += [f"{held} held back"] if held else []
     st.caption(f"Inbox: {', '.join(words) or 'empty'}. Save exports to `` {config.INBOX_DIR} `` and they import here.")
+    for state, text in feeds.status_lines():
+        (st.warning if state == "problem" else st.caption)(queries.plain_markdown(text))
     check, retry = st.columns(2)
     if check.button("Check inbox", help="Import what is waiting in the inbox now."):
         check_inbox(clicked=True)

@@ -15,6 +15,9 @@ positions download gives every Fidelity account's value on the day it was downlo
 transactions at all. A positions download, and an OFX/QFX investment statement that lists its
 positions, also say what each account holds: those holdings go in the holdings table, and the
 account's reading is their sum, so the two always agree.
+
+The files feeds.py writes from the bank feeds come in here too (see docs/spec.md, Bank feeds). A
+charge that a feed and a bank's own file both bring is stored once, whichever comes first.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ import zipfile
 import zlib
 from collections import Counter
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import config
@@ -57,6 +60,12 @@ AMEX_ONLY_COLUMNS = {"card member", "extended details", "appears on your stateme
 # keys them: one checking account and one card, so their files never say which.
 BUILT_IN_ACCOUNTS = {"bofa": "bofa_checking", "amex": "amex"}
 BANK_NAMES = {"bofa": "Bank of America", "amex": "Amex"}  # as the page names them
+FEED = "feed"  # what detect_institution calls a file written by feeds.py; its imports row names the service
+FEED_COLUMNS = ["feed", "account", "row id", "date", "amount", "description", "balance", "since"]
+FEED_SERVICES = ("simplefin", "snaptrade")
+FED_POSITIONS = "snaptrade"  # the source of holdings and readings from a positions file feeds.py wrote
+FEED_WINDOW_DAYS = 4  # how far apart a feed and a bank's own file may date the same row
+FEED_FILE = re.compile(r"feed-(.+)-(\d{8}-\d{6})")  # the account and the moment of the fetch, in the file's name
 
 
 class LoadError(Exception):
@@ -113,6 +122,8 @@ def csv_rows(text: str) -> list[list[str]]:
 
 def detect_institution(names: set[str]) -> str | None:
     """Which institution a header row belongs to, judged by the columns it names."""
+    if names == set(FEED_COLUMNS):
+        return FEED
     if {"run date", "account", "action", "amount"} <= names:
         return "fidelity"
     if {"account name", "current value"} <= names:
@@ -497,9 +508,12 @@ def write_readings(connection: sqlite3.Connection, readings: list[dict], source:
     there unchanged."""
     written = unchanged = 0
     for reading in readings:
-        stored = connection.execute("SELECT balance FROM balances WHERE account = ? AND as_of = ?",
+        stored = connection.execute("SELECT balance, source FROM balances WHERE account = ? AND as_of = ?",
                                     (reading["account"], reading["as_of"])).fetchone()
         if stored and round(stored[0], 2) == round(reading["balance"], 2):
+            if stored[1] in FEED_SERVICES and source not in FEED_SERVICES:  # the bank's own file says so now
+                connection.execute("UPDATE balances SET source = ? WHERE account = ? AND as_of = ?",
+                                   (source, reading["account"], reading["as_of"]))
             unchanged += 1
             continue
         connection.execute(
@@ -622,6 +636,222 @@ def insert_new(connection: sqlite3.Connection, transactions: list[dict], ids: li
     return new
 
 
+# ---------------------------------------------------------------- bank feeds
+
+
+def parse_feed(rows: list[list[str]], header_index: int) -> dict:
+    """A file feeds.py wrote, one account's rows from one fetch: {"service", "account", "since",
+    "rows" (transactions with their "feed_id"), "reading" (None without a balance line)}. The
+    service is None for a file with no lines. Its LoadErrors never quote an amount or a merchant,
+    since nobody reads these files."""
+    columns = column_positions(rows[header_index])
+    found: dict = {"service": None, "account": None, "since": None, "rows": [], "reading": None}
+    seen: dict[str, dict] = {}
+    for number, row in enumerate(rows[header_index + 1:], start=header_index + 2):
+        if not any(text.strip() for text in row):
+            continue
+        if len(row) != len(rows[header_index]):
+            raise LoadError(f"row {number}: it doesn't have as many cells as the header")
+        line = {name: row[position].strip() for name, position in columns.items()}
+        source = (line["feed"], line["account"], parse_date(line["since"]))
+        if found["service"] is None:
+            if source[0] not in FEED_SERVICES:
+                raise LoadError(f"row {number}: its Feed isn't one this app knows")
+            if source[1] not in config.ACCOUNTS:
+                raise LoadError(f"the account {source[1]!r} isn't among your accounts: add it to accounts.toml, "
+                                "or match the feed again (uv run feeds.py match)")
+            if source[2] is None:
+                raise LoadError(f"row {number}: its Since isn't a date")
+            found |= dict(zip(("service", "account", "since"), source))
+        elif source != (found["service"], found["account"], found["since"]):
+            raise LoadError(f"row {number}: it has another Feed, Account or Since than the first row")
+        day = parse_date(line["date"])
+        value = parse_number(line["amount"] if line["row id"] else line["balance"])
+        if day is None or value is None:
+            raise LoadError(f"row {number}: its {'date' if day is None else 'amount'} can't be read")
+        value = round(value, 2) + 0.0  # no -0.0
+        if line["row id"]:
+            entry = {**transaction(line["account"], day, value, line["description"]), "feed_id": line["row id"]}
+            if seen.setdefault(line["row id"], entry) is entry:
+                found["rows"].append(entry)
+            elif seen[line["row id"]] != entry:
+                raise LoadError(f"row {number}: its Row Id is another row's too")
+        elif found["reading"]:
+            raise LoadError(f"row {number}: a second balance")
+        else:
+            found["reading"] = {"account": line["account"], "as_of": day, "balance": value}
+    return found
+
+
+def closest_pairs(rows: list[dict], candidates: list[dict]) -> dict[int, dict]:
+    """Which stored row each of these rows is: {index in rows: its candidate}. A candidate ({id, date,
+    amount}) fits a row with the same amount to the cent and a date at most FEED_WINDOW_DAYS away, or its
+    own "within" days; one with a "description" needs the same one. The closest dates pair
+    first, each row and each stored row once, so equal charges on neighbouring days find their own.
+
+    A row left over then takes the stored row of a pair whose dates differ, when that pair's row fits
+    a stored row that is still free: charges on the 1st and 2nd that the bank dates the 5th and 6th
+    are two, though the 5th is closest to the 2nd."""
+    by_amount: dict[int, list[dict]] = {}
+    for candidate in candidates:
+        by_amount.setdefault(round(candidate["amount"] * 100), []).append(candidate)
+    fits = []  # (what sorts it, index, candidate)
+    for index, row in enumerate(rows):
+        for candidate in by_amount.get(round(row["amount"] * 100), []):
+            days = abs((date.fromisoformat(row["date"]) - date.fromisoformat(candidate["date"])).days)
+            described = candidate.get("description")
+            if days <= candidate.get("within", FEED_WINDOW_DAYS) and (
+                    described is None or normalize(described) == normalize(row["description"])):
+                order = (days, described is None, row["date"], candidate["date"], index, candidate["id"])
+                fits.append((order, index, candidate))
+    fits.sort(key=lambda fit: fit[0])
+    pairs: dict[int, dict] = {}
+    taken: dict[str, int] = {}  # a stored row's id -> the row paired with it
+    for _, index, candidate in fits:
+        if index not in pairs and candidate["id"] not in taken:
+            pairs[index] = candidate
+            taken[candidate["id"]] = index
+    fitting: dict[int, list[dict]] = {}
+    for _, index, candidate in fits:
+        fitting.setdefault(index, []).append(candidate)
+    for index in [index for index in fitting if index not in pairs]:
+        for wanted in fitting[index]:
+            other = taken[wanted["id"]]  # every stored row that fits a row left over is taken
+            free = next((candidate for candidate in fitting[other] if candidate["id"] not in taken), None)
+            if free and rows[other]["date"] != wanted["date"]:
+                pairs[index], pairs[other] = wanted, free
+                taken[wanted["id"]], taken[free["id"]] = index, other
+                break
+    return pairs
+
+
+def feed_candidates(connection: sqlite3.Connection, feed: dict) -> list[dict]:
+    """The stored rows a feed file's new rows could be, for closest_pairs: those a bank's own file
+    brought and no feed row is yet, and those whose feed rows are gone from the service.
+
+    Gone means that none of a row's feed ids is in this file, though the file covers its day: from
+    Since to the file's newest row, as an older file says nothing about later days. When the
+    file has none of the ids it should have, the account was connected again and every id is new: then a
+    date a few days off still fits, and so do the days before Since that the file has rows for (a card's
+    row is dated before it posted). Otherwise only one on the same day does, so a row the service
+    left out for once is never taken for the next equal charge."""
+    account, in_file = feed["account"], {row["feed_id"] for row in feed["rows"]}
+    first, last = min(row["date"] for row in feed["rows"]), max(row["date"] for row in feed["rows"])
+    known = connection.execute(
+        "SELECT f.feed_id, f.id, f.date, f.description, t.amount FROM feed_rows AS f JOIN transactions AS t ON t.id = f.id"
+        " WHERE f.account = ?", (account,)).fetchall()
+    present = {row_id for feed_id, row_id, *_ in known if feed_id in in_file}
+    expected = any(feed["since"] <= day <= last for _, _, day, _, _ in known)
+    connected_again = expected and not present
+    start = min(first, feed["since"]) if connected_again else feed["since"]
+    gone = [{"id": row_id, "date": day, "description": description, "amount": amount,
+             "within": FEED_WINDOW_DAYS if connected_again else 0}
+            for _, row_id, day, description, amount in known if row_id not in present and start <= day <= last]
+    from_files = connection.execute(
+        "SELECT id, date, amount FROM transactions WHERE account = ? AND date BETWEEN date(?, ?) AND date(?, ?)"
+        " AND id NOT IN (SELECT id FROM feed_rows WHERE account = ?)",
+        (account, first, f"-{FEED_WINDOW_DAYS} days", last, f"+{FEED_WINDOW_DAYS} days", account)).fetchall()
+    return gone + [{"id": row_id, "date": day, "amount": amount} for row_id, day, amount in from_files]
+
+
+def insert_feed_rows(connection: sqlite3.Connection, feed: dict, imported_at: str) -> int:
+    """Store a feed file's rows that aren't stored yet and note which stored row each one is;
+    return how many were new. A row that is already here keeps its date, text and id."""
+    known = {feed_id for (feed_id,) in connection.execute(
+        "SELECT feed_id FROM feed_rows WHERE account = ?", (feed["account"],))}
+    rows = [row for row in feed["rows"] if row["feed_id"] not in known]
+    if not rows:
+        return 0
+    pairs = closest_pairs(rows, feed_candidates(connection, feed))
+    links = []
+    for index, row in enumerate(rows):
+        if index in pairs:
+            row_id = pairs[index]["id"]
+            earlier = connection.execute("SELECT file_id FROM feed_rows WHERE account = ? AND id = ?",
+                                         (row["account"], row_id)).fetchone()
+            file_id = earlier[0] if earlier else row_id  # without one, a bank's own file brought the row
+        else:
+            row_id = hashlib.sha256(f"feed|{row['account']}|{row['feed_id']}".encode()).hexdigest()
+            file_id = None
+        links.append((row["account"], row["feed_id"], row_id, file_id, row["date"], row["description"]))
+    connection.executemany(
+        "INSERT INTO feed_rows (account, feed_id, id, file_id, date, description) VALUES (?, ?, ?, ?, ?, ?)", links)
+    return insert_new(connection, rows, [link[2] for link in links], imported_at)
+
+
+def stored_ids(connection: sqlite3.Connection, transactions: list[dict], ids: list[str]) -> list[str]:
+    """The ids a bank file's rows are stored under: their own (row_ids), but for a row a feed
+    brought first, which keeps the id it got then. Such a row found here for the first time is noted
+    in feed_rows, so the next file knows it. Accounts without feed rows keep every id."""
+    ids = list(ids)
+    for account in {row["account"] for row in transactions}:
+        feed_brought = connection.execute(
+            "SELECT DISTINCT f.id, f.file_id, t.date, t.amount FROM feed_rows AS f JOIN transactions AS t ON t.id = f.id"
+            " WHERE f.account = ?", (account,)).fetchall()
+        if not feed_brought:
+            continue
+        by_file_id = {file_id: row_id for row_id, file_id, _, _ in feed_brought if file_id}
+        stored = {row_id for (row_id,) in connection.execute("SELECT id FROM transactions WHERE account = ?", (account,))}
+        own = [index for index, row in enumerate(transactions) if row["account"] == account]
+        new = [index for index in own if ids[index] not in by_file_id and ids[index] not in stored]
+        pairs = closest_pairs([transactions[index] for index in new],
+                              [{"id": row_id, "date": day, "amount": amount}
+                               for row_id, file_id, day, amount in feed_brought if file_id is None])
+        for position, candidate in pairs.items():
+            file_id = ids[new[position]]
+            connection.execute("UPDATE feed_rows SET file_id = ? WHERE account = ? AND id = ?",
+                               (file_id, account, candidate["id"]))
+            by_file_id[file_id] = candidate["id"]
+        for index in own:
+            ids[index] = by_file_id.get(ids[index], ids[index])
+    return ids
+
+
+def feed_reading_counts(connection: sqlite3.Connection, feed: dict, file_name: str) -> bool:
+    """Whether a feed's balance is stored: not over one for the day from a bank's own file or typed
+    on the page, and not over a feed's own when a later fetch of the account is in already."""
+    reading = feed["reading"]
+    stored = connection.execute("SELECT source FROM balances WHERE account = ? AND as_of = ?",
+                                (reading["account"], reading["as_of"])).fetchone()
+    if stored is None:
+        return True
+    if stored[0] not in FEED_SERVICES:
+        return False
+    this = FEED_FILE.search(file_name)
+    fetches = [FEED_FILE.search(name) for (name,) in connection.execute(
+        "SELECT file FROM imports WHERE institution = ?", (feed["service"],))]
+    return not this or all(other[2] <= this[2] for other in fetches if other and other[1] == this[1])
+
+
+def yours_of_the_day(connection: sqlite3.Connection, readings: list[dict]) -> dict[str, str]:
+    """The accounts among a feed's positions whose balance of that day is from a download of yours or typed on
+    the page, with that balance's source: those keep it, with their holdings."""
+    return {reading["account"]: source for reading in readings
+            for (source,) in connection.execute("SELECT source FROM balances WHERE account = ? AND as_of = ?",
+                                                (reading["account"], reading["as_of"])) if source not in FEED_SERVICES}
+
+
+def load_feed(path: Path, connection: sqlite3.Connection, imported_at: str, rows: list[list[str]],
+              header_index: int) -> dict:
+    """Load a file feeds.py wrote; return its imports row, with "feed" (the account's key, or an
+    empty text for a file with no lines). Raises LoadError, and then stores nothing."""
+    feed = parse_feed(rows, header_index)
+    with connection:  # one database transaction per file, begun before the first look at what is stored
+        connection.execute("BEGIN IMMEDIATE")
+        new = insert_feed_rows(connection, feed, imported_at)
+        if feed["reading"] and feed_reading_counts(connection, feed, path.name):
+            write_readings(connection, [feed["reading"]], feed["service"], imported_at)
+        record = {"file": path.name, "institution": feed["service"] or FEED, "rows_read": len(feed["rows"]),
+                  "rows_new": new, "rows_duplicate": len(feed["rows"]) - new, "imported_at": imported_at}
+        connection.execute(
+            "INSERT INTO imports (file, institution, rows_read, rows_new, rows_duplicate, imported_at)"
+            " VALUES (:file, :institution, :rows_read, :rows_new, :rows_duplicate, :imported_at)", record)
+    return {**record, "feed": feed["account"] or ""}
+
+
+# ---------------------------------------------------------------- files
+
+
 def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, known: dict | None = None) -> dict:
     """Load one export and record it in imports; return that imports row. `known` is what
     formats.read_formats returns; it's read here when not given. When rows were left out for a date
@@ -638,6 +868,7 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
         raise LoadError(f"can't read it: {error}") from None
     readings: list[dict] = []
     holdings: list[dict] = []
+    fed = False  # Fidelity's positions from a bank feed
     extra: dict = {}  # what the page says about a file's holdings and the rows left out, beyond its imports row
     if ofx.is_ofx(text):
         institution = "ofx"
@@ -659,12 +890,15 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
             if taught is None:
                 raise
             return load_receipts(path, connection, imported_at, known, rows=rows, taught=taught)
+        if institution == FEED and not layout:
+            return load_feed(path, connection, imported_at, rows, header_index)
         if layout and institution in {*PARSERS, POSITIONS}:  # a layout may be called what a built-in reader is
             institution += " (taught)"
         if layout:
             transactions = parse_layout(rows, header_index, layout)
         elif institution == POSITIONS:
             transactions = []
+            fed = "feed" in column_positions(rows[header_index])  # written by feeds.py, not downloaded
             holdings, read, skipped, unread = parse_positions(rows, header_index)
             as_of = positions_date(path.name, rows, header_index) or imported_at[:10]
             for holding in holdings:
@@ -673,6 +907,8 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
             extra = {"as_of": as_of, "accounts": len(readings), "skipped": skipped}
             if skipped:  # so the page can add them and import the file again
                 extra |= {"path": str(path), "matched": sorted({*unread, *(holding["account"] for holding in holdings)})}
+            if fed:
+                extra["fed"] = True
             if unread:
                 extra["unread"] = [f"{name} in {config.ACCOUNTS[account]['name']}"
                                    for account, names in unread.items() for name in names]
@@ -692,17 +928,26 @@ def load_file(path: Path, connection: sqlite3.Connection, imported_at: str, know
                 extra["left_out"] = left_out
     ids = row_ids(transactions)
     with connection:  # one database transaction per file: all of it or none of it
+        connection.execute("BEGIN IMMEDIATE")  # another import can't store a row between the look and the insert
+        ids = stored_ids(connection, transactions, ids)
         if institution == "bofa":
             readings = without_older(connection, readings, transactions, ids)
         new = insert_new(connection, transactions, ids, imported_at)
-        written, unchanged = write_readings(connection, readings, institution.replace(" ", "_"), imported_at)
-        write_holdings(connection, holdings, institution.replace(" ", "_"), imported_at)
+        source = FED_POSITIONS if fed else institution.replace(" ", "_")
+        kept = yours_of_the_day(connection, readings) if fed else {}
+        if kept:
+            readings = [reading for reading in readings if reading["account"] not in kept]
+            holdings = [holding for holding in holdings if holding["account"] not in kept]
+            extra["kept"] = len(kept)
+            extra["downloaded"] = "fidelity_positions" in kept.values()  # that day went to analyst-desk already
+        written, unchanged = write_readings(connection, readings, source, imported_at)
+        write_holdings(connection, holdings, source, imported_at)
         record = {
             "file": path.name,
             "institution": institution,
             "rows_read": read if institution == POSITIONS else len(transactions),
             "rows_new": written if institution == POSITIONS else new,
-            "rows_duplicate": unchanged if institution == POSITIONS else len(transactions) - new,
+            "rows_duplicate": unchanged + len(kept) if institution == POSITIONS else len(transactions) - new,
             "imported_at": imported_at,
         }
         connection.execute(

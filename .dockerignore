@@ -21,6 +21,8 @@
 **/accounts.toml
 **/categories.toml
 **/formats.toml
+**/feeds.toml
+**/feeds_status.json
 **/.env
 **/.env.*
 

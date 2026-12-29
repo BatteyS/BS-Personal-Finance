@@ -1,5 +1,6 @@
 # The page on a home server, behind a reverse proxy (for example Caddy) that lets only your home
-# network in. One container: the proxy reaches the page on the port published below, and the
+# network in. Two containers of one image: the page, and the bank feeds, which publish no port and do
+# nothing until they are set up (README.md, Bank feeds). The proxy reaches the page on the port published below, and the
 # proxy's access rule is the only guard, so publish the port to the proxy and to nothing else.
 #
 # Settings come from a .env file beside this one (deploy/env.example shows it): the address the
@@ -19,14 +20,27 @@ services:
       # No default on purpose: whether the proxy runs on the host or in a container decides the
       # address (deploy/env.example says which).
       - "${FINANCE_BIND:?set FINANCE_BIND in .env (deploy/env.example)}:8501"
-    environment:
+    environment: &environment
       FINANCE_DATA_DIR: /data
       # The page's "today": on UTC, a container's own time, an evening in the US is already tomorrow.
       TZ: ${FINANCE_TZ:-America/Chicago}
       # The name the page is reached by, which the page answers besides localhost (deploy/env.example).
       FINANCE_ALLOWED_HOSTS: ${FINANCE_ALLOWED_HOSTS:?set FINANCE_ALLOWED_HOSTS in .env (deploy/env.example)}
-    volumes:
+    volumes: &volumes
       # finance.db, exports/, rules.csv, budget.toml and accounts.toml: everything personal.
       # Exports reach the inbox by upload in the page's sidebar.
       - ${FINANCE_DATA:?set FINANCE_DATA in .env (deploy/env.example)}:/data
+    restart: unless-stopped
+
+  # Fetches bank data each morning into the page's inbox (feeds.py). It runs the image built above,
+  # with the same settings and data folder, and never asks a registry for it.
+  feeds:
+    image: finance-tracker
+    pull_policy: never
+    container_name: finance-feeds
+    command: ["/app/.venv/bin/python", "feeds.py", "run"]
+    environment: *environment
+    volumes: *volumes
+    healthcheck:
+      disable: true  # the image's own asks the page, which doesn't run here
     restart: unless-stopped

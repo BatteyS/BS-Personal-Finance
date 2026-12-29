@@ -26,6 +26,10 @@ accounts.toml
 categories.toml
 formats.toml
 
+# The bank feeds' keys, and how their last fetch went.
+feeds.toml
+feeds_status.json
+
 # Other formats the banks export, and an order history as Amazon sends it.
 *.[xX][lL][sS]
 *.[xX][lL][sS][xX]

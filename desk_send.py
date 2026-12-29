@@ -381,8 +381,8 @@ def after_import(paths: list[Path], results: list[dict]) -> None:
         for path in paths:
             result = by_name.get(path.name)
             imported = result is not None and "error" not in result
-            if imported and result.get("institution") != load.POSITIONS:
-                continue
+            if imported and (result.get("institution") != load.POSITIONS or result.get("downloaded")):
+                continue  # a feed's day isn't sent over the one from your own download
             if imported:
                 try:
                     export = read_export(path)

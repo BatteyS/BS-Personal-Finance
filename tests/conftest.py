@@ -25,6 +25,7 @@ import pytest
 
 import config  # noqa: E402  (reads the two settings above)
 import export_public  # noqa: E402
+import feeds  # noqa: E402
 import fund_prices  # noqa: E402
 import updates  # noqa: E402
 
@@ -54,6 +55,10 @@ def test_accounts(monkeypatch, tmp_path, request):
         raise OSError("no network in tests")
 
     monkeypatch.setattr(fund_prices, "fetch", no_answer)
+    # Nor SimpleFIN or SnapTrade, and none reads or writes the data folder's keys.
+    monkeypatch.setattr(feeds, "open_url", lambda request: no_answer(None, None))
+    monkeypatch.setattr(feeds, "SETTINGS_PATH", tmp_path / "feeds.toml")
+    monkeypatch.setattr(feeds, "STATUS_PATH", tmp_path / "feeds_status.json")
     # Nor does a page start fetch from git, as it does on main; test_updates.py checks made-up repositories.
     if request.path.name != "test_updates.py":
         monkeypatch.setattr(updates, "check", lambda root=None: None)

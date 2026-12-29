@@ -326,6 +326,19 @@ def test_the_inbox_sends_what_it_imports(desk, monkeypatch):
     assert result["desk_state"] == "sent" and desk.received[-1][2] == SHARED
 
 
+def test_a_bank_feeds_day_isnt_sent_over_your_own(tmp_path, desk):
+    actions.import_files([export(tmp_path)])
+    fed = export(tmp_path, [line + "snaptrade" for line in ROWS], "feed_" + NAME, HEADER + ",Feed")
+    [result] = actions.import_files([fed])
+    assert result["kept"] and "desk" not in result and len(desk.received) == 1
+
+
+def test_a_typed_balance_doesnt_keep_a_feeds_day_from_the_desk(tmp_path, desk):
+    actions.record_balance("fidelity_roth", date(2026, 11, 7), 210)
+    [result] = actions.import_files([export(tmp_path, [line + "snaptrade" for line in ROWS], header=HEADER + ",Feed")])
+    assert result["kept"] == 1 and result["desk_state"] == "sent" and len(desk.received) == 1
+
+
 def test_a_failure_in_sending_never_fails_the_import(tmp_path, desk, monkeypatch):
     monkeypatch.setattr(desk_send, "read_export", lambda path: 1 / 0)
     [result] = actions.import_files([export(tmp_path)])

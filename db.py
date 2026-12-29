@@ -126,9 +126,23 @@ CREATE TABLE IF NOT EXISTS holdings (
     recorded_at TEXT NOT NULL,
     PRIMARY KEY (account, as_of, line)
 );
+
+-- Which stored row each row of a bank feed is (docs/spec.md, Bank feeds). id is transactions.id. file_id
+-- is the id the same row has in a bank's own file, NULL while only the feed brought it. date and
+-- description are the feed's own, which the stored row may have from the bank's file instead: a
+-- service that gives its rows new ids is recognized by them.
+CREATE TABLE IF NOT EXISTS feed_rows (
+    account TEXT NOT NULL,
+    feed_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    file_id TEXT,
+    date TEXT NOT NULL,
+    description TEXT NOT NULL,
+    PRIMARY KEY (account, feed_id)
+);
 """
 TABLES = {"transactions", "accounts", "imports", "balances", "holdings", "splits", "receipts", "receipt_items",
-          "receipt_problems"}
+          "receipt_problems", "feed_rows"}
 
 # The rows a receipt has itemized: matched, with its items stored. The rules, Uncategorized and the
 # Itemize picker leave these to the receipt.

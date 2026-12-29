@@ -49,6 +49,8 @@ jobs:
           test -f "$RUNNER_TEMP/data/finance.db"
       - name: The rules run in the image, as every import runs them
         run: docker exec page /app/.venv/bin/python -c "import actions; actions.rerun_rules()"
+      - name: The bank feeds start in the image
+        run: docker run --rm finance-tracker /app/.venv/bin/python feeds.py status
       - name: What the page printed
         if: always()
         run: docker logs page || true

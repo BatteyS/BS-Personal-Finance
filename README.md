@@ -8,7 +8,7 @@ A monthly check of your money from three bank exports: Fidelity, Bank of America
 
 Green when all three hold, red with the reason when one doesn't. Below the answer: where the month went (a ring of spending by category, with each category's biggest line items), brokerage so far this year, a twelve-month trend, and the transactions still waiting for a category. A budget tab rebuilds your monthly budget from your salary, with federal, Illinois and payroll taxes worked out, and a Budget vs actual tab sets it against what you spent.
 
-Everything stays on your machine: your transactions, budget and rules live in a `data/` folder that git never tracks. (The S&P 500 line asks Yahoo Finance for one fund's prices; see **All in S&P 500** below.)
+Everything stays on your machine: your transactions, budget and rules live in a `data/` folder that git never tracks. (The S&P 500 line asks Yahoo Finance for one fund's prices; see **All in S&P 500** below. Bank feeds, off until you set them up, bring your data in through two services; see [Bank feeds](#bank-feeds-optional).)
 
 ## Get started
 
@@ -66,7 +66,7 @@ The quickest start is to import an export from your bank: the first time, the pa
 
 ## On a server
 
-The page can run as one container on a home server too, so the server can be headless and the Mac can sleep. It sits behind a reverse proxy such as Caddy that answers only your home network (for example over a VPN like WireGuard): that access rule is the only guard, there is no login page, and the page's port is published to the proxy and to nothing else. With Docker on the server, a reverse proxy and a clone of this repository:
+The page can run in a container on a home server too, so the server can be headless and the Mac can sleep. It sits behind a reverse proxy such as Caddy that answers only your home network (for example over a VPN like WireGuard): that access rule is the only guard, there is no login page, and the page's port is published to the proxy and to nothing else. With Docker on the server, a reverse proxy and a clone of this repository:
 
 1. Copy `deploy/env.example` to `.env` beside `docker-compose.yml` and fill it in: the address the page's port is published on (`127.0.0.1:8501` for a proxy on the same host, the host's home-network address for a proxy in a container), the name the page is reached by (for example `finance.example.com`), your time zone (`FINANCE_TZ`, US Central unless you set it) and where the data folder lives. The data folder must belong to user id 1000, which the page runs as.
 2. **Moving from a laptop?** Bring its whole data folder, before the first start. Balances you typed with **Record a balance** live only in `finance.db`, so importing the exports again would lose them. First stop every page on the laptop (`uv run phone_cleanup.py` if phone access was ever on, and close the page). Then copy the folder from your copy on the laptop, leaving out `inbox` and `phone.json`; the leading `/` keeps each exclusion to the top of the folder:
@@ -94,6 +94,29 @@ analyst-desk is a program of the author's own, for following investments; this p
 After an import, the line under the file says what happened, for example **Sent to analyst-desk: 14 positions in 4 accounts as of Nov 7.** What leaves is a message built field by field: the day and, for each holding in a brokerage, retirement or health savings account, a label made from the account's kind (Brokerage, 401(k), Roth IRA, IRA, HSA), the symbol, quantity, price, value and cost basis. Never account numbers or names, descriptions, the other columns, the file, cash management accounts or anything from a bank or card. A symbol that isn't a ticker, option or CUSIP goes as OTHER1, OTHER2.
 
 Nothing is sent when something looks like an account number, a needed column is gone, the file has no date, a Current Value in an investment account can't be read, another file of the same day couldn't be imported, or an account isn't set up yet (click **Add them**, and save the form that opens at the top of the page). If the other computer doesn't answer, the message waits in the data folder and goes again when you next open the page, or on **Send now**. The same file twice changes nothing there, and a later upload of a day replaces that day. It is plain HTTP, for your home network only. The page has no sign-in, so anyone who can upload a file here can change what analyst-desk shows.
+
+## Bank feeds (optional)
+
+The page can get its bank data by itself instead of from files: Fidelity through [SnapTrade](https://snaptrade.com/personal), and your bank and card through [SimpleFIN Bridge](https://beta-bridge.simplefin.org). Both only read. A small program, `feeds.py`, asks them once a morning and puts ordinary files into the page's inbox, which the page imports the next time you open it. Files you download by hand still work, and a transaction that comes both ways counts once.
+
+**Who sees what.** You sign in to your bank on the services' own pages, never here. SnapTrade then sees your Fidelity accounts, positions and transactions; SimpleFIN, with the company it gets its data from, sees those of the bank and card you connect. Neither gets anything from this page. Their keys are kept in `feeds.toml` in the data folder, readable only by its owner: whoever has that file can read those accounts, but not move money.
+
+1. Make an account at each service and connect your bank there. At SnapTrade, turn on two-factor sign-in and make a personal API key. At SimpleFIN, make a setup token.
+2. Hand over the keys. Each command asks for its key without showing it:
+
+   ```bash
+   uv run feeds.py connect simplefin
+   uv run feeds.py connect snaptrade
+   ```
+
+   On a server, write `docker compose exec feeds /app/.venv/bin/python feeds.py` in place of `uv run feeds.py`, here and below.
+3. `uv run feeds.py match` lists the accounts at each service and asks which of yours each one is. This screen shows names, so keep it to yourself.
+4. `uv run feeds.py compare` holds what the services have against what you've imported from files: how many rows are in both, and whether signs, dates, categories, balances and holdings agree. It prints no names, amounts or merchants, and changes nothing but a sign that is clearly the wrong way round, which it says.
+5. `uv run feeds.py on` starts them, each account from a week before its last transaction on the page. `off` stops them. Either takes account keys from `accounts.toml` to do only those.
+
+On a server, the second container (`feeds`) fetches from about 6 in the morning, and up to three more times that day when something failed. On a laptop, run `uv run feeds.py fetch` when you want one. The page's sidebar says when the last good fetch was, and what to do when a bank needs a new sign-in; `uv run feeds.py status` says the same. If you delete a connection and make a new one, its accounts have new ids: run `match` again and pick the same account, which keeps its settings.
+
+Fidelity's positions come as one file for all its accounts, or not at all when one of them is missing that day. Pending charges never come; they arrive once posted.
 
 ## Updating
 
@@ -164,6 +187,8 @@ Moves between your own accounts (a card payment, cash to brokerage) are matched 
 | `desk.url`, `desk.token` | Only if you send positions to analyst-desk: its address and token |
 | `fund_prices.json` | FXAIX's daily prices, for the **All in S&P 500** line; made again when it's gone |
 | `desk_outbox.json` | The positions message that waits until analyst-desk accepts it (holdings, no account numbers) |
+| `feeds.toml` | Only with bank feeds: the services' keys and which account there is which of yours. Never share it |
+| `feeds_status.json` | When each bank feed last worked, and what is wrong with it |
 | `inbox/` | Exports waiting to import, and `held/` for any the page couldn't import by itself |
 | `formats.toml` | The layouts of other banks' files, and which account an OFX file belongs to |
 | `phone.json` | Left over from phone access, which was removed on 18 Dec 2026. `phone_cleanup.py` reads it to take phone access down, so delete it only after that has run (see **Phone access was removed** above) |
