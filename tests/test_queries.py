@@ -16,6 +16,8 @@ import categorize
 import config
 import db
 import queries
+import test_net_worth
+from test_receipts_ui import app
 
 
 
@@ -29,15 +31,7 @@ def round_caps(monkeypatch):
 
 def database(tmp_path: Path, *rows: tuple) -> Path:
     """A database holding (id, account, date, amount, description, category, transfer_id) rows."""
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    path = tmp_path / "finance.db"
-    with closing(db.connect(path)) as connection, connection:
-        connection.executemany(
-            "INSERT INTO transactions (id, account, date, amount, description, category, transfer_id, month, imported_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'test')",
-            [(*row[:7], row[2][:7]) for row in rows],
-        )
-    return path
+    return test_net_worth.database(tmp_path, [row[:7] for row in rows])
 
 
 def to_brokerage(amount: float, day: str = "2026-10-20", prefix: str = "b") -> tuple:
@@ -337,9 +331,7 @@ def test_add_rule_refuses_a_rule_that_matches_none_of_its_rows(tmp_path):
     assert categorize.read_rules(path)[-1]["pattern"] == "7-ELEVEN"
 
 
-def test_an_import_with_broken_rules_keeps_the_rows_visible(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
-    monkeypatch.setattr(config, "RULES_PATH", tmp_path / "rules.csv")
+def test_an_import_with_broken_rules_keeps_the_rows_visible(tmp_path):
     (tmp_path / "rules.csv").write_text("pattern,category,match\nCOSTCO,snacks,contains\n", encoding="utf-8")
     export = tmp_path / "activity.csv"
     export.write_text("Date,Description,Amount\n10/03/2026,COSTCO WHSE #0123,210.00\n", encoding="utf-8")
@@ -372,8 +364,6 @@ def test_add_rule_appends_and_a_bad_rule_changes_nothing(tmp_path):
 
 
 def test_the_page_renders_its_five_tabs(tmp_path, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
     path = database(
         tmp_path, *ON_PACE, *to_brokerage(1850.0),
         ("i1", "bofa_checking", "2026-10-15", 3000.0, "ACME PAYROLL", "income", None),
@@ -381,13 +371,8 @@ def test_the_page_renders_its_five_tabs(tmp_path, monkeypatch):
         ("u1", "amex", "2026-10-04", -12.0, "CORNER CAFE 00042", "uncategorized", None),
     )
     monkeypatch.setattr(config, "DB_PATH", path)
-    monkeypatch.setattr(config, "RULES_PATH", tmp_path / "rules.csv")
-    monkeypatch.setattr(config, "EXPORTS_DIR", tmp_path / "exports")
-    monkeypatch.setattr(config, "BUDGET_PATH", tmp_path / "budget.toml")
-    dashboard = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 
-    page = AppTest.from_file(dashboard, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     assert [tab.label for tab in page.tabs] == ["This month", "Net worth", "Budget vs actual", "Budget", "Assumptions & taxes"]
     assert page.tabs[0].success[0].value == "October 2026: +$1,850 to brokerage"
     assert [heading.value for heading in page.tabs[0].subheader] == [
@@ -401,23 +386,18 @@ def test_the_page_renders_its_five_tabs(tmp_path, monkeypatch):
     assert "Tax calculation (annual)" in [heading.value for heading in page.tabs[4].subheader]
 
     shutil.copyfile(budget.BUDGET_EXAMPLE, tmp_path / "budget.toml")
-    page = AppTest.from_file(dashboard, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     comparison = page.tabs[2].table[0].value.set_index("Category")
     assert comparison.loc["Groceries", "Spent in Oct"] == "$210"
     assert comparison.loc["Groceries", "Oct, under or over"] == "$140 under"  # 350 budgeted
 
 
 def test_a_month_of_a_year_without_caps_shows_everything_but_the_verdict(tmp_path, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
     path = database(tmp_path, *to_brokerage(100.0, "2025-12-20"),
                     ("g1", "amex", "2025-12-03", -420.0, "GROCERY TOWN", "groceries", None),
                     ("u1", "amex", "2025-12-04", -40.0, "PET SHOP", "uncategorized", None))
-    for name, value in {"DB_PATH": path, "RULES_PATH": tmp_path / "rules.csv", "BUDGET_PATH": tmp_path / "budget.toml"}.items():
-        monkeypatch.setattr(config, name, value)
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception
+    monkeypatch.setattr(config, "DB_PATH", path)
+    page = app()
     [error] = page.tabs[0].error
     assert "No verdict for this month" in error.value and "2025" in error.value and not page.tabs[0].success
     assert [heading.value for heading in page.tabs[0].subheader] == [

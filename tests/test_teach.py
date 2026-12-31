@@ -166,14 +166,9 @@ def test_a_file_name_gives_its_words_without_digits():
 
 
 def test_the_page_teaches_a_file_it_does_not_know(tmp_path):
-    from streamlit.testing.v1 import AppTest
-
     path = write(tmp_path, "20261101-090000_Chase1234_Activity.csv", CARD)
     [unknown] = actions.import_files([path])
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = [unknown]
-    page.run()
-    assert not page.exception
+    page = open_page([unknown])
     assert page.subheader[0].value == "Teach this file"
     page.text_input(key=f"csv_{unknown['file']}_name").set_value("Chase Freedom").run()
     assert page.dataframe[1].value["amount"].tolist() == [-12.5, 250.0, -30.0]  # the preview
@@ -656,15 +651,10 @@ def test_errors_name_the_real_file_not_the_trial(tmp_path):
 
 
 def test_the_page_teaches_a_first_card_with_nothing_set_up(first_run, tmp_path):
-    from streamlit.testing.v1 import AppTest
-
     path = write(tmp_path, "20261106-145847_Chase0000_Activity20261106.CSV", CARD)
     [unknown] = actions.import_files([path])
     prefix = f"csv_{unknown['file']}"
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = [unknown]
-    page.run()
-    assert not page.exception
+    page = open_page([unknown])
     assert page.selectbox(key=f"{prefix}_account").options == ["A new account…"]  # no example accounts
     page.text_input(key=f"{prefix}_name").set_value("Rewards Card").run()
     assert page.selectbox(key=f"{prefix}_payer").options == ["None of these"]  # nothing of yours pays it yet
@@ -677,14 +667,9 @@ def test_the_page_teaches_a_first_card_with_nothing_set_up(first_run, tmp_path):
 def test_a_page_running_code_from_before_an_update_asks_for_a_restart(tmp_path, monkeypatch):
     """After an update, dashboard.py is read fresh but the other modules in memory are the old
     ones: here, an actions module without your_accounts, as v1.3's was."""
-    from streamlit.testing.v1 import AppTest
-
     [unknown] = actions.import_files([write(tmp_path, "card.csv", CARD)])
     monkeypatch.delattr(actions, "your_accounts")
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = [unknown]
-    page.run()
-    assert not page.exception
+    page = open_page([unknown])
     assert any("needs a restart" in warning.value for warning in page.warning)
     assert page.button(key="restart_stale").label == "Restart"
 
@@ -944,14 +929,9 @@ def test_an_account_learned_by_its_whole_name_does_not_swallow_a_later_one(start
 
 
 def test_the_page_asks_what_each_fidelity_account_is(started_by_the_page, tmp_path):
-    from streamlit.testing.v1 import AppTest
-
     [unknown] = actions.import_files([write(tmp_path, "20261127-090000_Accounts_History.csv", FIDELITY_HISTORY)])
     prefix = f"fidelity_{unknown['file']}"
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = [unknown]
-    page.run()
-    assert not page.exception
+    page = open_page([unknown])
     assert page.subheader[0].value == "Add 5 Fidelity accounts"
     assert any("Fidelity accounts not among yours yet" in warning.value for warning in page.warning)
     row = {label: f"{prefix}_{load.normalize(label)}" for label in FIDELITY_LABELS}
@@ -972,16 +952,12 @@ def test_the_page_asks_what_each_fidelity_account_is(started_by_the_page, tmp_pa
 def test_saving_one_fidelity_form_imports_the_other_files_waiting_on_the_same_accounts(started_by_the_page, tmp_path):
     """Two downloads and a positions file in one upload, all naming accounts that aren't yours yet.
     Answering the first form imports the others too, so no stale form is left to add them twice."""
-    from streamlit.testing.v1 import AppTest
-
     files = [write(tmp_path, "Oct.csv", FIDELITY_HISTORY), write(tmp_path, "Sep.csv", FIDELITY_HISTORY),
              write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv", POSITIONS)]
     results = actions.import_files(files)
     assert [result.get("unknown") for result in results] == ["fidelity", "fidelity", None]
     assert results[2]["skipped"] == ["Individual - TOD", "Kids Savings"]
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = results
-    page.run()
+    page = open_page(results)
     assert page.subheader[0].value == "Add 5 Fidelity accounts"
     page.button(key="fidelity_Oct.csv_save").click().run()
     assert not page.exception
@@ -997,13 +973,9 @@ def test_an_answer_stays_with_its_account_when_another_form_shortens_the_list(st
     """Oct names Rollover IRA and Kids Savings, Sep only Rollover IRA. Saving Sep's form adds Rollover
     IRA, so Oct's form then asks only about Kids Savings, and shows what it shows for Kids Savings,
     not what was on the row above it."""
-    from streamlit.testing.v1 import AppTest
-
     oct_file = write(tmp_path, "Oct.csv", history(DIVIDEND.format("Rollover IRA"), DIVIDEND.format("Kids Savings")))
     sep_file = write(tmp_path, "Sep.csv", history(DIVIDEND.format("Rollover IRA")))
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = actions.import_files([oct_file, sep_file])
-    page.run()
+    page = open_page(actions.import_files([oct_file, sep_file]))
     page.text_input(key="fidelity_Oct.csv_KIDS SAVINGS_name").set_value("College fund").run()
     page.button(key="fidelity_Sep.csv_save").click().run()
     assert not page.exception
@@ -1019,13 +991,9 @@ def test_a_fresh_install_keeps_what_every_waiting_file_matched(first_run, tmp_pa
     """Two downloads on a fresh install, each with one account the example doesn't know and one it
     does. Starting accounts.toml from the first form keeps the example accounts both matched, so
     the second imports without asking again."""
-    from streamlit.testing.v1 import AppTest
-
     oct_file = write(tmp_path, "Oct.csv", history(DIVIDEND.format("Rollover IRA"), DIVIDEND.format("Individual - TOD")))
     sep_file = write(tmp_path, "Sep.csv", history(DIVIDEND.format("Rollover IRA"), DIVIDEND.format("ROTH IRA")))
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = actions.import_files([oct_file, sep_file])
-    page.run()
+    page = open_page(actions.import_files([oct_file, sep_file]))
     page.button(key="fidelity_Oct.csv_save").click().run()
     assert not page.exception
     assert not [result for result in page.session_state["import_results"] if result.get("unknown")]
@@ -1052,15 +1020,10 @@ def test_a_skipped_account_written_two_ways_is_named_once(tmp_path):
 
 
 def test_accounts_a_positions_file_skipped_can_be_added_from_the_sidebar(tmp_path):
-    from streamlit.testing.v1 import AppTest
-
     [result] = actions.import_files([write(tmp_path, "Portfolio_Positions_Nov-02-2026.csv", POSITIONS)])
     assert (result["skipped"], result["matched"]) == (["Kids Savings"], ["fidelity_brokerage"])
     prefix = f"fidelity_{result['file']}"
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = [result]
-    page.run()
-    assert not page.exception
+    page = open_page([result])
     assert not [heading for heading in page.subheader if heading.value.startswith("Teach")]  # only when asked
     page.button(key=f"add_{result['file']}").click().run()
     assert page.subheader[0].value == "Add a Fidelity account"
@@ -1169,8 +1132,6 @@ def test_rows_filed_under_bofa_checking_before_are_found_again(first_run, tmp_pa
     and balances under an account that isn't yours, out of Net worth. The next Bank of America file
     asks for the account on the page; adding it, under the same key, finds them again, with
     nothing counted twice."""
-    from streamlit.testing.v1 import AppTest
-
     actions.import_files([write(tmp_path, "stmt.csv", BOFA_STATEMENT)])
     (tmp_path / "accounts.toml").write_text(actions.FIRST_ACCOUNTS + actions.account_block(
         {"key": "rewards_card", "name": "Rewards Card", "institution": "chase", "kind": "credit"}), encoding="utf-8")
@@ -1181,10 +1142,7 @@ def test_rows_filed_under_bofa_checking_before_are_found_again(first_run, tmp_pa
     [unknown] = actions.import_files([write(tmp_path, "stmt (1).csv", BOFA_STATEMENT)])
     assert unknown["unknown"] == "bofa"
     prefix = f"bofa_{unknown['file']}"
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = [unknown]
-    page.run()
-    assert not page.exception
+    page = open_page([unknown])
     assert any("imported before are already filed under it" in caption.value for caption in page.caption)
     assert page.text_input(key=f"{prefix}_name").value == "BofA checking"
     page.button(key=f"{prefix}_save").click().run()
@@ -1200,16 +1158,11 @@ def test_the_page_adds_bank_of_america_and_amex_from_one_import(started_by_the_p
     """Two Bank of America files and an Amex one in one upload. Amex asks which account pays it,
     since nothing of yours does yet. Saving the first Bank of America form imports the other file
     too; then Amex is paid by it, as in the example, and no longer asks."""
-    from streamlit.testing.v1 import AppTest
-
     files = [write(tmp_path, "stmt.csv", BOFA_STATEMENT), write(tmp_path, "Sep.csv", BOFA_STATEMENT),
              write(tmp_path, "activity.csv", AMEX_ACTIVITY)]
     results = actions.import_files(files)
     assert [result["unknown"] for result in results] == ["bofa", "bofa", "amex"]
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = results
-    page.run()
-    assert not page.exception
+    page = open_page(results)
     assert page.subheader[0].value == "Teach these 3 files"
     assert sum("Bank of America's account isn't among yours yet" in warning.value for warning in page.warning) == 2
     assert page.selectbox(key="amex_activity.csv_payer").options == ["None of these"]  # the card pays nothing

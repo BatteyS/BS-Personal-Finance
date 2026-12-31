@@ -366,3 +366,48 @@ def test_the_page_says_what_keeps_a_category_in_use(tmp_path):
     page = app()
     assert any("Used by 1 transaction" in caption.value for caption in page.sidebar.caption)
     assert not [button for button in page.sidebar.button if button.label in ("Rename", "Remove")]
+
+
+# ---------------------------------------------------------------- unsorted deposits, which are in no category
+
+WIRE = ("wire", "bofa_checking", "2026-10-15", 4000.0, "WIRE TYPE:WIRE IN", "uncategorized")
+
+
+def test_unsorted_is_offered_nowhere_and_a_category_of_yours_may_be_called_that():
+    config.CATEGORIES_PATH.write_text('income = ["unsorted"]\n', encoding="utf-8")
+    config.RULES_PATH.write_text("pattern,category,match\nGIFT,unsorted,contains\n", encoding="utf-8")
+    config.reload_categories()
+    rows(WIRE, ("gift", "bofa_checking", "2026-10-16", 50.0, "GIFT FROM AUNT", "uncategorized"),
+         ("shop", "amex", "2026-10-17", 0.0, "CORNER SHOP", "uncategorized"))
+    actions.rerun_rules()
+    assert [queries.transaction(key)["category"] for key in ("wire", "gift")] == [config.UNSORTED, "unsorted"]
+    assert queries.income_and_spending().loc["2026-10"].tolist() == [50.0, 0.0]
+    assert config.UNSORTED not in config.all_categories()
+    page = app()
+    offered = rule_table_categories(page)
+    assert "unsorted" in offered and config.UNSORTED not in offered
+    with pytest.raises(config.CategoriesError):
+        actions.add_category(config.UNSORTED, "income")
+    with pytest.raises(config.CategoriesError, match="isn't a category"):
+        actions.map_source_category("amex", "Transfers", config.UNSORTED)
+
+
+def test_an_unsorted_deposit_is_under_between_your_accounts_and_can_be_itemized():
+    rows(WIRE)
+    actions.rerun_rules()
+    assert queries.uncategorized("2026-10").empty and queries.uncategorized_rows("2026-10").empty
+    assert [row["id"] for row in queries.moves("2026-10")["open"]["unsorted"]] == ["wire"]
+    actions.save_split("wire", [{"category": "income", "amount": 3000.0, "memo": ""}, {"category": "dining", "amount": 1000.0, "memo": ""}])
+    assert not queries.moves("2026-10")["open"]["unsorted"]
+    assert queries.income_and_spending().loc["2026-10"].tolist() == [3000.0, -1000.0]
+
+
+@pytest.mark.parametrize(("group", "words"), [
+    ({"suggested_from": "rule ACME", "source_category": "Travel"}, "suggested: rule ACME"),
+    ({"source_category": "Travel"}, "Amex: Travel"),
+    ({}, ""),
+])
+def test_what_the_why_column_says(group, words):
+    import dashboard
+
+    assert dashboard.why_words({"suggested_from": "", "source_category": "", **group}) == words

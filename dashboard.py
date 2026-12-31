@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from collections.abc import Collection
 from decimal import Decimal
@@ -255,12 +256,23 @@ TOUCH_CSS = (" @media (pointer: coarse) {"
              " [data-testid='stApp'] [data-testid='stExpandSidebarButton'] {min-width: var(--size-touch); min-height: var(--size-touch);}"
              " [data-testid='stLogoLink'] {display: inline-flex; align-items: center;"
              " min-width: var(--size-touch); min-height: var(--size-touch);}}")
+# Between your accounts: a line above each row, and the muted words beside a part's name.
+MOVES_CSS = (" [class*='st-key-moverow-'] {border-top: 1px solid var(--border); padding: var(--space-3) 0;}"
+             " [data-testid='stExpander'] :first-child > [class*='st-key-moverow-'] {border-top: none;}"
+             " [class*='st-key-moves-'] {margin-bottom: var(--space-4);}"
+             " [class*='st-key-moves-'] > :first-child {margin-bottom: var(--space-2);}"
+             " [class*='st-key-moverow-'] [data-testid='stButtonGroup'] > div {gap: var(--space-2);}"
+             " [class*='st-key-moves-'] p > strong + span {color: var(--muted); font-size: var(--text-sm); margin-left: var(--space-2);}")
 # Streamlit's own movements that a stylesheet can stop: the sidebar, a switch's knob, and values going pale while the
 # page works. (Its expanders open by script, and its toasts stand still by themselves.)
 CALM_CSS = (" @media (prefers-reduced-motion: reduce) {:is([data-testid='stSidebar'], [data-testid='stCheckbox']),"
             " :is([data-testid='stSidebar'], [data-testid='stCheckbox']) *,"
             " :is([data-testid='stElementContainer'], [role='tablist'], [data-testid='stExpander'])"
             " {transition: none !important;}}")
+# Streamlit only moves the closed sidebar off the screen, where Tab still went through its buttons. Hidden, it is
+# passed over; its own slide (0.3 seconds) ends first.
+CLOSED_CSS = (" [data-testid='stSidebar'][data-collapsed='true'] {visibility: hidden;"
+              " transition: transform 0.3s, min-width 0.3s, max-width 0.3s, visibility 0s 0.3s;}")
 # What moves, by the design system's motion rules. A change of tab, of Personal or Finance, or of the Budget's Edit
 # section slides the new content in from the side the row runs to: the head script finds the rows below and sets
 # --pf-from and --pf-dim. Streamlit takes the old content away at once, so only the new can move. Each section has a
@@ -413,8 +425,16 @@ for (const [tag, attrs] of [
     # the tab rule and the text selection in that fill, and the charts' text in the page's ink instead of Streamlit's own blue-grays.
     # The version (version_line) is lifted out of the sidebar's flow into its header row, between the
     # monogram and the collapse button, level with the monogram, in the headings' monospace.
+    # Scroll bars wear the design system's colors at the browser's normal width. Streamlit makes every one thin, and
+    # clear until the pointer is over it, with rules on * and *:hover, so inheriting from :root is not enough. The width
+    # stays on a bare *, so the rows whose bar Streamlit hides (scrollbar-width: none, on a class) keep it hidden.
+    # A data table's own bars stay thin: Streamlit fits the table's height without them, and a wider one covers the last row.
+    # An open dropdown list lies outside the app's own box, where Streamlit sets no color scheme, so light-dark() gave it
+    # light's colors on a dark page: :root follows the computer's setting, as the theme does.
     # Every color, font and size here is a design-system variable (tokens.py puts them on :root).
     st.markdown("<style>" + tokens.css() +
+                " :root {color-scheme: light dark;} *, *:hover {scrollbar-color: var(--border-strong) var(--bg);} * {scrollbar-width: auto;}"
+                " .dvn-scroller {scrollbar-width: thin;}"
                 " [data-testid='stMainBlockContainer'] {padding-top: var(--space-10); padding-bottom: var(--space-8);}"
                 " [data-testid='stSidebarUserContent'] [data-testid='stElementContainer']:has(.pf-version)"
                 " {position: absolute; top: 0; left: 2.75rem; right: 3.5rem; width: auto !important; height: 3.75rem;}"
@@ -438,7 +458,7 @@ for (const [tag, attrs] of [
                 " ::selection {background: var(--accent-fill); color: var(--on-accent);}"
                 " [data-testid='stPlotlyChart'] :is(.slicetext, .annotation-text-g, .legend) text {fill: var(--text) !important;}"
                 " [data-testid='stPlotlyChart'] :is(.xaxislayer-above, .yaxislayer-above) text {fill: var(--muted) !important;}"
-                + TOUCH_CSS + CALM_CSS + MOTION_CSS +
+                + MOVES_CSS + TOUCH_CSS + CLOSED_CSS + CALM_CSS + MOTION_CSS +
                 "</style>", unsafe_allow_html=True)
 
 
@@ -537,6 +557,7 @@ def import_panel() -> None:
             st.caption(queries.feed_words(from_feeds))
         desk_panel()
         split_warnings()
+        move_warnings()
         receipt_status()
         last = queries.last_import()
         if not last.empty:
@@ -615,6 +636,17 @@ def split_warnings() -> None:
         row = f"{problem['date']} {queries.plain_markdown(problem['description'])}" if problem["description"] else queries.plain_markdown(problem["id"] or "splits.csv")
         st.warning(f"Itemized {row} isn't counted: {queries.plain_markdown(problem['reason'])}. Itemize it again, or fix splits.csv "
                    "and click Re-run rules.")
+
+
+def move_warnings(whole_file: bool = False) -> None:
+    """Each line of moves.csv that isn't used, and why; a file that can't be read is one line, and until it is put
+    right no choice under Between your accounts counts. With whole_file only that line, for the section itself."""
+    for problem in queries.move_problems():
+        if whole_file and problem["id"]:
+            continue
+        start = (f"The choice for {queries.plain_markdown(problem['id'])} under Between your accounts isn't" if problem["id"]
+                 else "What you chose under Between your accounts isn't")
+        st.warning(f"{start} counted: {queries.plain_markdown(problem['reason'])}. Fix moves.csv and click Re-run rules.")
 
 
 def receipt_status() -> None:
@@ -1363,6 +1395,13 @@ def trend_chart(frame) -> go.Figure:
     return figure
 
 
+def why_words(group: dict) -> str:
+    """What the Uncategorized table's Why column says of a merchant (queries.uncategorized): where its
+    prefilled category came from, or the bank's own."""
+    source = f"Amex: {group['source_category']}" if group["source_category"] else ""
+    return f"suggested: {group['suggested_from']}" if group["suggested_from"] else source
+
+
 def rules_table(loose: pd.DataFrame, month: str) -> None:
     """Every uncategorized merchant in one table: tick Save on the rows to keep, adjust a pattern or
     category, and one button saves them all and re-runs the rules once. A category is prefilled
@@ -1373,8 +1412,7 @@ def rules_table(loose: pd.DataFrame, month: str) -> None:
         category=[name if name in options else None for name in loose["suggested"]],
         match="contains",
         account=None, min=float("nan"), max=float("nan"),
-        hint=[f"suggested: {where}" if where else (f"Amex: {source}" if source else "")
-              for where, source in zip(loose["suggested_from"], loose["source_category"])],
+        hint=[why_words(group) for group in loose.to_dict("records")],
     )
     # The editor keeps edits by row number, so its key changes with the rows it lists: after a save
     # (rows drop out) and after an import (rows arrive), no edit lands on another merchant's row.
@@ -1540,7 +1578,8 @@ def empty(text: str) -> None:
 
 
 def month_page() -> None:
-    """The first tab: the verdict, where the month went, brokerage, the trend and what is uncategorized."""
+    """The first tab: the verdict, where the month went, brokerage, the trend, the moves between your accounts and
+    what is uncategorized."""
     available = queries.months()
     if not available:
         empty("No data yet. Import your bank exports from the sidebar.")
@@ -1615,6 +1654,8 @@ def month_page() -> None:
         st.plotly_chart(trend_chart(queries.trend(month, inflow_by_month=inflow_by_month, totals=totals)),
                         width="stretch", config=CHART_CONFIG, key="trend")
 
+    moves_section(month)
+
     st.subheader("Uncategorized")
     loose = queries.uncategorized(month)
     if loose.empty:
@@ -1683,6 +1724,173 @@ def subcategory_bars(month: str, category: str) -> None:
     })
 
 
+# Between your accounts: its three parts (queries.open_moves), each with what it says of its rows, and the choices.
+MOVE_PARTS = {"unsorted": ("Unsorted deposits", "Not counted yet"),
+              "waiting": ("Waiting for the other side", "Counted as a move"),
+              "maybe": ("May be a move", "Counted as spending until you choose")}
+MOVE_CHOICES = {categorize.MINE: "Between my accounts", categorize.OUTSIDE: "From outside", "category": "Choose a category"}
+MOVES_SHOWN = 10  # rows of each part, and of the settled ones, before Every row
+DOUBLE_CLICK = 0.6  # seconds after a change in which another click on a choice is not meant
+
+
+def move_amount(amount: float) -> str:
+    """An amount's size as a move shows it: "$4,000", with cents only where it has some."""
+    return f"${abs(amount):,.2f}".removesuffix(".00")
+
+
+def move_words(first: list[str], day: str, text: str) -> None:
+    """A row's two lines: its amount and day, and what else `first` holds, then its text, muted."""
+    when = date.fromisoformat(day)
+    amount, *rest = (queries.plain_markdown(part) for part in first)
+    st.markdown(" · ".join([f"**{amount}**", f"{when:%b} {when.day}", *rest]))
+    st.caption(text)
+
+
+def account_name(key: str) -> str:
+    """An account's name, or its key when it isn't set up."""
+    return config.ACCOUNTS.get(key, {}).get("name", key)
+
+
+def signed_move(row: dict) -> str:
+    """A row's amount with its sign."""
+    return ("+" if row["amount"] > 0 else "−") + move_amount(row["amount"])
+
+
+def shown_moves(name: str, month: str, rows: list) -> list:
+    """The first MOVES_SHOWN of a long list, or all of it with Every row on."""
+    if len(rows) <= MOVES_SHOWN or st.toggle(f"Every row ({len(rows)})", key=f"moves_every_{name}_{month}"):
+        return rows
+    return rows[:MOVES_SHOWN]
+
+
+def just_moved() -> bool:
+    """Whether a change was saved a moment ago: the list has moved up, and this is a double click's second half,
+    which fell on another row."""
+    return time.monotonic() - st.session_state.get("moves_changed", float("-inf")) < DOUBLE_CLICK
+
+
+def note_move(row_id: str, key: str, was: str | None) -> None:
+    """Remember a click on one of a row's choices for the run it starts (moves_section). A click on the choice that
+    shows already comes as None: on a waiting row's Between my accounts it makes that choice yours. The round in
+    the row's keys goes up unless its form opens, so that no choice stays marked that isn't saved."""
+    choice = st.session_state.get(key) or (was if was == categorize.MINE else None)
+    ignored = "move_clicked" in st.session_state or just_moved()
+    if choice == "category" and not ignored:
+        return
+    st.session_state[f"moves_round_{row_id}"] = st.session_state.get(f"moves_round_{row_id}", 0) + 1
+    if choice and not ignored:
+        st.session_state["move_clicked"] = (row_id, choice)
+
+
+def change_moves(change, *args) -> str:
+    """Make one change under Between your accounts and start the page again, or return why it can't be made."""
+    try:
+        change(*args)
+    except (categorize.MovesError, categorize.SplitsError, receipts.ReceiptError, categorize.RulesError, config.CategoriesError) as error:
+        return queries.plain_markdown(error)
+    st.session_state["moves_changed"] = time.monotonic()
+    keep_waiting_results()
+    st.rerun()
+
+
+def moves_section(month: str) -> None:
+    """Between your accounts: the month's rows that are or may be one side of a move, each with three choices that a
+    click saves for that row alone, then what is settled, closed, and what is open in other months. Nothing where
+    there is none of it."""
+    found = queries.moves(month)
+    clicked = st.session_state.pop("move_clicked", None)
+    refused = {}
+    if clicked and clicked[0] in {row["id"] for part in found["open"].values() for row in part}:  # not settled in another tab
+        refused[clicked[0]] = change_moves(actions.mark_move, *clicked)
+    settled = [found[name] for name in ("pairs", "apart", "marked")]
+    if not (any(found["open"].values()) or any(settled) or found["elsewhere"]):
+        return
+    st.subheader("Between your accounts")
+    move_warnings(whole_file=True)
+    for name, (title, note) in MOVE_PARTS.items():
+        if rows := found["open"][name]:
+            with st.container(key=f"moves-{name}", gap=None):
+                st.markdown(f"**{title}** <span>{note}</span>", unsafe_allow_html=True)
+                for row in shown_moves(name, month, rows):
+                    open_move(row, name == "waiting", refused.get(row["id"]))
+    if not any(found["open"].values()):
+        st.caption(f"Everything in {date.fromisoformat(month + '-01'):%B} is settled.")
+    if any(settled):
+        settled_moves(month, found)
+    if found["elsewhere"]:
+        counts = [f"{count} in " + (f"{date.fromisoformat(other + '-01'):%B}" if other[:4] == month[:4] else queries.month_label(other))
+                  for other, count in found["elsewhere"].items()]
+        more = sum(list(found["elsewhere"].values())[6:])
+        st.caption("Also open: " + ", ".join([*counts[:6], *([f"{more} in other months"] if more else [])]))
+
+
+def open_move(row: dict, waiting: bool, refused: str | None) -> None:
+    """One open row: what it is, its choices, why the last one was refused, and with Choose a category the category,
+    Always for this text and Save. A transfer needs a rule: for this row alone it is Between my accounts."""
+    row_id, round_number = row["id"], st.session_state.get(f"moves_round_{row['id']}", 0)
+    key = f"move_{row_id}_{round_number}"
+    with st.container(key=f"moverow-{row_id}"):
+        words, choices = st.columns([2, 3.4])
+        with words.container(gap=None):
+            move_words([signed_move(row), account_name(row["account"])], row["date"], queries.plain_markdown(row["description"]))
+        with choices:
+            default = categorize.MINE if waiting else None
+            which_row = f"{queries.plain_markdown(row['description'])}, {signed_move(row)}"
+            chosen = st.pills(which_row, list(MOVE_CHOICES), default=default, format_func=MOVE_CHOICES.get, key=key,
+                              label_visibility="collapsed", on_change=note_move,
+                              args=(row_id, key, st.session_state.get(key, default)))
+            if refused:
+                st.error(refused)
+            if chosen != "category":
+                return
+            pattern = categorize.suggested_pattern([row["description"]])
+            with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                st.markdown(":small[Category]", width="content")
+                names = [name for name in (*config.spending_names(), *config.income_names()) if name != "uncategorized"]
+                if st.session_state.get(f"move_always_{row_id}_{round_number}"):
+                    names.append("transfer")
+                keep_choice(f"move_category_{row_id}_{round_number}", names)
+                category = st.selectbox("Category", names, index=None, placeholder="Choose", width=150, format_func=str.capitalize,
+                                        label_visibility="collapsed", key=f"move_category_{row_id}_{round_number}")
+                always = st.checkbox("Always for this text", key=f"move_always_{row_id}_{round_number}", width="content",
+                                     help="Saves a rule, for the rows here and those that come later.")
+                save = st.button("Save", type="primary", key=f"move_save_{row_id}_{round_number}", disabled=category is None)
+            if always:
+                st.caption(f"Every row with {queries.plain_markdown(pattern)} in its text.")
+            if save:
+                st.error(change_moves(actions.categorize_move, row_id, category, always))
+
+
+def settled_moves(month: str, found: dict) -> None:
+    """The closed line with what is settled: the pairs matched by amount, each with Not a match, and what you chose,
+    each with Undo."""
+    pairs, yours = len(found["pairs"]), len(found["apart"]) + len(found["marked"])
+    label = [f"{pairs} pair{'s' * (pairs != 1)} matched by amount"] * bool(pairs) + [f"{yours} sorted by you"] * bool(yours)
+    entries = []  # (day, amount, second line, button, key, what the button does)
+    for name, button, change in (("pairs", "Not a match", actions.separate_pair), ("apart", "Undo", actions.rejoin_pair)):
+        for pair in found[name]:
+            out, into = pair["out"], pair["in"]
+            sides = " → ".join(queries.plain_markdown(account_name(row["account"])) for row in (out, into))
+            entries.append(((into if into["month"] == month else out)["date"], move_amount(out["amount"]),
+                            sides + (" · Not a match" if name == "apart" else ""), button, f"{name}_{out['id']}_{into['id']}",
+                            (change, out["id"], into["id"])))
+    for row in found["marked"]:
+        named = MOVE_CHOICES.get(row["choice"])  # else a category
+        entries.append((row["date"], signed_move(row),
+                        " · ".join(queries.plain_markdown(part) for part in (row["description"], named or row["choice"].capitalize())), "Undo",
+                        f"{row['choice'] if named else 'category'}_{row['id']}",
+                        (actions.mark_move, row["id"], None) if named else (actions.undo_category, row["id"])))
+    entries.sort(key=lambda entry: entry[0], reverse=True)
+    with st.expander(", ".join(label), key=f"moves_settled_{month}"):
+        for day, amount, text, button, key, change in shown_moves("settled", month, entries):
+            with st.container(key=f"moverow-{key}", horizontal=True, vertical_alignment="center", wrap=False):
+                with st.container(gap=None):
+                    move_words([amount], day, text)
+                clicked = st.button(button, key=f"move_{key}") and not just_moved()
+            if clicked:
+                st.error(change_moves(*change))
+
+
 def itemize_picker(month: str) -> None:
     """Under the Uncategorized table, which groups rows by merchant: pick one of the month's
     uncategorized rows to itemize, when a charge covers several kinds of spending and no rule could
@@ -1735,7 +1943,8 @@ def itemize_panel(row_id: str, where: str = "items") -> None:
                                  help="Type in the receipt's items, tax, shipping and discount: they are spread over the "
                                       "items to the cent. A PDF or photo of it can be kept with the row.")
     own = row["subcategory"] if isinstance(row["subcategory"], str) else row["category"]
-    own = None if own == "uncategorized" else own  # an itemized row leaves Uncategorized, so each line says where it goes
+    # An itemized row leaves Uncategorized, so each line says where it goes.
+    own = None if own in ("uncategorized", config.UNSORTED) else own
     if by_receipt:
         receipt_form(row_id, where, row, total, own, typed, round_number)
     else:

@@ -8,7 +8,6 @@ run install.ps1 need PowerShell 7 (pwsh), which GitHub's runners have. CI's wind
 install itself on Windows, and these tests there too, so text files are read as UTF-8 by name:
 Windows's Python reads them in the PC's code page otherwise."""
 
-import ast
 import importlib.machinery
 import importlib.util
 import json
@@ -26,6 +25,7 @@ from pathlib import Path
 import pytest
 
 import icon
+from test_restart import dashboard_functions
 from test_updates import commit, rewrite, run
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -759,15 +759,6 @@ def test_icon_py_writes_a_windows_icon_with_each_size_as_a_png():
         assert image.startswith(b"\x89PNG\r\n\x1a\n")
         assert struct.unpack_from(">II", image, 16) == (size, size)  # IHDR's width and height
     assert offset + length == len(data)
-
-
-def dashboard_functions(*names: str, **namespace) -> dict:
-    """Some of dashboard.py's functions, compiled from its source alone against stand-ins: importing
-    it would run the page."""
-    tree = ast.parse((ROOT / "dashboard.py").read_text(encoding="utf-8"))
-    body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    exec(compile(ast.Module(body=body, type_ignores=[]), "dashboard.py", "exec"), namespace)
-    return namespace
 
 
 def test_the_page_restarts_under_the_windows_launcher(tmp_path):

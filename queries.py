@@ -11,6 +11,7 @@ from __future__ import annotations
 import bisect
 import calendar
 import re
+from collections import Counter
 from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
@@ -395,17 +396,82 @@ def line_items(month: str, category: str, limit: int = 10, db_path: Path | None 
     return rows
 
 
+def open_moves(db_path: Path | None = None) -> dict[str, list[dict]]:
+    """The rows of every month that Between your accounts asks about, the newest first, none itemized: "unsorted"
+    deposits; "waiting", counted as a transfer while the other side isn't here (a hint or a rule files it so),
+    until its own account has rows more than LONGEST_WAIT_DAYS after it; and "maybe", uncategorized money out
+    that may be a move (categorize.may_be_move, by any deposit without its other side, marked or not) or was matched
+    wrongly. A row you marked is not among them."""
+    marks, _ = categorize.move_choices()
+    rows = read("SELECT id, account, date, month, amount, description, category FROM transactions WHERE transfer_id IS NULL"
+                " AND category IN ('uncategorized', 'transfer', ?) AND id NOT IN (SELECT id FROM splits)"
+                f" AND id NOT IN ({db.TAKEN_BY_RECEIPT}) ORDER BY date DESC, id", (config.UNSORTED,), db_path).to_dict("records")
+    last_days = read("SELECT account, MAX(date) AS day FROM transactions GROUP BY account", (), db_path).set_index("account")["day"]
+    alone = [row for row in rows if row["category"] != "uncategorized" and row["amount"] > 0]
+    return {
+        "unsorted": [row for row in rows if row["category"] == config.UNSORTED],
+        "waiting": [row for row in rows if row["category"] == "transfer" and row["id"] not in marks
+                    and categorize.days_apart(row, {"date": last_days[row["account"]]}) <= config.LONGEST_WAIT_DAYS],
+        "maybe": [row for row in rows if row["category"] == "uncategorized" and row["amount"] < 0
+                  and marks.get(row["id"]) != categorize.OUTSIDE
+                  and (row["id"] in marks or categorize.may_be_move(row, alone))],
+    }
+
+
+def moves(month: str, db_path: Path | None = None) -> dict:
+    """What Between your accounts shows for a month: its rows of open_moves, how many are open in each other
+    month ("elsewhere", the newest first), and what is settled, the newest first: "pairs" matched by amount, not
+    by a pair in accounts.toml, and the "apart" ones you said are no match, each {"out", "in"} with a side in the
+    month; and the "marked" rows, each with your choice: MINE, OUTSIDE, or the category you gave it there. A row
+    itemized otherwise since is left out of those."""
+    found = open_moves(db_path)
+    marks, apart = categorize.move_choices()
+    kept = sorted({*marks, *apart})
+    rows = {row["id"]: row for row in read(
+        "SELECT id, account, date, month, amount, description, transfer_id, id IN (SELECT id FROM splits)"
+        f" OR id IN ({db.TAKEN_BY_RECEIPT}) AS itemized, COALESCE((SELECT MAX(category) FROM splits WHERE splits.id = transactions.id"
+        " GROUP BY splits.id HAVING COUNT(*) = 1), '') AS given FROM transactions WHERE transfer_id IS NOT NULL"
+        f" OR id IN ({','.join('?' * len(kept))}) ORDER BY date DESC, id", tuple(kept), db_path).to_dict("records")}
+
+    def in_month(out: dict, into: dict) -> bool:
+        return month in (out["month"], into["month"])
+
+    linked = [(row, rows[row["transfer_id"]]) for row in rows.values() if row["amount"] < 0 and row["transfer_id"] in rows]
+    separate = [(row, rows[other]) for row in rows.values() if row["amount"] < 0
+                for other in sorted(apart.get(row["id"], ())) if other in rows]
+    elsewhere = Counter(row["month"] for part in found.values() for row in part if row["month"] != month)
+    return {
+        "open": {name: [row for row in part if row["month"] == month] for name, part in found.items()},
+        "elsewhere": dict(sorted(elsewhere.items(), reverse=True)),
+        "pairs": [{"out": out, "in": into} for out, into in linked if in_month(out, into) and not categorize.is_listed_pair(out, into)],
+        "apart": [{"out": out, "in": into} for out, into in separate if in_month(out, into)],
+        "marked": [{**row, "choice": row["given"] or marks[row["id"]]} for row in rows.values() if row["month"] == month and (
+            row["given"] if marks.get(row["id"]) == categorize.UNDECIDED else row["id"] in marks and not row["itemized"])],
+    }
+
+
+def move_problems(db_path: Path | None = None) -> list[dict]:
+    """Each line of moves.csv that isn't used, with why (categorize.move_problems)."""
+    with closing(db.connect(db_path)) as connection:
+        return categorize.move_problems(connection)
+
+
+def listed_as_moves(db_path: Path | None = None) -> set[str]:
+    """The ids of the rows Between your accounts lists, which Uncategorized therefore doesn't."""
+    return {row["id"] for part in open_moves(db_path).values() for row in part}
+
+
 UNCATEGORIZED_COLUMNS = ["merchant", "count", "total", "pattern", "descriptions", "rows", "source_category",
                          "suggested", "suggested_from"]
 
 
 def uncategorized(month: str, db_path: Path | None = None) -> pd.DataFrame:
-    """The month's uncategorized rows by merchant key, largest total first: merchant, count, total,
-    a suggested rule pattern, the descriptions in the group, the bank's own category, and a
-    suggested category with where it came from (both "" when there's no fair guess, or when
-    rules.csv or categories.toml can't be read, which the sidebar reports)."""
+    """The month's uncategorized rows by merchant key, largest total first, without those Between your
+    accounts lists: merchant, count, total, a suggested rule pattern, the descriptions in the group, the
+    bank's own category, and a suggested category with where it came from (both "" when there's no fair
+    guess, or when rules.csv or categories.toml can't be read, which the sidebar reports)."""
     with closing(db.connect(db_path)) as connection:
-        groups = categorize.uncategorized_report(connection, month)
+        groups = categorize.uncategorized_report(connection, month, listed_as_moves(db_path))
     try:
         rules = categorize.read_rules(config.RULES_PATH if config.RULES_PATH.exists() else categorize.RULES_EXAMPLE)
         mapping = config.read_source_categories(config.CATEGORIES_PATH).get("amex", {})
@@ -418,12 +484,12 @@ def uncategorized(month: str, db_path: Path | None = None) -> pd.DataFrame:
 
 
 def uncategorized_rows(month: str, db_path: Path | None = None) -> pd.DataFrame:
-    """The month's uncategorized rows one by one, not yet itemized (by a split or a receipt), largest spend first: id, date,
-    description, account (its name) and amount (signed)."""
+    """The month's uncategorized rows one by one, not yet itemized (by a split or a receipt) and without those
+    Between your accounts lists, largest spend first: id, date, description, account (its name) and amount (signed)."""
     rows = read("SELECT id, date, description, account, amount FROM transactions WHERE month = ?"
                 f" AND category = 'uncategorized' AND id NOT IN (SELECT id FROM splits) AND id NOT IN ({db.TAKEN_BY_RECEIPT})"
-                " ORDER BY amount, date, id",
-                (month,), db_path)
+                " ORDER BY amount, date, id", (month,), db_path)
+    rows = rows[~rows["id"].isin(listed_as_moves(db_path))].reset_index(drop=True)
     rows["date"] = pd.to_datetime(rows["date"]).dt.date
     rows["account"] = rows["account"].map(lambda key: config.ACCOUNTS.get(key, {}).get("name", key))
     return rows
@@ -903,7 +969,8 @@ def named_categories() -> list[str]:
 def from_outside(kind: str, rows: pd.DataFrame) -> pd.Series:
     """Which of an account's rows are money that came or went, not the account's own activity. For an investment
     account: transfer legs, contributions, and pay received or bills paid in the account itself, such as a clinic
-    paid with the HSA card. An uncategorized row there isn't known to be either, so it isn't one."""
+    paid with the HSA card. An uncategorized row or an unsorted deposit there isn't known to be either, so it isn't
+    one."""
     if kind not in config.INVESTMENT_KINDS:
         return rows["category"] != "investment"
     return is_money_in(rows) | rows["category"].isin(named_categories())
@@ -1226,6 +1293,20 @@ def cash_fees(first: str, last: str, db_path: Path | None = None) -> float:
     income = (rows["amount"] > 0) & rows["description"].map(is_investment_income).astype(bool)
     fidelity = rows["account"].map(lambda key: config.ACCOUNTS.get(key, {}).get("institution") == "fidelity").astype(bool)
     return cents(rows.loc[~income & ~(fidelity & swaps_holdings(rows)), "amount"].sum())
+
+
+def unsettled(first: str, last: str, db_path: Path | None = None) -> float:
+    """Transfers without their other side and unsorted deposits in cash and card accounts in the months first
+    through last, signed. They are in no income or spending, yet a cash account's moved cash, and a card's
+    changed what it owes, which the cash flow counts by the card's balance: so a card's payment is added back."""
+    rows = read(
+        "SELECT COALESCE(SUM(l.amount), 0) AS amount FROM transaction_lines AS l JOIN transactions AS t ON t.id = l.id"
+        " JOIN accounts AS a ON a.name = l.account WHERE a.kind IN ('cash', 'credit') AND l.month BETWEEN ? AND ?"
+        " AND (l.parent = ? OR (l.parent = 'transfer' AND t.transfer_id IS NULL))",
+        (first, last, config.UNSORTED),
+        db_path,
+    )
+    return cents(rows["amount"].iloc[0])
 
 
 def last_import(db_path: Path | None = None) -> pd.DataFrame:

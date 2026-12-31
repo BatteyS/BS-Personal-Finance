@@ -5,7 +5,6 @@ it. Everything runs on the made-up budget in test_budget.py; nothing here is rea
 
 import json
 import re
-import shutil
 import zlib
 from datetime import date
 from pathlib import Path
@@ -17,26 +16,14 @@ from streamlit.testing.v1 import AppTest
 import budget
 import config
 from test_budget import BUDGET, LINES, budget_file
+from test_edit_assumptions import data_folder, open_page  # data_folder runs by itself
 from test_queries import database
 
-HERE = Path(__file__).resolve().parent
 THIS_YEAR = date.today().year
 GIFTS = ("Lifestyle", "Gifts", "Discretionary", "monthly = 50")
 LINES_WITH_GIFTS = [*LINES[:-1], GIFTS, LINES[-1]]
 HOLIDAY = '\n[[adjustment]]\nitem = "Gifts"\nmonths = [11, 12]\nset = 300\nfunding = "year"\nnote = "Holiday gifts"\n'
 BUDGET_TAB, ASSUMPTIONS_TAB, COMPARISON_TAB = 3, 4, 2
-
-
-@pytest.fixture(autouse=True)
-def data_folder(tmp_path, monkeypatch):
-    """A fresh data folder: the test accounts as accounts.toml, and no budget.toml yet."""
-    shutil.copyfile(HERE / "accounts.toml", tmp_path / "accounts.toml")
-    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
-
-
-def open_page() -> AppTest:
-    """The page, run once."""
-    return AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60).run()
 
 
 def with_adjustments(tmp_path: Path, extra: str = HOLIDAY) -> Path:

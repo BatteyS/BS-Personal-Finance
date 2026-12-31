@@ -73,13 +73,12 @@
   --motion-wait: 80ms;
   --motion-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
-  /* The apps' existing names, so current CSS keeps working. */
+  /* An older name that Job Search still uses. */
   --radius: var(--radius-md);
-  --bad: var(--danger);
-  --gutter: var(--space-5);
-  --maxw: var(--size-maxw);
 
   color-scheme: dark;
+  /* Every scroll bar: inherited, and in the theme's colours. */
+  scrollbar-color: var(--border-strong) var(--bg);
 }
 
 :root[data-theme="light"] {

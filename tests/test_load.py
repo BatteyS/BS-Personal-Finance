@@ -265,8 +265,7 @@ def test_a_file_whose_every_amount_row_has_an_unreadable_date_is_refused_not_imp
     assert stored(db_path) == []
 
 
-def test_rows_with_an_unreadable_date_are_left_out_and_named(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
+def test_rows_with_an_unreadable_date_are_left_out_and_named(tmp_path, capsys):
     text = "Date,Description,Amount\n10/04/2026,COFFEE,5.00\n15 Oct 26!,TEA,2.50\n,,\nDisclaimer text,,\n"
     path = write(tmp_path, "activity.csv", text)
     [result] = load.load_files([path])
@@ -355,8 +354,7 @@ def test_the_accounts_table_follows_config(tmp_path, monkeypatch):
     )
 
 
-def test_the_command_line_prints_one_line_per_file(tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
+def test_the_command_line_prints_one_line_per_file(tmp_path, capsys):
     folder = tmp_path / "exports"
     folder.mkdir()
     write(folder, "stmt.csv", BOFA)

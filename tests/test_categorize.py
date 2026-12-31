@@ -1,5 +1,6 @@
 """Tests for categorize.py, on synthetic rows. Nothing here is real data; the sample tests are in test_samples.py."""
 
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ import categorize
 import config
 import db
 import load
+import queries
 
 NO_RULES: list[dict] = []
 
@@ -37,15 +39,15 @@ def rules_from(tmp_path: Path, text: str) -> list[dict]:
     return categorize.read_rules(path)
 
 
-@pytest.mark.parametrize(("amex_day", "paired"), [("2026-10-10", True), ("2026-10-20", True), ("2026-10-09", False)])
-def test_legs_pair_in_either_order_within_five_days(tmp_path, amex_day, paired):
+@pytest.mark.parametrize(("amex_day", "paired"), [("2026-10-10", True), ("2026-10-20", True), ("2026-10-05", True), ("2026-10-04", False)])
+def test_legs_with_both_hints_pair_in_either_order_within_ten_days(tmp_path, amex_day, paired):
     connection = database(
         tmp_path,
         ("bofa_checking", "2026-10-15", -500.0, "AMERICAN EXPRESS DES:ACH PMT"),
         ("amex", amex_day, 500.0, "ONLINE PAYMENT - THANK YOU"),
     )
     categorize.categorize(connection, NO_RULES)
-    assert (results(connection)["r0"][0] == "transfer") is paired
+    assert (results(connection)["r0"] == ("transfer", "r1")) is paired
 
 
 def test_equal_transfers_pair_one_to_one_by_closest_date(tmp_path):
@@ -144,7 +146,7 @@ def test_employer_money_counts_for_the_hsa_but_not_the_401k(tmp_path):
     )
     categorize.categorize(connection, NO_RULES)
     assert [category for category, _ in results(connection).values()] == [
-        "retirement", "employer_match", "retirement", "uncategorized"
+        "retirement", "employer_match", "retirement", config.UNSORTED
     ]
 
 
@@ -209,7 +211,7 @@ def test_money_market_rows_in_a_fidelity_cash_account_are_investment(tmp_path):
         ("bofa_checking", "2026-10-30", 1.0, "INTEREST EARNED"),  # BofA rows never take pass 1
     )
     categorize.categorize(connection, NO_RULES)
-    assert [category for category, _ in results(connection).values()] == ["investment", "investment", "uncategorized"]
+    assert [category for category, _ in results(connection).values()] == ["investment", "investment", config.UNSORTED]
 
 
 def test_rules_apply_top_to_bottom_and_regex_works(tmp_path):
@@ -418,3 +420,319 @@ def test_going_out_is_a_spending_category_rules_can_use(tmp_path):
     assert rules[0]["category"] == "going out"
     assert categorize.rule_category("KINGS HEAD PUB CHICAGO IL", rules) == "going out"
     assert "going out" in categorize.config.SPENDING_CATEGORIES
+
+
+# ---------------------------------------------------------------- moves between your own accounts
+
+# December with 1,500 of real spending on the card, and the card paid from the bank.
+CARD = (("amex", "2026-12-03", -1500.0, "COSTCO WHSE"), ("bofa_checking", "2026-12-20", -1500.0, "AMERICAN EXPRESS DES:ACH PMT"),
+        ("amex", "2026-12-21", 1500.0, "ONLINE PAYMENT - THANK YOU"))
+WIRE_IN = ("bofa_checking", "2026-12-15", 4000.0, "WIRE TYPE:WIRE IN DATE:261215 ORIG:SOMEONE")
+WIRE_OUT = ("fidelity_cash", "2026-12-14", -4000.0, "WIRE TRANSFER TO BANK (Cash)")
+EFT_IN = ("bofa_checking", "2026-12-15", 4000.0, "FID BKG SVC LLC DES:MONEYLINE")
+BARE = ("fidelity_cash", "2026-12-14", -4000.0, "WITHDRAWAL (Cash)")
+OWN = "WIRE TYPE:WIRE IN,transfer,contains\n"
+UNSORTED = config.UNSORTED
+
+
+def sorted_rows(tmp_path: Path, rows: tuple, rules: str = "") -> tuple[dict[str, tuple[str, str | None]], float]:
+    """Each row's (category, transfer_id) by id, r0 being the first, and December's spending."""
+    connection = database(tmp_path, *rows)
+    categorize.categorize(connection, rules_from(tmp_path, rules))
+    return results(connection), queries.income_and_spending(tmp_path / "finance.db").loc["2026-12", "spending"]
+
+
+@pytest.mark.parametrize(("rows", "rules", "spending"), [
+    ((WIRE_IN,), "", 1500.0),
+    ((WIRE_IN, WIRE_OUT), "", 1500.0),
+    ((EFT_IN,), "", 1500.0),
+    ((WIRE_IN, BARE), OWN, 1500.0),
+    ((WIRE_IN, BARE), "", 5500.0),  # only a rule may take a plainly worded partner
+    ((WIRE_OUT,), "", 5500.0),  # unknown money out could be a real bill
+    ((WIRE_IN, (*WIRE_OUT[:2], -3985.0, WIRE_OUT[3])), "", 5485.0),  # a fee taken off: not the same amount
+])
+def test_december_when_the_card_was_paid_with_money_from_another_account(tmp_path, rows, rules, spending):
+    assert sorted_rows(tmp_path, CARD + rows, rules)[1] == spending
+
+
+def test_a_wire_with_both_sides_is_linked_and_one_alone_is_unsorted(tmp_path):
+    both, _ = sorted_rows(tmp_path, (WIRE_IN, WIRE_OUT))
+    assert both == {"r0": ("transfer", "r1"), "r1": ("transfer", "r0")}
+    (tmp_path / "alone").mkdir()
+    alone, _ = sorted_rows(tmp_path / "alone", (WIRE_IN, CARD[0]))
+    assert alone["r0"] == (UNSORTED, None)
+
+
+@pytest.mark.parametrize("account", ["fidelity_cash", "fidelity_brokerage"])
+@pytest.mark.parametrize("words", ["WIRE TRANSFER TO BANK", "WIRE TRANSFER TO BANK (Cash)"])  # without and with the ending of the file
+def test_fidelitys_own_words_for_a_wire_need_no_rule(tmp_path, account, words):
+    found, spending = sorted_rows(tmp_path, (*CARD, WIRE_IN, (account, "2026-12-14", -4000.0, words)))
+    assert found["r3"] == ("transfer", "r4") and found["r4"] == ("transfer", "r3") and spending == 1500
+
+
+@pytest.mark.parametrize(("day", "rules", "linked"), [
+    ("2026-12-10", "", True), ("2026-12-09", "", False),  # 5 days, then 6
+    ("2026-12-09", OWN, True), ("2026-12-05", OWN, True), ("2026-12-04", OWN, False),  # yours by a rule: 10, then 11
+])
+def test_how_far_apart_two_wires_may_be(tmp_path, day, rules, linked):
+    found, _ = sorted_rows(tmp_path, (WIRE_IN, (WIRE_OUT[0], day, *WIRE_OUT[2:])), rules)
+    assert (found["r0"][1] == "r1") is linked
+
+
+def test_a_transfer_with_its_hint_pairs_up_to_ten_days_apart(tmp_path):
+    late = ("fidelity_brokerage", "2026-12-25", 500.0, "Electronic Funds Transfer Received (Cash)")
+    found, spending = sorted_rows(tmp_path, (("bofa_checking", "2026-12-15", -500.0, "FID BKG SVC LLC DES:MONEYLINE"), late))
+    assert found["r0"] == ("transfer", "r1") and spending == 0
+
+
+@pytest.mark.parametrize("other", [
+    ("bofa_checking", "2026-12-14", -4000.0, "ZELLE TRANSFER TO BOB"),
+    ("bofa_checking", "2026-12-14", -4000.0, "WIRE TRANSFER FEE REVERSAL"),
+    ("bofa_checking", "2026-12-14", -4000.0, "RETURNED WIRE TRANSFER"),
+    ("bofa_checking", "2026-12-14", -4000.0, "DEBIT CARD PURCHASE MONEY TRANSFER SHOP (Cash)"),
+    ("bofa_checking", "2026-12-14", -4000.0, "DIRECT DEBIT ACME TRANSFER (Cash)"),
+    ("bofa_checking", "2026-12-14", -4000.0, "CHECK PAID 101"),
+])
+@pytest.mark.parametrize("rules", ["", "WIRE RECEIVED,transfer,contains\n"])
+def test_what_is_never_the_other_side_of_a_move(tmp_path, other, rules):
+    arrived = ("fidelity_household", "2026-12-15", 4000.0, "WIRE RECEIVED (Cash)")
+    found, _ = sorted_rows(tmp_path, (arrived, other), rules)
+    assert found["r0"][1] is None and found["r1"][1] is None and found["r1"][0] != "transfer"
+
+
+def test_a_row_a_rule_gives_a_real_category_is_left_alone(tmp_path):
+    rent = ("fidelity_cash", "2026-12-14", -4000.0, "WIRE TRANSFER TO LANDLORD")
+    found, spending = sorted_rows(tmp_path, (WIRE_IN, rent), "LANDLORD,housing,contains\n")
+    assert found == {"r0": (UNSORTED, None), "r1": ("housing", None)} and spending == 4000
+
+
+def test_a_rent_wire_alone_is_spending_and_a_gift_wire_is_unsorted(tmp_path):
+    rows = (("bofa_checking", "2026-12-02", -2000.0, "WIRE TYPE:WIRE OUT BNF:LANDLORD"),
+            ("bofa_checking", "2026-12-24", 250.0, "WIRE TYPE:WIRE IN ORIG:AUNT"))
+    found, spending = sorted_rows(tmp_path, rows)
+    assert found == {"r0": ("uncategorized", None), "r1": (UNSORTED, None)} and spending == 2000
+
+
+def test_an_equal_paycheck_is_never_the_other_side(tmp_path):
+    pay = ("bofa_checking", "2026-12-15", 4000.0, "ACME CORP DES:PAYROLL")
+    found, spending = sorted_rows(tmp_path, (pay, WIRE_OUT))
+    assert found == {"r0": (UNSORTED, None), "r1": ("uncategorized", None)} and spending == 4000
+    (tmp_path / "ruled").mkdir()
+    found, _ = sorted_rows(tmp_path / "ruled", (pay, WIRE_OUT), "PAYROLL,income,contains\n")
+    assert found["r0"] == ("income", None)
+
+
+def test_a_returned_wire_does_not_lower_spending(tmp_path):
+    rows = (("bofa_checking", "2026-12-02", -4000.0, "WIRE TYPE:WIRE OUT"), ("bofa_checking", "2026-12-04", 4000.0, "RETURNED WIRE"))
+    found, _ = sorted_rows(tmp_path, rows)
+    assert found == {"r0": ("uncategorized", None), "r1": (UNSORTED, None)}
+
+
+@pytest.mark.parametrize("rules", ["", OWN])
+def test_two_possible_partners_mean_no_match(tmp_path, rules):
+    second = ("fidelity_brokerage", "2026-12-15", -4000.0, "WIRE TRANSFER TO BANK (Cash)")
+    found, spending = sorted_rows(tmp_path, (WIRE_IN, WIRE_OUT, second), rules)
+    assert [partner for _, partner in found.values()] == [None] * 3 and spending == 8000
+
+
+def test_two_plain_partners_mean_no_match_for_a_rule(tmp_path):
+    found, _ = sorted_rows(tmp_path, (WIRE_IN, BARE, ("fidelity_cash", "2026-12-16", *BARE[2:])), OWN)
+    assert [partner for _, partner in found.values()] == [None] * 3
+
+
+def test_equal_wires_both_ways_of_one_pair_link_in_date_order(tmp_path):
+    rows = (WIRE_OUT, ("fidelity_cash", "2026-12-16", *WIRE_OUT[2:]), WIRE_IN, ("bofa_checking", "2026-12-17", *WIRE_IN[2:]))
+    found, _ = sorted_rows(tmp_path, rows)
+    assert found == {"r0": ("transfer", "r2"), "r1": ("transfer", "r3"), "r2": ("transfer", "r0"), "r3": ("transfer", "r1")}
+
+
+def test_a_contribution_wired_from_the_bank_stays_one_and_a_rollover_becomes_a_transfer(tmp_path):
+    rows = (("bofa_checking", "2026-12-01", -600.0, "WIRE TYPE:WIRE OUT"),
+            ("fidelity_roth", "2026-12-02", 600.0, "EFT CONTRIBUTION CURRENT YEAR (Cash)"),
+            ("fidelity_401k_old", "2026-12-10", -900.0, "ROLLOVER OUT"),
+            ("fidelity_roth", "2026-12-11", 900.0, "ROLLOVER CONTRIBUTION"))
+    found, _ = sorted_rows(tmp_path, rows)
+    assert found == {"r0": ("transfer", "r1"), "r1": ("retirement", "r0"), "r2": ("transfer", "r3"), "r3": ("transfer", "r2")}
+
+
+AMEX_PAYMENT = "AMERICAN EXPRESS DES:ACH PMT"
+
+
+@pytest.mark.parametrize(("paid", "card_rows", "category"), [
+    ("2026-12-10", ("2026-12-20",), "transfer"),  # 10 days on: the card's side can still come
+    ("2026-12-10", ("2026-12-21",), "uncategorized"),  # it would be here: a second Amex, not connected
+    ("2026-12-02", ("2026-12-15", "2026-12-28"), "uncategorized"),  # from before the card's rows start
+    ("2026-12-10", (), "transfer"),  # the card has no rows at all
+])
+def test_a_card_payment_alone_waits_only_until_the_cards_side_would_be_here(tmp_path, paid, card_rows, category):
+    rows = (("bofa_checking", paid, -800.0, AMEX_PAYMENT), *(("amex", day, -50.0, "COSTCO") for day in card_rows))
+    found, spending = sorted_rows(tmp_path, rows)
+    assert found["r0"] == (category, None)
+    assert spending == 50 * len(card_rows) + (800 if category == "uncategorized" else 0)
+
+
+@pytest.mark.parametrize(("newest", "category"), [("2027-01-24", "transfer"), ("2027-01-25", "uncategorized")])
+def test_a_payment_to_a_card_never_imported_waits_45_days_by_its_own_accounts_rows(tmp_path, newest, category):
+    rows = (("bofa_checking", "2026-12-10", -800.0, AMEX_PAYMENT), ("bofa_checking", newest, -5.0, "CORNER CAFE"))
+    found, spending = sorted_rows(tmp_path, rows)
+    assert found["r0"] == (category, None) and spending == (0 if category == "transfer" else 800)
+
+
+def test_a_deposit_alone_with_its_hint_becomes_unsorted_when_its_wait_is_over(tmp_path):
+    found, _ = sorted_rows(tmp_path, (EFT_IN, ("fidelity_cash", "2026-12-30", -5.0, "CORNER CAFE")))
+    assert found["r0"] == (UNSORTED, None)
+
+
+def test_a_card_payment_never_takes_a_wire_to_another_account(tmp_path):
+    rows = (("bofa_checking", "2026-12-10", -800.0, AMEX_PAYMENT), ("fidelity_cash", "2026-12-11", 800.0, "WIRE RECEIVED (Cash)"))
+    found, _ = sorted_rows(tmp_path, rows)
+    assert found == {"r0": ("transfer", None), "r1": (UNSORTED, None)}
+
+
+def test_a_debit_card_purchase_with_the_hints_words_is_spending(tmp_path):
+    rows = (("bofa_checking", "2026-12-10", -600.0, "CHECKCARD 1210 AMERICAN EXPRESS TRAVEL"),
+            ("bofa_checking", "2026-12-20", 80.0, "CHECKCARD 1220 AMERICAN EXPRESS TRAVEL"))
+    found, spending = sorted_rows(tmp_path, rows)
+    assert {category for category, _ in found.values()} == {"uncategorized"} and spending == 520
+
+
+def test_only_a_payment_on_a_card_is_unsorted_and_a_refund_lowers_spending(tmp_path):
+    rows = (CARD[0], ("amex", "2026-12-10", 200.0, "COSTCO WHSE"), ("amex", "2026-12-21", 700.0, "ONLINE PAYMENT - THANK YOU"))
+    found, spending = sorted_rows(tmp_path, rows)
+    assert found["r1"] == ("uncategorized", None) and found["r2"] == (UNSORTED, None) and spending == 1300
+
+
+def test_money_from_a_friend_is_unsorted_until_a_rule_says_what_it_was(tmp_path):
+    zelle = ("bofa_checking", "2026-12-18", 100.0, "ZELLE PAYMENT FROM BOB")
+    assert sorted_rows(tmp_path, (*CARD, zelle))[1] == 1500
+    (tmp_path / "ruled").mkdir()
+    assert sorted_rows(tmp_path / "ruled", (*CARD, zelle), "ZELLE PAYMENT FROM BOB,dining,contains\n")[1] == 1400
+
+
+def test_a_move_across_a_month_end_is_in_neither_months_spending(tmp_path):
+    rows = (("fidelity_cash", "2026-11-30", *WIRE_OUT[2:]), ("bofa_checking", "2026-12-02", *WIRE_IN[2:]), *CARD)
+    connection = database(tmp_path, *rows)
+    categorize.categorize(connection, NO_RULES)
+    assert queries.income_and_spending(tmp_path / "finance.db")["spending"].to_dict() == {"2026-11": 0.0, "2026-12": 1500.0}
+
+
+def test_a_row_itemized_by_hand_is_no_new_transfer(tmp_path):
+    rows = (("bofa_checking", "2026-12-14", -800.0, AMEX_PAYMENT), WIRE_OUT, WIRE_IN)
+    connection = database(tmp_path, *rows)
+    splits = {"r0": [{"line": 1, "category": "travel", "amount": -800.0, "memo": "", "file_line": 2}],
+              "r1": [{"line": 1, "category": "housing", "amount": -4000.0, "memo": "", "file_line": 3}],
+              "r2": [{"line": 1, "category": "income", "amount": 4000.0, "memo": "", "file_line": 4}]}
+    categorize.categorize(connection, NO_RULES, splits)
+    assert results(connection) == {"r0": ("uncategorized", None), "r1": ("uncategorized", None), "r2": (UNSORTED, None)}
+    assert queries.income_and_spending(tmp_path / "finance.db").loc["2026-12"].tolist() == [4000.0, 4800.0]
+
+
+def test_a_row_with_a_typed_receipt_is_no_new_transfer():
+    with db.connect() as connection:
+        connection.executemany("INSERT INTO transactions (id, account, date, amount, description, month, imported_at)"
+                               " VALUES (?, ?, ?, ?, ?, '2026-12', 'test')", [("out", *WIRE_OUT)])
+    actions.rerun_rules()
+    actions.save_typed_receipt("out", [{"name": "PIANO", "amount": "4000.00", "category": "hobbies"}])
+    with db.connect() as connection:
+        connection.execute("INSERT INTO transactions (id, account, date, amount, description, month, imported_at)"
+                           " VALUES ('in', ?, ?, ?, ?, '2026-12', 'test')", WIRE_IN)
+    actions.rerun_rules()
+    assert queries.receipt("out")["kind"] == "typed" and queries.transaction("out")["category"] == "uncategorized"
+
+
+def test_the_report_lists_unsorted_deposits_and_says_how_many(tmp_path):
+    connection = database(tmp_path, WIRE_IN, WIRE_OUT[:3] + ("ACME MOVERS",))
+    categorize.categorize(connection, NO_RULES)
+    assert {group["merchant"]: (group["count"], group["unsorted"]) for group in categorize.uncategorized_report(connection)} == {
+        categorize.merchant_key(WIRE_IN[3]): (1, 1), "ACME MOVERS": (1, 0)}
+
+
+ONLINE = "ONLINE TRANSFER,transfer,contains\n"
+
+
+@pytest.mark.parametrize(("rows", "spending"), [
+    ((("bofa_checking", "2026-12-15", 500.0, "ONLINE TRANSFER FROM SAV"), ("amex", "2026-12-12", -500.0, "DELTA AIR LINES")), 500.0),
+    ((("bofa_checking", "2026-12-15", 500.0, "ONLINE TRANSFER FROM SAV"),
+      ("fidelity_cash", "2026-12-12", -500.0, "COMED ELECTRIC BILL")), 500.0),
+    ((("bofa_checking", "2026-12-15", -200.0, "ONLINE TRANSFER TO SAV"), ("amex", "2026-12-16", 200.0, "BEST BUY"),
+      ("amex", "2026-12-03", -900.0, "BEST BUY")), 700.0),
+    ((("bofa_checking", "2026-12-15", -2000.0, "ONLINE TRANSFER TO SAV"),
+      ("fidelity_cash", "2026-12-16", 2000.0, "ACME CORP PAYROLL")), 0.0),
+])
+def test_a_transfer_rule_takes_no_purchase_bill_refund_or_pay_of_the_same_amount(tmp_path, rows, spending):
+    found, spent = sorted_rows(tmp_path, rows, ONLINE)
+    assert found["r0"] == ("transfer", None) and found["r1"][1] is None and spent == spending
+    assert found["r1"][0] in ("uncategorized", UNSORTED)  # still listed
+
+
+def test_a_card_purchase_that_says_transfer_is_no_move(tmp_path):
+    rows = (("amex", "2026-12-12", -90.0, "AIRPORT TRANSFER TAXI"), ("bofa_checking", "2026-12-14", 90.0, "ACME CORP EFT EXPENSES"))
+    found, spending = sorted_rows(tmp_path, rows)
+    assert found == {"r0": ("uncategorized", None), "r1": (UNSORTED, None)} and spending == 90
+
+
+@pytest.mark.parametrize(("text", "plain"), [
+    ("Withdrawal", True), ("CASH WITHDRAWAL (Cash)", True), ("Online Deposit 0012", True), ("DEBIT", True),
+    ("WITHDRAWAL ACME", False), ("CHECK 101", False), ("DEPOSITORY TRUST", False), ("123", False)])
+def test_a_plain_row_says_nothing_but_that_money_went_in_or_out(text, plain):
+    row = {"account": "fidelity_cash", "amount": -5.0, "description": text}
+    assert (categorize.move_sign(row, "uncategorized") == "plain") is plain
+
+
+def weekly_wires(missing: str) -> tuple:
+    """Eight weekly wires of 500 from the bank to brokerage, each arriving 2 or 3 days later, without one arrival."""
+    first = date(2026, 10, 5)
+    out = [("bofa_checking", str(first + timedelta(weeks=week)), -500.0, "WIRE TYPE:WIRE OUT") for week in range(8)]
+    into = [("fidelity_brokerage", str(first + timedelta(weeks=week, days=2 + week % 2)), 500.0, "WIRE RECEIVED (Cash)")
+            for week in range(8)]
+    del into[{"last": 7, "middle": 4}[missing]]
+    return (*out, *into)
+
+
+@pytest.mark.parametrize(("missing", "alone"), [("last", "r7"), ("middle", "r4")])
+@pytest.mark.parametrize("rules", ["", "WIRE OUT,transfer,contains\n"])
+def test_one_missing_side_leaves_the_other_equal_wires_linked(tmp_path, missing, alone, rules):
+    found, _ = sorted_rows(tmp_path, (*weekly_wires(missing), ("amex", "2026-12-03", -20.0, "COSTCO")), rules)
+    sent = [f"r{week}" for week in range(8)]
+    unlinked = [key for key in sent if found[key][1] is None]
+    assert len(unlinked) == 1 and (rules or unlinked == [alone])  # by a rule, 10 days: a wire may take the next one's arrival
+    assert all(found[key][1] for key in (f"r{number}" for number in range(8, 15)))
+
+
+def test_two_equal_wires_with_one_arrival_link_one(tmp_path):
+    found, spending = sorted_rows(tmp_path, (WIRE_OUT, ("fidelity_cash", "2026-12-17", *WIRE_OUT[2:]), WIRE_IN))
+    assert found == {"r0": ("transfer", "r2"), "r1": ("uncategorized", None), "r2": ("transfer", "r0")} and spending == 4000
+
+
+CARD_PAID = (("fidelity_brokerage", "2026-12-20", -800.0, "DIRECT DEBIT AMEX EPAYMENT (Cash)"),
+             ("amex", "2026-12-21", 800.0, "ONLINE PAYMENT - THANK YOU"), ("amex", "2026-12-03", -800.0, "COSTCO WHSE"))
+
+
+def test_a_rule_links_a_card_payment_from_an_account_without_a_pair(tmp_path):
+    found, spending = sorted_rows(tmp_path, CARD_PAID)
+    assert found["r0"] == ("uncategorized", None) and found["r1"] == (UNSORTED, None) and spending == 1600
+    (tmp_path / "ruled").mkdir()
+    found, spending = sorted_rows(tmp_path / "ruled", CARD_PAID, "AMEX EPAYMENT,transfer,contains\n")
+    assert found["r0"] == ("transfer", "r1") and found["r1"] == ("transfer", "r0") and spending == 800
+
+
+# 4,000 from one account through the bank to another.
+PASSED_ON = (WIRE_OUT, WIRE_IN, ("bofa_checking", "2026-12-16", -4000.0, "WIRE TYPE:WIRE OUT"),
+             ("fidelity_hsa", "2026-12-17", 4000.0, "WIRE RECEIVED (Cash)"))
+
+
+def test_equal_money_passed_on_through_an_account_links_both_moves(tmp_path):
+    found, spending = sorted_rows(tmp_path, PASSED_ON)
+    assert [partner for _, partner in found.values()] == ["r1", "r0", "r3", "r2"] and spending == 0
+
+
+def test_equal_moves_between_more_accounts_stay_unpaired_when_they_can_match_two_ways(tmp_path):
+    rows = (WIRE_OUT, WIRE_IN, ("fidelity_brokerage", *WIRE_OUT[1:]), ("fidelity_hsa", *WIRE_IN[1:3], "WIRE RECEIVED (Cash)"))
+    found, _ = sorted_rows(tmp_path, rows)
+    assert [partner for _, partner in found.values()] == [None] * 4
+
+
+@pytest.mark.parametrize("name", ["unsorted", config.UNSORTED])
+def test_unsorted_is_no_category_a_rule_can_name(tmp_path, name):
+    with pytest.raises(categorize.RulesError, match="isn't a category"):
+        rules_from(tmp_path, f"WIRE,{name},contains\n")

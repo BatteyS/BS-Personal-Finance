@@ -12,6 +12,8 @@ import config
 import db
 import queries
 import statements
+import test_net_worth
+from test_receipts_ui import DASHBOARD, app
 
 TODAY = date(2026, 11, 7)
 
@@ -19,16 +21,8 @@ TODAY = date(2026, 11, 7)
 def database(tmp_path: Path, months: tuple = (), readings: tuple = ()) -> Path:
     """A database with one made-up spending row in each of `months` and the given
     (account, as_of, balance) readings."""
-    path = tmp_path / "finance.db"
-    with closing(db.connect(path)) as connection, connection:
-        connection.executemany(
-            "INSERT INTO transactions (id, account, date, amount, description, category, month, imported_at)"
-            " VALUES (?, 'amex', ?, -10.0, 'CORNER CAFE', 'dining', ?, 'test')",
-            [(f"row{month}", f"{month}-05", month) for month in months],
-        )
-        connection.executemany(
-            "INSERT INTO balances (account, as_of, balance, source, recorded_at) VALUES (?, ?, ?, 'test', 'test')", readings)
-    return path
+    rows = [(f"row{month}", "amex", f"{month}-05", -10.0, "CORNER CAFE", "dining", None) for month in months]
+    return test_net_worth.database(tmp_path, rows, readings)
 
 
 def keys(found: list[dict]) -> list[str]:
@@ -70,16 +64,7 @@ BOOK_READINGS = (
 
 def books(tmp_path: Path, rows: list[tuple] = OCTOBER_ROWS + SEPTEMBER_ROWS, readings: tuple = BOOK_READINGS) -> Path:
     """A database holding the rows and readings."""
-    path = tmp_path / "finance.db"
-    with closing(db.connect(path)) as connection, connection:
-        connection.executemany(
-            "INSERT INTO transactions (id, account, date, amount, description, category, transfer_id, month, imported_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'test')",
-            [(*row, row[2][:7]) for row in rows],
-        )
-        connection.executemany(
-            "INSERT INTO balances (account, as_of, balance, source, recorded_at) VALUES (?, ?, ?, 'test', 'test')", readings)
-    return path
+    return test_net_worth.database(tmp_path, rows, readings)
 
 
 def unmatched(rows: list[tuple], *ids: str) -> list[tuple]:
@@ -480,14 +465,9 @@ def test_the_toggle_switches_the_page_and_the_query_string_remembers_it(tmp_path
 
     path = books(tmp_path)
     monkeypatch.setattr(config, "DB_PATH", path)
-    monkeypatch.setattr(config, "RULES_PATH", tmp_path / "rules.csv")
-    monkeypatch.setattr(config, "EXPORTS_DIR", tmp_path / "exports")
-    monkeypatch.setattr(config, "BUDGET_PATH", tmp_path / "budget.toml")
     monkeypatch.setattr(config, "CAPS", {2026: {"401k": 24_000, "roth": 7_200}})
-    dashboard = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 
-    page = AppTest.from_file(dashboard, default_timeout=60).run()
-    assert not page.exception
+    page = app()
     assert page.segmented_control[0].value == "Personal"
     assert [tab.label for tab in page.tabs] == ["This month", "Net worth", "Budget vs actual", "Budget", "Assumptions & taxes"]
 
@@ -505,7 +485,42 @@ def test_the_toggle_switches_the_page_and_the_query_string_remembers_it(tmp_path
     assert flow.loc["Net change in cash"].tolist() == ["$105", "—", "—"]
     assert "for October 2026, from the end of September 2026, beside September 2026" in page.tabs[2].caption[0].value
 
-    opened = AppTest.from_file(dashboard, default_timeout=60)
+    opened = AppTest.from_file(DASHBOARD, default_timeout=60)
     opened.query_params["mode"] = "finance"
     opened.run()
     assert not opened.exception and [tab.label for tab in opened.tabs] == ["Balance sheet", "Income statement", "Cash flow"]
+
+
+UNSETTLED = "Transfers and deposits not settled yet"
+
+
+def test_transfers_and_deposits_not_settled_yet_have_their_own_line(tmp_path):
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS)
+    assert UNSETTLED not in amounts(statements.cash_flow(october(path), TODAY, path))
+    alone = {"card_out": "transfer", "card_in": config.UNSORTED, "brokerage_out": "transfer"}  # their other sides not found
+    rows = [(*row[:5], alone[row[0]], None) if row[0] in alone else row for row in OCTOBER_ROWS + SEPTEMBER_ROWS
+            if row[0] != "brokerage_in"]
+    path = books(tmp_path / "alone", rows)
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert (flow["Net income"], flow[UNSETTLED], flow[UNEXPLAINED]) == (2305.0, -1000.0, 0.0)  # the card's two sides cancel
+
+
+@pytest.mark.parametrize(("missing", "category", "amount", "cards"), [
+    ("card_in", "transfer", -800.0, 500.0), ("card_out", config.UNSORTED, 800.0, -300.0)])
+def test_one_side_of_a_card_payment_counts_once(tmp_path, missing, category, amount, cards):
+    """Readings that agree with the rows there are: without its payment the card still owes 1,000, and without
+    the bank's side the bank still has the 800."""
+    changed = {"card_in": ("amex", "2026-10-31", -1000.0), "card_out": ("bofa_checking", "2026-10-31", 2500.0)}[missing]
+    rows = [(*row[:5], category, None) if row[0] in ("card_in", "card_out") else row
+            for row in OCTOBER_ROWS + SEPTEMBER_ROWS if row[0] != missing]
+    readings = tuple(changed if reading[:2] == changed[:2] else reading for reading in BOOK_READINGS)
+    path = books(tmp_path, rows, readings)
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert (flow["Net income"], flow["Increase (decrease) in credit card balances"]) == (2305.0, cards)
+    assert (flow[UNSETTLED], flow[UNEXPLAINED]) == (amount, 0.0)
+
+
+def test_an_unsorted_deposit_in_an_investment_account_is_in_no_line(tmp_path):
+    path = books(tmp_path, OCTOBER_ROWS + SEPTEMBER_ROWS + [(*DEPOSIT[:5], config.UNSORTED, None)])
+    flow = amounts(statements.cash_flow(october(path), TODAY, path))
+    assert UNSETTLED not in flow and (flow["Net income"], flow[UNEXPLAINED]) == (2305.0, 0.0)

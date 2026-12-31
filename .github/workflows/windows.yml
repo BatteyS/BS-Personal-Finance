@@ -14,9 +14,9 @@ name: windows
 on:
   push:
     branches: ['**']
-    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tokens.py, assets/tokens.css, pyproject.toml, uv.lock, tests/test_windows.py, tests/test_updates.py, .github/workflows/windows.yml]
+    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tokens.py, assets/tokens.css, pyproject.toml, uv.lock, tests/test_windows.py, tests/test_restart.py, tests/test_updates.py, .github/workflows/windows.yml]
   pull_request:
-    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tokens.py, assets/tokens.css, pyproject.toml, uv.lock, tests/test_windows.py, tests/test_updates.py, .github/workflows/windows.yml]
+    paths: [install.ps1, launch.pyw, icon.py, dashboard.py, updates.py, tokens.py, assets/tokens.css, pyproject.toml, uv.lock, tests/test_windows.py, tests/test_restart.py, tests/test_updates.py, .github/workflows/windows.yml]
 
 # Read-only: no job here writes to the repository or its pull requests.
 permissions:

@@ -3,7 +3,6 @@ mode button can't be cleared, a pay schedule written by hand opens in the editor
 what its figures leave out or count for the first time. Everything here is made up."""
 
 import json
-import shutil
 import sys
 from datetime import date
 from pathlib import Path
@@ -17,17 +16,8 @@ import load
 import queries
 from test_holdings import positions
 from test_net_worth import balance_page, database, row, stored_readings
-from test_teach import CARD, ONE_COLUMN, POSITIONS, open_page, stored, write
-
-HERE = Path(__file__).resolve().parent
-DASHBOARD = str(HERE.parent / "dashboard.py")
-
-
-@pytest.fixture(autouse=True)
-def data_folder(tmp_path, monkeypatch):
-    """The test accounts copied into conftest's empty data folder as accounts.toml."""
-    shutil.copyfile(HERE / "accounts.toml", tmp_path / "accounts.toml")
-    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
+from test_receipts_ui import DASHBOARD, app
+from test_teach import CARD, ONE_COLUMN, POSITIONS, data_folder, open_page, stored, write  # data_folder runs by itself
 
 
 def said(captions) -> list[str]:
@@ -38,9 +28,7 @@ def worth_page(monkeypatch, path: Path, today: date = date(2026, 11, 7)):
     """The page on a made-up database, on a made-up day."""
     monkeypatch.setattr(config, "DB_PATH", path)
     monkeypatch.setattr(queries, "date", type("Today", (date,), {"today": staticmethod(lambda: today)}))
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
-    return page
+    return app()
 
 
 # ---------------------------------------------------------------- accounts that share a name
@@ -48,7 +36,7 @@ def worth_page(monkeypatch, path: Path, today: date = date(2026, 11, 7)):
 
 def test_a_balance_lands_on_the_account_chosen_of_those_with_one_name():
     keys = [actions.add_account("Savings", "cash", bank) for bank in ("chase", "ally", "ally")]
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = app()
     offered = page.selectbox(key="balance_account").options
     assert offered[-4:] == ["Savings", "Savings (ally)", "Savings (savings_3)", "A new account…"]
     assert "Amex" in offered  # a name of its own stays as it is
@@ -152,7 +140,7 @@ def test_a_pay_schedule_above_weekly_opens_in_the_editor_and_saves():
 
 
 def test_restart_on_a_page_that_can_t_restart_itself_does_not_say_it_restarts(monkeypatch):
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
+    page = app()
     seen = sys.modules["finance_page_seen"].modules
     monkeypatch.setitem(seen, "categorize", (seen["categorize"][0], (0, 0)))  # as if its file changed since
     page.run()

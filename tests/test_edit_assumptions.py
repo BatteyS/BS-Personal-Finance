@@ -14,6 +14,7 @@ import actions
 import budget
 import config
 from test_budget import budget_file
+from test_receipts_ui import app as open_page
 
 HERE = Path(__file__).resolve().parent
 EXAMPLE = budget.BUDGET_EXAMPLE.read_text(encoding="utf-8")
@@ -23,10 +24,7 @@ EXAMPLE = budget.BUDGET_EXAMPLE.read_text(encoding="utf-8")
 def data_folder(tmp_path, monkeypatch):
     """A fresh data folder: the test accounts as accounts.toml, and no budget.toml yet."""
     shutil.copyfile(HERE / "accounts.toml", tmp_path / "accounts.toml")
-    for name, value in {"ACCOUNTS_PATH": tmp_path / "accounts.toml", "ACCOUNTS_SOURCE": tmp_path / "accounts.toml",
-                        "DB_PATH": tmp_path / "finance.db", "RULES_PATH": tmp_path / "rules.csv",
-                        "EXPORTS_DIR": tmp_path / "exports", "BUDGET_PATH": tmp_path / "budget.toml"}.items():
-        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
 
 
 def changed_lines(before: str, after: str) -> list[tuple[str, str]]:
@@ -260,12 +258,6 @@ def test_a_memo_with_line_ends_of_its_own_keeps_them(tmp_path, end):
 
 
 # ---------------------------------------------------------------- on the page
-
-def open_page():
-    from streamlit.testing.v1 import AppTest
-
-    return AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60).run()
-
 
 def table_value(page, tab: int, label: str) -> str:
     """The value beside a label in one of a tab's tables: the second column of the row whose first

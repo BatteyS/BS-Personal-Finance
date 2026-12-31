@@ -4,9 +4,7 @@ first tests stop one save just before it writes and let the other run; the last 
 All made up."""
 
 import json
-import shutil
 import threading
-from pathlib import Path
 
 import pytest
 from streamlit.proto.WidgetStates_pb2 import WidgetState
@@ -17,15 +15,9 @@ import categorize
 import config
 import formats
 from test_budget import budget_file
-from test_edit_assumptions import open_page
+from test_edit_assumptions import data_folder, open_page  # data_folder runs by itself
 from test_formats import CARD_LAYOUT
 from test_receipts_itemize_ui import ROW, lines_of, store_rows
-
-
-@pytest.fixture(autouse=True)
-def data_folder(tmp_path, monkeypatch):
-    shutil.copyfile(Path(__file__).resolve().parent / "accounts.toml", tmp_path / "accounts.toml")
-    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
 
 
 def meanwhile(monkeypatch, module, name: str, first, second) -> None:

@@ -6,6 +6,9 @@ import re
 import tomllib
 from pathlib import Path
 
+from test_net_worth import database
+from test_receipts_ui import app
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -101,14 +104,8 @@ def test_the_tokens_copy_follows_the_rules_the_design_system_checks():
 def this_month_page(tmp_path, monkeypatch):
     """The page on made-up rows: four kinds of spending in October, and money into brokerage in
     September and back out in October."""
-    from contextlib import closing
-
-    from streamlit.testing.v1 import AppTest
-
     import config
-    import db
 
-    path = tmp_path / "finance.db"
     rows = [
         ("groceries", "bofa_checking", "2026-10-03", -500.0, "WHOLE FOODS", "groceries", None),
         ("dining", "bofa_checking", "2026-10-04", -300.0, "CORNER CAFE", "dining", None),
@@ -123,13 +120,9 @@ def this_month_page(tmp_path, monkeypatch):
         ("out_broker", "fidelity_brokerage", "2026-10-20", -200.0, "TRANSFER PAID", "transfer", "out_cash"),
         ("out_cash", "bofa_checking", "2026-10-20", 200.0, "FID BKG SVC", "transfer", "out_broker"),
     ]
-    with closing(db.connect(path)) as connection, connection:
-        connection.executemany(
-            "INSERT INTO transactions (id, account, date, amount, description, category, transfer_id, month, imported_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'test')", [(*row, row[2][:7]) for row in rows])
+    database(tmp_path, rows)
     monkeypatch.setattr(config, "CAPS", {2026: {"401k": 24_000, "roth": 7_200, "hsa": 4_400}})
-    page = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception
+    page = app()
     return {key: json_spec(element) for key, element in zip(("pie", "inflow", "trend"), page.tabs[0].get("plotly_chart"))}
 
 
@@ -294,16 +287,17 @@ def test_the_page_waits_for_its_style_and_then_fades_in_once(tmp_path):
 # Rows of choices that are no place to go, by the label they carry: filters that change what a table or a chart shows,
 # and fields of a form. Nothing slides for them.
 NOT_PLACES = {"Period", "Lines", "Show the biggest items in", "Counts as", "It's", "This file is", "Amounts are",
-              "Spending shows as", "Its dates have the", "A purchase shows as", "Which kind?"}
+              "Spending shows as", "Its dates have the", "A purchase shows as", "Which kind?", "which_row"}
 
 
 def rows_of_choices() -> dict[str, str | None]:
-    """Every radio, pills and segmented control in dashboard.py, with or without data to draw it: its label -> its key."""
+    """Every radio, pills and segmented control in dashboard.py, with or without data to draw it: its label, or the
+    name of the variable that holds it -> its key."""
     calls = [node for node in ast.walk(ast.parse((ROOT / "dashboard.py").read_text(encoding="utf-8")))
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
     assert not [node for node in calls if node.func.attr in ("navigation", "switch_page", "page_link", "dialog")]
     assert not (ROOT / "pages").exists()  # a second page of Streamlit's would need a movement of its own
-    return {node.args[0].value: next((ast.unparse(word.value).strip("'") for word in node.keywords if word.arg == "key"), None)
+    return {getattr(node.args[0], "value", None) or node.args[0].id: next((ast.unparse(word.value).strip("'") for word in node.keywords if word.arg == "key"), None)
             for node in calls if node.func.attr in ("radio", "pills", "segmented_control")}
 
 
@@ -385,12 +379,10 @@ def test_a_page_standing_in_for_the_app_is_one_the_arrival_stylesheet_knows():
 def head_script_and_style(monkeypatch) -> tuple[str, str]:
     """The page's head script and its style block, from one run on an empty data folder."""
     import streamlit
-    from streamlit.testing.v1 import AppTest
 
     added = []
     monkeypatch.setattr(streamlit, "iframe", lambda source, **options: added.append(source))
-    page = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception
+    page = app()
     [script] = added
     [style] = [element.value for element in page.markdown if element.value.startswith("<style>")]
     return script, style
@@ -405,6 +397,24 @@ def test_a_finger_gets_room_and_a_field_never_makes_an_iphone_zoom(monkeypatch):
                  "stTextInputRootElement", "stNumberInputContainer", "stDateInputField", "stLogoLink", "stExpandSidebarButton"):
         assert part in touch
     assert "--size-touch: 44px;" in style
+
+
+def test_tab_passes_over_the_closed_sidebar(monkeypatch):
+    """Streamlit only moves it off the screen. Seen in a browser when built, as its slide is, which the rule repeats."""
+    _, style = head_script_and_style(monkeypatch)
+    rule = "[data-testid='stSidebar'][data-collapsed='true'] {visibility: hidden; transition: transform 0.3s,"
+    assert style.index(rule) < style.index("@media (prefers-reduced-motion: reduce)")  # which takes the wait away
+
+
+def test_every_scroll_bar_wears_the_design_systems_colors(monkeypatch):
+    """The line tokens.css holds, which css() leaves out since it is no variable. Streamlit sets its own on * and
+    *:hover, so the page's must name both; the width stays on a bare *, below the classes that hide a bar. A dropdown
+    list lies outside the app's box, so :root needs a color scheme for it to follow the theme. A data
+    table's bars stay thin, or they would cover its last row."""
+    line = "scrollbar-color: var(--border-strong) var(--bg);"
+    assert line in (ROOT / "assets" / "tokens.css").read_text(encoding="utf-8")
+    _, style = head_script_and_style(monkeypatch)
+    assert f" :root {{color-scheme: light dark;}} *, *:hover {{{line}}} * {{scrollbar-width: auto;}} .dvn-scroller {{scrollbar-width: thin;}}" in style
 
 
 def test_the_head_names_the_logo_link_and_the_browser_bars_colors(monkeypatch):
@@ -473,14 +483,9 @@ def test_the_ring_is_lower_on_a_phone(tmp_path, monkeypatch):
     assert heights == [440, 340]
 
 
-def test_empty_tabs_say_so_without_a_box(tmp_path, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
-    import config
-
-    monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
-    page = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception and not page.main.info
+def test_empty_tabs_say_so_without_a_box():
+    page = app()
+    assert not page.main.info
     for tab, words in zip(page.tabs, ("No data yet", "No balances yet", "Fill in your budget first")):
         assert words in tab.caption[0].value
     page.segmented_control[0].set_value("Finance").run()

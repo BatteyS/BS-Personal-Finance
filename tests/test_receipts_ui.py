@@ -18,6 +18,7 @@ import db
 import load
 import queries
 from test_receipts import HEADER, amazon_csv
+from test_teach import open_page
 
 DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 AMAZON_ROW = "AMAZON.COM*AB12 AMZN.COM/BILL WA"
@@ -240,13 +241,9 @@ def test_a_receipt_form_without_a_hint_cannot_be_saved():
 
 def teach_page(name: str, text: str):
     """The page with a file no layout matches waiting in the Teach this file form."""
-    from streamlit.testing.v1 import AppTest
-
     results = actions.import_files([actions.save_upload(name, text.encode())])
     assert results[0]["unknown"] == "csv"
-    page = AppTest.from_file(DASHBOARD, default_timeout=60)
-    page.session_state["import_results"] = results
-    return page.run()
+    return open_page(results)
 
 
 @pytest.mark.parametrize("header, row", [("Posted,Payee,Value,,", "2026-10-02,CORNER CAFE,-12.50,,"),

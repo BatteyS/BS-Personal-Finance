@@ -22,7 +22,8 @@
 # Each [[transfer]] is a pair of your own accounts that money moves between. A move between them
 # nets out instead of counting as spending. Pairs are unordered, and matched top to bottom, so put
 # the more specific ones first: those with a hint, then those without. A hint, when given, must appear
-# in that side's description.
+# in that side's description. A row that holds its hint counts as a transfer for a while before the
+# other side is imported, so a hint should say nothing that a purchase or a bill could say too.
 
 # Contributions a year toward each cap, for the pace check's one contribution of slack:
 # 26 if you're paid every two weeks, 24 twice a month, 12 monthly.

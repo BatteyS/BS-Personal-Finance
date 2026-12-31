@@ -17,6 +17,8 @@ import actions
 import config
 import desk_send
 import queries
+from test_receipts_ui import app
+from test_teach import open_page as page_with
 
 HERE = Path(__file__).resolve().parent
 SHARED = json.loads((HERE / "desk_message.json").read_text(encoding="utf-8"))  # the same file as in analyst-desk
@@ -465,13 +467,11 @@ def test_an_account_number_hidden_in_a_figure_or_an_option_stops_everything(tmp_
 
 
 def test_an_old_waiting_note_goes_once_the_day_is_sent(tmp_path, desk):
-    from streamlit.testing.v1 import AppTest
-
     url = config.DESK_URL_PATH.read_text(encoding="utf-8")
     config.DESK_URL_PATH.write_text(closed_port(), encoding="utf-8")
     path = export(tmp_path)
     actions.import_files([path])
-    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60).run()
+    page = app()
     assert any("Not sent yet" in warning.value for warning in page.sidebar.warning)
     config.DESK_URL_PATH.write_text(url, encoding="utf-8")
     actions.import_files([path])  # sent from elsewhere: another tab
@@ -480,13 +480,11 @@ def test_an_old_waiting_note_goes_once_the_day_is_sent(tmp_path, desk):
 
 
 def test_a_new_import_drops_the_earlier_note(tmp_path, desk, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
     monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", 0)
     url = config.DESK_URL_PATH.read_text(encoding="utf-8")
     config.DESK_URL_PATH.write_text(closed_port(), encoding="utf-8")
     actions.import_files([export(tmp_path)])
-    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60).run()
+    page = app()
     assert any("Not sent yet" in warning.value for warning in page.sidebar.warning)
     config.DESK_URL_PATH.write_text(url, encoding="utf-8")
     [button] = [button for button in page.sidebar.button if button.label == "Send now"]
@@ -538,14 +536,6 @@ def upload(folder: Path, name: str = "one_" + NAME, **changes) -> Path:
     return actions.save_upload(NAME, path.read_bytes())
 
 
-def page_with(results: list[dict]):
-    from streamlit.testing.v1 import AppTest
-
-    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60)
-    page.session_state["import_results"] = results
-    return page.run()
-
-
 def test_a_second_download_of_the_same_positions_opens_the_form(tmp_path):
     actions.import_files([upload(tmp_path)])
     footer = [line.replace("1:42 a.m", "11:55 a.m") for line in FOOTER]
@@ -581,15 +571,13 @@ def test_what_is_typed_in_the_form_stays_when_the_file_comes_in_again(tmp_path):
 
 @pytest.mark.parametrize("button", ["Check inbox", "Try held files again"])
 def test_a_form_that_a_click_opens_is_brought_into_view(monkeypatch, button):
-    from streamlit.testing.v1 import AppTest
-
     monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", 0)
     config.INBOX_DIR.mkdir(parents=True, exist_ok=True)
     unknown = "Posted,What,How much\n11/02/2026,SHOP,-1.00\n"
     if button == "Try held files again":
         (config.INBOX_DIR / "other.csv").write_text(unknown, encoding="utf-8")
         actions.import_inbox()
-    page = AppTest.from_file(str(HERE.parent / "dashboard.py"), default_timeout=60).run()
+    page = app()
     assert "shown_forms" not in page.session_state
     if button == "Check inbox":
         (config.INBOX_DIR / "other.csv").write_text(unknown, encoding="utf-8")

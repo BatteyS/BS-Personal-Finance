@@ -187,8 +187,8 @@ def period_figures(months: list[str], data_months: set[str], db_path: Path | Non
     contributions, investment income (and the part of it kept in investment accounts), expenses by
     category (net, positive, nonzero), the totals and net income, contributions by cap, the cash
     legs to investment and loan accounts, the non-cash investing memo, the pay received in
-    investment accounts less the bills paid from them, the cards paid from them, and the fees and
-    rebates in cash accounts."""
+    investment accounts less the bills paid from them, the cards paid from them, the fees and
+    rebates in cash accounts, and the transfers and deposits not settled yet."""
     if not any(month in data_months for month in months):
         return None
     first, last = months[0], months[-1]
@@ -213,6 +213,7 @@ def period_figures(months: list[str], data_months: set[str], db_path: Path | Non
         "in_investments": queries.in_investment_accounts(first, last, db_path),
         "cards_paid": queries.cards_paid_from_investments(first, last, db_path),
         "cash_fees": queries.cash_fees(first, last, db_path),
+        "unsettled": queries.unsettled(first, last, db_path),
     }
     figures["total_income"] = queries.cents(figures["salary"] + figures["other_income"].sum() + figures["employer"]
                                             + figures["investment_income"])
@@ -345,11 +346,13 @@ def flow_figures(figures: dict | None, balances: dict[str, dict[str, dict]], sta
     operating = add([net_income, kept, employer, direct, fees, cards])
     investing = legs_to(figures, config.INVESTMENT_KINDS)
     financing = legs_to(figures, {"loan"})
-    change = add([operating, investing, financing])
+    unsettled = figure(figures, "unsettled")
+    change = add([operating, investing, financing, unsettled])
     cash_start, cash_end = kind_total(balances, start, "cash"), kind_total(balances, end, "cash")
     unexplained = difference(difference(cash_end, cash_start), change)
     return {"net_income": net_income, "kept": kept, "employer": employer, "direct": direct, "fees": fees,
-            "cards": cards, "operating": operating, "investing": investing, "financing": financing, "change": change,
+            "cards": cards, "operating": operating, "investing": investing, "financing": financing,
+            "unsettled": unsettled, "change": change,
             "cash_start": cash_start, "cash_end": cash_end, "unexplained": unexplained,
             "non_cash": figure(figures, "non_cash")}
 
@@ -361,7 +364,8 @@ def cash_flow(period: dict, today: date | None = None, db_path: Path | None = No
     end just before its first month (for year to date, last December's). The last line, what the
     balance sheets' change in cash doesn't explain, is zero when every transaction is categorized
     and every transfer matched, unless a transfer's two sides are dated on either side of the
-    period's start or end. Fees and rebates in cash accounts show only when either column has any."""
+    period's start or end. Fees and rebates in cash accounts, and transfers and deposits not settled
+    yet (a transfer without its other side, an unsorted deposit), show only when either column has any."""
     months, balances = queries.month_end_balances(today, db_path)
     data_months = set(queries.months(db_path))
 
@@ -378,6 +382,9 @@ def cash_flow(period: dict, today: date | None = None, db_path: Path | None = No
     fees = []
     if now["fees"] or prior["fees"]:
         fees.append(line("Fees and rebates in cash accounts", "line", *pair(now, prior, "fees")))
+    unsettled = []
+    if now["unsettled"] or prior["unsettled"]:
+        unsettled.append(line("Transfers and deposits not settled yet", "line", *pair(now, prior, "unsettled")))
     lines = [line("Operating activities", "section"),
              line("Net income", "line", *pair(now, prior, "net_income")),
              line("Investment income kept in investment accounts", "line", *pair(now, prior, "kept")),
@@ -392,6 +399,7 @@ def cash_flow(period: dict, today: date | None = None, db_path: Path | None = No
              line("Financing activities", "section"),
              line("Loan payments and proceeds", "line", *pair(now, prior, "financing")),
              line("Net cash from financing activities", "subtotal", *pair(now, prior, "financing")),
+             *unsettled,
              line("Net change in cash", "total", *pair(now, prior, "change")),
              line("Cash at the start of the period", "line", *pair(now, prior, "cash_start")),
              line("Cash at the end of the period", "line", *pair(now, prior, "cash_end")),

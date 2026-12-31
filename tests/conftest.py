@@ -68,7 +68,7 @@ def test_accounts(monkeypatch, tmp_path, request):
     # point them somewhere: opening the real finance.db would rewrite its accounts table.
     for name, file in {"DB_PATH": "finance.db", "RULES_PATH": "rules.csv", "EXPORTS_DIR": "exports",
                        "BUDGET_PATH": "budget.toml", "ACCOUNTS_PATH": "accounts.toml",
-                       "SPLITS_PATH": "splits.csv", "ITEM_RULES_PATH": "item_rules.csv",
+                       "SPLITS_PATH": "splits.csv", "MOVES_PATH": "moves.csv", "ITEM_RULES_PATH": "item_rules.csv",
                        "RECEIPTS_PATH": "receipts.csv", "RECEIPTS_DIR": "receipts",
                        # never the data folder's desk.url: a test would send to the real desk
                        "DESK_URL_PATH": "desk.url", "DESK_TOKEN_PATH": "desk.token",

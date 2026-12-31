@@ -1051,6 +1051,8 @@ def match() -> None:
         print(f"\nYour accounts for {SERVICES[service]}:")
         for place, key in enumerate(keys, start=1):
             print(f"  {place}. {name_of(key)}")
+        if not listed:
+            print(f"  {SERVICES[service]} sees no account yet. Connect the bank on its own page, then run feeds.py match again.")
         for account_id, words, _ in listed:
             now = next((feed["account"] for feed in settings["feed"] if (feed["service"], feed["id"]) == (service, account_id)), None)
             prompt = f"{words}: " + (f"now {name_of(now)}. Enter keeps it, 0 leaves it out, or a number: " if now else
@@ -1138,10 +1140,11 @@ def stored_rows(key: str) -> list[dict]:
     """The transactions the page has for an account from files, so without those only a feed brought."""
     fed = from_database("SELECT 1 FROM sqlite_master WHERE name = 'feed_rows'")
     only_fed = " AND id NOT IN (SELECT id FROM feed_rows WHERE file_id IS NULL)" if fed else ""
+    marks, _ = categorize.move_choices()
     return [{"date": date.fromisoformat(day), "amount": Decimal(str(amount)).quantize(CENT), "description": description,
-             "category": subcategory or category}
-            for day, amount, description, category, subcategory in from_database(
-                f"SELECT date, amount, description, category, subcategory FROM transactions WHERE account = ?{only_fed}", (key,))]
+             "category": subcategory or category, "marked": row_id in marks}
+            for row_id, day, amount, description, category, subcategory in from_database(
+                f"SELECT id, date, amount, description, category, subcategory FROM transactions WHERE account = ?{only_fed}", (key,))]
 
 
 def pairs(theirs: list[dict], ours: list[dict], turned: bool = False) -> list[tuple[dict, dict]]:
@@ -1165,10 +1168,14 @@ def pairs(theirs: list[dict], ours: list[dict], turned: bool = False) -> list[tu
 
 def same_category(key: str, row: dict, stored: dict, rules: list[dict]) -> bool:
     """Whether the rules would sort a row as they did, given the service's description in place of the bank's. A
-    transfer is found by its words too, so it is the same when it still fits every pair it fitted."""
+    transfer is found by its words too, so it is the same when it still fits every pair it fitted, or, when it
+    fitted none, when its words would still find it (categorize.move_sign). What you chose for a row by hand
+    stays, whatever its words."""
+    if stored.get("marked"):
+        return True
     new = {"account": key, "amount": float(stored["amount"]), "description": row["description"]}
     old = {**new, "description": stored["description"]}
-    found = None
+    found, fitted = None, False
     if categorize.takes_pass_1(new):
         found = categorize.investment_category(new["description"], config.ACCOUNTS[key]["cap_key"])
     if stored["category"] == "transfer" and found in (None, "retirement"):
@@ -1176,10 +1183,18 @@ def same_category(key: str, row: dict, stored: dict, rules: list[dict]) -> bool:
             if key in pair["accounts"]:
                 hint = load.normalize(pair["hints"].get(key, ""))
                 fidelity = all(config.ACCOUNTS[each]["institution"] == "fidelity" for each in pair["accounts"])
-                if categorize.fits_side(old, hint, fidelity) and not categorize.fits_side(new, hint, fidelity):
-                    return False
-        return True
-    return (found or categorize.rule_category(new, rules)) == stored["category"]
+                if categorize.fits_side(old, hint, fidelity):
+                    fitted = True
+                    if not categorize.fits_side(new, hint, fidelity):
+                        return False
+        if fitted or found:
+            return True
+        was, now = (categorize.move_sign(row, categorize.rule_category(row, rules)) for row in (old, new))
+        return now == was or now == "rule" or (was != "rule" and now in ("hint", "words"))
+    category = found or categorize.rule_category(new, rules)
+    if category == "uncategorized" and categorize.unexplained_deposit(new):
+        category = config.UNSORTED
+    return category == stored["category"]
 
 
 def close(first: Decimal, second: Decimal) -> bool:
@@ -1301,6 +1316,8 @@ def compare(now: datetime | None = None) -> None:
     for service, name in SERVICES.items():
         feeds = [feed for feed in settings["feed"] if feed["service"] == service and feed["account"] in config.ACCOUNTS]
         if not feeds:
+            if settings[service]:  # else a service with a key and nothing to compare would go by without a word
+                print(f"{name}: connected, but none of its accounts is matched to one of yours. Run feeds.py match.")
             continue
         since = {feed["account"]: now.date() - timedelta(days=MOST_DAYS) for feed in feeds}
         try:

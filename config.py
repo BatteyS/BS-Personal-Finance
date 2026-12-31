@@ -23,6 +23,7 @@ ACCOUNTS_EXAMPLE = Path(__file__).resolve().parent / "accounts.example.toml"
 FORMATS_PATH = DATA_DIR / "formats.toml"  # layouts taught on the page, for institutions with no built-in parser
 CATEGORIES_PATH = DATA_DIR / "categories.toml"  # categories of your own, added on the page
 SPLITS_PATH = DATA_DIR / "splits.csv"  # rows itemized or overridden by hand, on the page
+MOVES_PATH = DATA_DIR / "moves.csv"  # what you chose for rows under Between your accounts, on the page
 ITEM_RULES_PATH = DATA_DIR / "item_rules.csv"  # product-name rules for receipt items; created from item_rules.example.csv
 ITEM_RULES_EXAMPLE = Path(__file__).resolve().parent / "item_rules.example.csv"
 RECEIPTS_PATH = DATA_DIR / "receipts.csv"  # receipts typed on the page, one line per item, tax, shipping or discount
@@ -197,6 +198,11 @@ def reload_accounts() -> None:
     CONTRIBUTIONS_PER_YEAR.update(settings["contributions_per_year"])
     NET_WORTH_START = settings["net_worth_start"]
 TRANSFER_WINDOW_DAYS = 5
+# The same when one side is known to be yours, by its hint or by a rule filing it as transfer; and how
+# long such a side waits alone once the other account has later rows.
+KNOWN_WINDOW_DAYS = 10
+# And at most this long by its own account's rows: a card that is never imported must not hide its payments for good.
+LONGEST_WAIT_DAYS = 45
 # Receipts (docs/spec.md, 7c): a charge matches a receipt's charge group dated 0 to this many days
 # after its ship (or order) date, on a row whose description holds one of the source's hints.
 RECEIPT_WINDOW_DAYS = 7
@@ -232,6 +238,9 @@ BUILT_IN_SPENDING = [
     "subscriptions", "travel", "health", "shopping", "going out", "hobbies", "uncategorized",
 ]
 OTHER_CATEGORIES = ["income", "retirement", "employer_match", "investment", "transfer"]
+# A deposit nothing explains yet: neither spending nor income. Only categorize.py gives it, so it is in
+# no list above, and its parentheses keep it apart from any category of your own (CATEGORY_NAME).
+UNSORTED = "(unsorted)"
 # Categories of your own, added on the page, are each spending or income.
 CATEGORY_KINDS = ("spending", "income")
 # A name of your own: a top-level category or one subcategory. The slash is kept for parent/child.

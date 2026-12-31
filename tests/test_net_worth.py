@@ -16,6 +16,8 @@ import config
 import db
 import load
 import queries
+from test_holdings import POSITIONS_HEADER, write
+from test_receipts_ui import app
 
 TODAY = date(2026, 11, 7)
 
@@ -30,9 +32,6 @@ Date,Description,Amount,Running Bal.
 10/04/2026,CTA VENTRA,-2.50,"6,762.50"
 10/04/2026,CTA VENTRA,-2.50,"6,760.00"
 """
-POSITIONS_HEADER = ("Account number,Account name,Symbol,Description,Quantity,Last price,Last price change,Current value,"
-                    "Today's gain/loss dollar,Today's gain/loss percent,Total gain/loss dollar,Total gain/loss percent,"
-                    "Percent of account,Cost basis total,Average cost basis,Type")
 HOLDINGS = [  # every row ends with a trailing comma, as Fidelity's do
     'Z00000001,Cash Management,SPAXX**,HELD IN MONEY MARKET,,,,"$1,250.00",,,,,10.00%,,,Cash,',
     'Z00000002,Individual,SPAXX**,HELD IN MONEY MARKET,,,,$100.00,,,,,0.80%,,,Cash,',
@@ -49,12 +48,6 @@ FOOTER = ["", '"The data and information in this spreadsheet is provided to you 
 
 def positions(footer: bool = True) -> str:
     return "\r\n".join([POSITIONS_HEADER, *HOLDINGS, *(FOOTER if footer else [""])])
-
-
-def write(folder: Path, name: str, text: str) -> Path:
-    path = folder / name
-    path.write_text(text, newline="", encoding="utf-8")
-    return path
 
 
 def stored_readings(db_path: Path) -> list[tuple]:
@@ -200,8 +193,7 @@ def test_the_day_falls_back_to_the_footer_then_to_the_import_day(tmp_path):
 # ---------------------------------------------------------------- recording a balance
 
 
-def test_record_balance_stores_what_is_owed_negative_and_replaces_the_same_day(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "DB_PATH", tmp_path / "finance.db")
+def test_record_balance_stores_what_is_owed_negative_and_replaces_the_same_day(tmp_path):
     actions.record_balance("amex", date(2026, 10, 31), 250.0)
     actions.record_balance("fidelity_cash", date(2026, 10, 31), 100.0)
     actions.record_balance("amex", date(2026, 10, 31), 300.0)
@@ -211,8 +203,7 @@ def test_record_balance_stores_what_is_owed_negative_and_replaces_the_same_day(t
         actions.record_balance("nowhere", date(2026, 10, 31), 1.0)
 
 
-def test_loan_is_a_kind_the_page_can_add(tmp_path, monkeypatch):
-    monkeypatch.setattr(config, "ACCOUNTS_PATH", tmp_path / "accounts.toml")
+def test_loan_is_a_kind_the_page_can_add():
     key = actions.add_account("Student loan", "loan", "nelnet")
     assert key == "student_loan" and config.ACCOUNTS[key]["kind"] == "loan"
     config.reload_accounts()  # the autouse fixture restores the test accounts afterwards
@@ -598,17 +589,11 @@ def test_a_late_first_reading_is_estimated_back_to_the_month_before(tmp_path):
 
 
 def test_the_tab_marks_estimates_in_the_chart_and_the_table(tmp_path, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
     path = database(tmp_path, rows=(row("a", "fidelity_brokerage", "2026-08-03", 100.0),),
                     readings=(("fidelity_brokerage", "2026-11-20", 3000.0),))
     monkeypatch.setattr(config, "DB_PATH", path)
-    monkeypatch.setattr(config, "RULES_PATH", tmp_path / "rules.csv")
-    monkeypatch.setattr(config, "EXPORTS_DIR", tmp_path / "exports")
-    monkeypatch.setattr(config, "BUDGET_PATH", tmp_path / "budget.toml")
     monkeypatch.setattr(queries, "date", type("Today", (date,), {"today": staticmethod(lambda: date(2026, 11, 25))}))
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception
+    page = app()
     worth = page.tabs[1]
     chart = next(element for element in worth.get("plotly_chart"))
     assert '"Estimated"' in chart.proto.spec and "circle-open" in chart.proto.spec and '"Today"' in chart.proto.spec
@@ -631,16 +616,10 @@ def test_the_lines_toggle_and_the_axis_fits_the_ones_shown(tmp_path, monkeypatch
     shows or hides it, and the dollar axis fits what is drawn."""
     import json
 
-    from streamlit.testing.v1 import AppTest
-
     path = database(tmp_path, readings=(("fidelity_401k", "2026-10-31", 90000.0), ("fidelity_cash", "2026-10-31", 2000.0),
                                         ("fidelity_401k", "2026-09-30", 88000.0), ("fidelity_cash", "2026-09-30", 1500.0)))
     monkeypatch.setattr(config, "DB_PATH", path)
-    monkeypatch.setattr(config, "RULES_PATH", tmp_path / "rules.csv")
-    monkeypatch.setattr(config, "EXPORTS_DIR", tmp_path / "exports")
-    monkeypatch.setattr(config, "BUDGET_PATH", tmp_path / "budget.toml")
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception
+    page = app()
 
     def drawn() -> dict:
         return json.loads(next(iter(page.tabs[1].get("plotly_chart"))).proto.spec)
@@ -714,15 +693,10 @@ def test_finance_modes_month_ends_never_include_the_month_under_way(tmp_path):
 
 
 def test_the_tab_says_today_for_todays_point(tmp_path, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
     path = database(tmp_path, readings=(("fidelity_brokerage", "2026-10-31", 5000.0), ("fidelity_brokerage", "2026-11-28", 5200.0)))
-    for name, value in {"DB_PATH": path, "RULES_PATH": tmp_path / "rules.csv", "EXPORTS_DIR": tmp_path / "exports",
-                        "BUDGET_PATH": tmp_path / "budget.toml"}.items():
-        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(config, "DB_PATH", path)
     monkeypatch.setattr(queries, "date", type("Today", (date,), {"today": staticmethod(lambda: date(2026, 11, 28))}))
-    page = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "dashboard.py"), default_timeout=60).run()
-    assert not page.exception
+    page = app()
     worth = page.tabs[1]
     assert worth.metric[0].label == "Net worth, today, Nov 28" and worth.metric[0].value == "$5,200"
     assert "Accounts, today, Nov 28" in [heading.value for heading in worth.subheader]
@@ -731,15 +705,10 @@ def test_the_tab_says_today_for_todays_point(tmp_path, monkeypatch):
 
 def balance_page(tmp_path, monkeypatch):
     """The page with made-up accounts of its own to add to, and no balance yet."""
-    from streamlit.testing.v1 import AppTest
-
-    here = Path(__file__).resolve().parent
     accounts = tmp_path / "accounts.toml"
-    accounts.write_bytes((here / "accounts.toml").read_bytes())
-    for name, path in {"ACCOUNTS_PATH": accounts, "ACCOUNTS_SOURCE": accounts, "DB_PATH": tmp_path / "finance.db",
-                       "BUDGET_PATH": tmp_path / "budget.toml", "RULES_PATH": tmp_path / "rules.csv"}.items():
-        monkeypatch.setattr(config, name, path)
-    return AppTest.from_file(str(here.parent / "dashboard.py"), default_timeout=60).run()
+    accounts.write_bytes((Path(__file__).resolve().parent / "accounts.toml").read_bytes())
+    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", accounts)
+    return app()
 
 
 def test_a_saved_balance_is_confirmed_and_not_offered_for_the_next_account(tmp_path, monkeypatch):
@@ -801,3 +770,17 @@ def test_an_account_added_before_its_balance_failed_is_picked_not_added_again(tm
     page.button(key="balance_save").click().run()
     assert not page.exception and set(config.ACCOUNTS) - before == {"car"}
     assert [reading[0] for reading in stored_readings(tmp_path / "finance.db")] == ["car" if then == "new" else then]
+
+
+def test_a_wire_counts_as_brokerage_inflow_and_not_as_growth_once_it_is_linked(tmp_path):
+    arrived = ("in", "fidelity_brokerage", "2026-10-20", 1000.0, "WIRE TRANSFER FROM BANK", None, None)
+    sent = ("out", "bofa_checking", "2026-10-19", -1000.0, "WIRE TYPE:WIRE OUT", None, None)
+    readings = (("fidelity_brokerage", "2026-09-30", 5000.0), ("fidelity_brokerage", "2026-10-31", 6100.0))
+    for folder, rows, inflow, growth in (("alone", (arrived,), 0.0, 1100.0), ("linked", (arrived, sent), 1000.0, 100.0)):
+        (tmp_path / folder).mkdir()
+        path = database(tmp_path / folder, rows, readings)
+        with closing(db.connect(path)) as connection:
+            categorize.categorize(connection, [])
+        assert queries.brokerage_inflow_by_month(path).get("2026-10", 0.0) == inflow
+        [account] = queries.net_worth(TODAY, path)["accounts"].to_dict("records")
+        assert (account["money_in"], account["growth"]) == (inflow, growth)

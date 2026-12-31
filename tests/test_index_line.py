@@ -11,8 +11,9 @@ import pytest
 import config
 import fund_prices
 import queries
-from test_history_start import DASHBOARD, start_on
+from test_history_start import start_on
 from test_net_worth import database, row
+from test_receipts_ui import app
 
 START = date(2026, 12, 26)  # a Saturday: the fund's last price is from the 24th
 PRICES = {date(2026, 12, 24): 100.0, date(2026, 12, 28): 110.0, date(2026, 12, 31): 120.0, date(2027, 1, 4): 125.0,
@@ -298,14 +299,10 @@ def test_no_answer_and_nothing_kept_gives_no_prices(monkeypatch):
 
 
 def page(monkeypatch, db_path: Path, prices: bytes | None):
-    from streamlit.testing.v1 import AppTest
-
     monkeypatch.setattr(config, "DB_PATH", db_path)
     if prices:
         monkeypatch.setattr(fund_prices, "fetch", lambda first, last: prices)
-    shown = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not shown.exception
-    return shown
+    return app()
 
 
 def recent(tmp_path: Path) -> tuple[Path, dict[date, float]]:

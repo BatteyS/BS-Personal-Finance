@@ -5,9 +5,12 @@
     uv run categorize.py --report --month 2026-10     # just one month's
 
 Pass 1 sorts rows on investment accounts by their Fidelity action. Pass 2 pairs transfers between
-your own accounts. Pass 3 applies rules.csv to whatever is left. Pass 4 rebuilds the splits table
-from splits.csv, and pass 5 the receipts and receipt_items tables from the receipt files kept in
-EXPORTS_DIR and receipts.csv. Nothing is edited by hand, so a new rule recategorizes past months too. See docs/spec.md: Categorization and Rules.
+your own accounts: the pairs in accounts.toml, then any two rows whose words say money moved. What you
+chose for a row on the page (moves.csv) comes before its words and a rule that says transfer. Pass 3
+applies rules.csv to whatever is left, and says what a row no rule names is. Pass 4 rebuilds the
+splits table from splits.csv, and pass 5 the receipts and receipt_items tables from the receipt files
+kept in EXPORTS_DIR and receipts.csv. Nothing is edited by hand, so a new rule recategorizes past
+months too. See docs/spec.md: Categorization and Rules.
 
 The report prints real merchant totals: on real data, run it in your own terminal.
 """
@@ -22,7 +25,7 @@ import re
 import shutil
 import sqlite3
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import dropwhile
@@ -279,6 +282,7 @@ def pair_transfers(rows: list[dict], categories: dict[str, str], transfer_ids: d
             options = [
                 row for row in arriving
                 if row["id"] not in transfer_ids
+                and row["id"] not in out.get("apart", ())
                 and row["account"] != out["account"]
                 and round(row["amount"], 2) == round(-out["amount"], 2)
                 and days_apart(row, out) <= config.TRANSFER_WINDOW_DAYS
@@ -286,6 +290,227 @@ def pair_transfers(rows: list[dict], categories: dict[str, str], transfer_ids: d
             if options:
                 partner = min(options, key=lambda row: (days_apart(row, out), row["date"], row["id"]))
                 link(out, partner, categories, transfer_ids)
+
+
+# Words that say a row moved money, whatever the bank.
+MOVE_WORDS = re.compile(r"\b(?:WIRED?|TRANSFER(?:S|RED)?|XFER|TRNSFR|TFR|EFT|MONEYLINE|ELECTRONIC FUNDS|ROLLOVER)\b")
+# Words that say it isn't a move between your accounts, whatever else the row says.
+NOT_A_MOVE = re.compile(rf"{CARD_WORDS.pattern}|\b(?:{DIRECT_DEBIT}|ZELLE|VENMO|PAYPAL|CASH ?APP|APPLE CASH|FEES?|"
+                        r"REFUND(?:ED)?|RETURN(?:ED)?|REVERSAL|REVERSED)\b")
+# Words that say only that money went in or out. "(Cash)" is Fidelity's own ending.
+PLAIN_WORDS = {"WITHDRAWAL", "WITHDRAWALS", "DEPOSIT", "DEPOSITS", "DEBIT", "CREDIT", "CASH", "ONLINE", "ELECTRONIC", "ACCOUNT"}
+
+
+def hinted_partners(row: dict) -> list[str]:
+    """The accounts a row's own words name as its other side: those of the transfer pairs whose hint for
+    this side it holds. Empty for a debit card purchase, and for money leaving a card or coming from one,
+    since a card's pair is for its payments."""
+    text = normalize(row["description"])
+    if CARD_WORDS.search(text) or (kind_of(row) == "credit" and row["amount"] < 0):
+        return []
+    partners = []
+    for pair in config.TRANSFER_PAIRS:
+        hint = normalize(pair["hints"].get(row["account"], ""))
+        if hint and hint in text:
+            partners += [key for key in pair["accounts"] if key != row["account"]
+                         and not (config.ACCOUNTS[key]["kind"] == "credit" and row["amount"] > 0)]
+    return partners
+
+
+def says_moved(row: dict) -> bool:
+    """Whether a row's words say it moved money, and nothing in them says it wasn't between accounts."""
+    text = normalize(row["description"])
+    return bool(MOVE_WORDS.search(text)) and not NOT_A_MOVE.search(text)
+
+
+def move_sign(row: dict, ruled: str) -> str:
+    """What makes a row pass 2 left a possible leg of a transfer, given its rule category: "rule" (a rule
+    files it as transfer), "hint" (it holds its side's hint), "words" (they say money moved), "plain"
+    (all its words are PLAIN_WORDS, so only a "rule" row may take it), or "" when it can't be one. On a
+    card or a loan nothing but a rule or a hint makes one: any other row there is a purchase or a refund."""
+    if ruled == "transfer":
+        return "rule"
+    if ruled != "uncategorized":
+        return ""
+    if hinted_partners(row):
+        return "hint"
+    if kind_of(row) in config.DEBT_KINDS:
+        return ""
+    if says_moved(row):
+        return "words"
+    words = set(merchant_key(row["description"]).split())
+    return "plain" if words and words <= PLAIN_WORDS else ""
+
+
+def hint_allows(row: dict, other: dict, signs: dict[str, str]) -> bool:
+    """Whether a row's hint lets another row be its other side. A row with only a hint to go on, such as a
+    card payment, fits no other account than those the hint is for; but a payment on the card's own side
+    also fits a row a rule files as transfer, since a card may be paid from an account without a pair."""
+    if signs[row["id"]] != "hint" or other["account"] in hinted_partners(row) or says_moved(row):
+        return True
+    return kind_of(row) in config.DEBT_KINDS and signs[other["id"]] == "rule"
+
+
+def may_be_legs(first: dict, second: dict, signs: dict[str, str]) -> bool:
+    """Whether two rows of one size could be the two sides of a transfer: opposite, on two accounts, and
+    near enough in time for what their signs say (move_sign, hint_allows)."""
+    found = {signs[first["id"]], signs[second["id"]]}
+    if first["account"] == second["account"] or (first["amount"] < 0) == (second["amount"] < 0):
+        return False
+    if second["id"] in first.get("apart", ()):
+        return False
+    if "plain" in found and "rule" not in found:
+        return False
+    if not (hint_allows(first, second, signs) and hint_allows(second, first, signs)):
+        return False
+    return days_apart(first, second) <= (config.KNOWN_WINDOW_DAYS if found & {"rule", "hint"} else config.TRANSFER_WINDOW_DAYS)
+
+
+def nearest_legs(leaving: list[dict], arriving: list[dict], signs: dict[str, str]) -> list[tuple[dict, dict]]:
+    """The leaving rows, in date order, each with the nearest arriving row still free that may be its other
+    side (may_be_legs), as pair_transfers does. A row left over is in no pair."""
+    free, legs = list(arriving), []
+    for out in leaving:
+        options = [row for row in free if may_be_legs(out, row, signs)]
+        if options:
+            partner = min(options, key=lambda row: (days_apart(row, out), row["date"], row["id"]))
+            free.remove(partner)
+            legs.append((out, partner))
+    return legs
+
+
+def only_matching(leaving: list[dict], arriving: list[dict], signs: dict[str, str]) -> list[tuple[dict, dict]]:
+    """The pairs when there is exactly one way to give every row its other side, else none. While there is
+    one way only, some leaving row always has a single partner left, so those are taken one by one."""
+    if len(leaving) != len(arriving):
+        return []
+    open_rows = [(out, [row for row in arriving if may_be_legs(out, row, signs)]) for out in leaving]
+    legs = []
+    while open_rows:
+        forced = next((entry for entry in open_rows if len(entry[1]) == 1), None)
+        if forced is None:
+            return []
+        out, [partner] = forced
+        legs.append((out, partner))
+        open_rows = [(other, [row for row in options if row is not partner]) for other, options in open_rows if other is not out]
+    return legs
+
+
+def clear_matches(rows: list[dict], signs: dict[str, str]) -> list[tuple[dict, dict]]:
+    """The (leaving, arriving) pairs among rows of one size, in date order, that can only be each other's
+    legs. Rows that may be legs of each other are taken together. When all of them leave one account and
+    arrive at one other, which is whose changes no total, so they pair by date, and a side that isn't in
+    yet leaves only its own row alone (nearest_legs). Otherwise they pair only when they can in one way
+    (only_matching), such as money passed on through a third account."""
+    left, matches = list(rows), []
+    while left:
+        group = [left.pop(0)]
+        for row in group:  # grows while it is read
+            near = [other for other in left if may_be_legs(row, other, signs)]
+            group += near
+            left = [other for other in left if other not in near]
+        group.sort(key=lambda row: (row["date"], row["id"]))
+        leaving, arriving = [row for row in group if row["amount"] < 0], [row for row in group if row["amount"] > 0]
+        one_way = len({row["account"] for row in leaving}) == len({row["account"] for row in arriving}) == 1
+        matches += (nearest_legs if one_way else only_matching)(leaving, arriving, signs)
+    return matches
+
+
+def only_candidate(row: dict, rows: list[dict], signs: dict[str, str]) -> dict | None:
+    """The one row that may be a row's other side (may_be_legs), or None when there is none or a choice."""
+    found = [other for other in rows if may_be_legs(row, other, signs)]
+    return found[0] if len(found) == 1 else None
+
+
+def pair_by_words(rows: list[dict], ruled: dict[str, str], categories: dict[str, str], transfer_ids: dict[str, str]) -> None:
+    """Pass 2, second step: pair the rows pair_transfers left, on any two of your accounts, when both say
+    they moved money (move_sign) and the match is clear (clear_matches). Then a row a rule files as
+    transfer takes a plainly worded partner ("Withdrawal"), when each is the other's only candidate.
+    `ruled` is the rule category of each row pass 1 left; a rule that names a real category keeps its row out."""
+    by_size: dict[float, list[dict]] = defaultdict(list)
+    for row in rows:
+        if row["id"] not in transfer_ids and categories.get(row["id"]) in (None, "retirement"):
+            by_size[round(abs(row["amount"]), 2)].append(row)
+    for same in by_size.values():
+        if len({row["account"] for row in same}) < 2 or len({row["amount"] < 0 for row in same}) < 2:
+            continue
+        signs = {row["id"]: move_sign(row, ruled.get(row["id"], "uncategorized")) for row in same}
+        for leaving, arriving in clear_matches([row for row in same if signs[row["id"]] in ("rule", "hint", "words")], signs):
+            link(leaving, arriving, categories, transfer_ids)
+        left = [row for row in same if signs[row["id"]] and row["id"] not in transfer_ids]
+        partners = [(row, only_candidate(row, left, signs)) for row in left if signs[row["id"]] == "rule"]
+        for row, partner in partners:
+            if partner and only_candidate(partner, left, signs) is row:
+                link(row, partner, categories, transfer_ids)
+
+
+def waits_for_other_side(row: dict, last_days: dict[str, str]) -> bool:
+    """Whether a row alone still counts as a transfer: it holds its side's hint, and no account it names
+    has rows more than KNOWN_WINDOW_DAYS after it, by when its other side would be here, nor its own account
+    more than LONGEST_WAIT_DAYS after it. Never on a card or a loan, where a payment's words alone may be a
+    refund's. `last_days` is each account's newest row's day."""
+    partners = hinted_partners(row)
+    if not partners or kind_of(row) in config.DEBT_KINDS:
+        return False
+    there = max((last_days[key] for key in partners if key in last_days), default=row["date"])
+
+    def later(day: str) -> int:
+        return (date.fromisoformat(day) - date.fromisoformat(row["date"])).days
+
+    return later(there) <= config.KNOWN_WINDOW_DAYS and later(last_days[row["account"]]) <= config.LONGEST_WAIT_DAYS
+
+
+def unexplained_deposit(row: dict) -> bool:
+    """Whether a row with no partner and no rule is money in that nothing explains. On a cash or investment
+    account that is any but a debit card's refund; on a card or a loan only a payment, by its hint, since
+    every other one there is a refund, which lowers spending."""
+    if row["amount"] <= 0:
+        return False
+    if kind_of(row) == "cash" or kind_of(row) in config.INVESTMENT_KINDS:
+        return not CARD_WORDS.search(normalize(row["description"]))
+    return bool(hinted_partners(row))
+
+
+def lone_category(row: dict, last_days: dict[str, str], by_hand: bool) -> str:
+    """Pass 3 for a row with no partner and no rule: transfer while it waits for its other side,
+    config.UNSORTED for a deposit nothing explains, or uncategorized, which is spending. A row itemized
+    by hand never waits, since a transfer can't be itemized."""
+    if not by_hand and waits_for_other_side(row, last_days):
+        return "transfer"
+    return config.UNSORTED if unexplained_deposit(row) else "uncategorized"
+
+
+def marked_category(row: dict, ruled: str, mark: str) -> str:
+    """Pass 3 for a row marked OUTSIDE or UNDECIDED: a rule still names a real category, but not transfer.
+    Otherwise money out is ordinary spending, and money in is income from outside, or unsorted while undecided."""
+    if ruled not in ("transfer", "uncategorized"):
+        return ruled
+    if row["amount"] < 0:
+        return "uncategorized"
+    return "income" if mark == OUTSIDE else config.UNSORTED
+
+
+def may_be_move(row: dict, deposits: list[dict]) -> bool:
+    """Whether uncategorized money out may be a move between your accounts: its words say it moved, or one of
+    the `deposits` is its amount, on another account and at most KNOWN_WINDOW_DAYS away. Never a
+    purchase on a card or a loan, nor one with a debit card."""
+    if kind_of(row) in config.DEBT_KINDS or CARD_WORDS.search(normalize(row["description"])):
+        return False
+    return says_moved(row) or any(
+        round(deposit["amount"], 2) == round(-row["amount"], 2) and deposit["account"] != row["account"]
+        and days_apart(row, deposit) <= config.KNOWN_WINDOW_DAYS for deposit in deposits)
+
+
+def is_listed_pair(out: dict, into: dict) -> bool:
+    """Whether two linked rows are a match of pass 2's first step, a pair in accounts.toml, and not of its second."""
+    if days_apart(out, into) > config.TRANSFER_WINDOW_DAYS:
+        return False
+    for pair in config.TRANSFER_PAIRS:
+        if {out["account"], into["account"]} == set(pair["accounts"]):
+            at_fidelity = all(config.ACCOUNTS[key]["institution"] == "fidelity" for key in pair["accounts"])
+            if all(fits_side(row, normalize(pair["hints"].get(row["account"], "")), at_fidelity) for row in (out, into)):
+                return True
+    return False
 
 
 def rule_category(row: dict | str, rules: list[dict]) -> str:
@@ -299,6 +524,71 @@ def rule_category(row: dict | str, rules: list[dict]) -> str:
 
 class SplitsError(Exception):
     """splits.csv can't be read at all. The message names the problem."""
+
+
+class MovesError(Exception):
+    """moves.csv can't be read at all. The message names the problem."""
+
+
+MOVE_COLUMNS = ["id", "choice"]
+# What moves.csv says of a row: it is between your accounts; it is from outside, so it is never paired and never
+# waits; or it is neither yet, and stays unpaired until you choose. A pair you said is no match is one line,
+# "not:" and the other row's id: the two are never paired with each other, and undecided until a later line says more.
+MINE, OUTSIDE, UNDECIDED = "mine", "outside", "undecided"
+NOT_WITH = "not:"
+
+
+def read_moves(path: Path | None = None) -> list[dict]:
+    """moves.csv's lines, each with id, choice (as written) and its line in the file (file_line); empty when
+    there is no file. Raises MovesError when the file can't be read as one."""
+    path = path or config.MOVES_PATH
+    if not path.exists():
+        return []
+    with read_text(path, MovesError) as file:
+        reader = csv.DictReader(file)
+        if not set(MOVE_COLUMNS) <= set(reader.fieldnames or []):
+            raise MovesError(f"{path.name}: the first line must name the columns {', '.join(MOVE_COLUMNS)}")
+        return [{"id": (row["id"] or "").strip(), "choice": (row["choice"] or "").strip(), "file_line": reader.line_num}
+                for row in reader]
+
+
+def move_choices() -> tuple[dict[str, str], dict[str, set[str]]]:
+    """What moves.csv says: each marked row's MINE, OUTSIDE or UNDECIDED, and for each row the ones it is never
+    paired with. A row's last line counts. Both empty when the file can't be read, which move_problems reports."""
+    try:
+        lines = read_moves()
+    except (MovesError, OSError):
+        lines = []
+    marks: dict[str, str] = {}
+    apart: dict[str, set[str]] = defaultdict(set)
+    for line in lines:
+        if line["choice"] in (MINE, OUTSIDE, UNDECIDED):
+            marks[line["id"]] = line["choice"]
+        elif line["choice"].startswith(NOT_WITH):
+            other = line["choice"].removeprefix(NOT_WITH)
+            apart[line["id"]].add(other)
+            apart[other].add(line["id"])
+            marks[line["id"]] = marks[other] = UNDECIDED
+    return marks, dict(apart)
+
+
+def move_problems(connection: sqlite3.Connection) -> list[dict]:
+    """What is wrong with moves.csv: one problem, {"id", "reason"}, per line that isn't used, or one for the
+    whole file when it can't be read. For the import panel."""
+    try:
+        lines = read_moves()
+    except (MovesError, OSError) as error:
+        reason = str(error) if isinstance(error, MovesError) else f"it can't be read ({type(error).__name__})"
+        return [{"id": "", "reason": reason}]
+    known = {row_id for (row_id,) in connection.execute("SELECT id FROM transactions")} if lines else set()
+    problems = []
+    for line in lines:
+        pair = line["choice"].startswith(NOT_WITH)
+        if not pair and line["choice"] not in (MINE, OUTSIDE, UNDECIDED):
+            problems.append({"id": line["id"], "reason": f"moves.csv line {line['file_line']}: {line['choice']!r} isn't a choice"})
+        elif not {line["id"], *([line["choice"].removeprefix(NOT_WITH)] if pair else [])} <= known:
+            problems.append({"id": line["id"], "reason": "its row isn't among the transactions (an export not imported here?)"})
+    return problems
 
 
 SPLIT_COLUMNS = ["id", "line", "category", "amount", "memo"]
@@ -367,7 +657,8 @@ def categorize(connection: sqlite3.Connection, rules: list[dict], splits: dict[s
     """Recompute category, subcategory and transfer_id for every row, then the splits table from
     splits.csv (or `splits`, as read_splits gives them), then the receipts tables (rebuild_receipts;
     `item_rules` is item_rules.csv as read, or read here); return how many rows got each top-level
-    category. A split that doesn't check out leaves its row to the rules."""
+    category. A split that doesn't check out leaves its row to the rules. What moves.csv says of a row comes
+    before a rule that says transfer; a row itemized by hand is never marked as between your accounts."""
     rows = [
         dict(zip(("id", "account", "date", "amount", "description"), values))
         for values in connection.execute("SELECT id, account, date, amount, description FROM transactions ORDER BY date, id")
@@ -379,19 +670,40 @@ def categorize(connection: sqlite3.Connection, rules: list[dict], splits: dict[s
             category = investment_category(row["description"], config.ACCOUNTS[row["account"]]["cap_key"])
             if category:
                 categories[row["id"]] = category
-    pair_transfers(rows, categories, transfer_ids)
+    marks, apart = move_choices()
+    marks = {row_id: mark for row_id, mark in marks.items() if row_id not in categories}  # a row pass 1 sorts is never asked about
+    for row in rows:
+        if row["id"] in apart:
+            row["apart"] = apart[row["id"]]
+    free = [row for row in rows if marks.get(row["id"]) not in (OUTSIDE, UNDECIDED)]
+    pair_transfers(free, categories, transfer_ids)
+    ruled = {row["id"]: rule_category(row, rules) for row in rows if row["id"] not in categories}
+    try:
+        splits = read_splits() if splits is None else splits
+    except SplitsError:
+        splits = {}  # the import panel says why (split_problems)
+    by_hand = set(splits) | typed_receipt_rows()  # what these rows were for is known, so they are no new transfer
+    free = [row for row in free if row["id"] not in by_hand]
+    pair_by_words(free, ruled, categories, transfer_ids)
+    sizes = {row["id"]: round(abs(row["amount"]), 2) for row in free}
+    for row_id, mark in marks.items():
+        if mark == MINE and row_id in sizes:  # after the rest and one by one, so that a choice never takes a pair apart
+            ruled[row_id] = "transfer"
+            pair_by_words([row for row in free if sizes[row["id"]] == sizes[row_id]], ruled, categories, transfer_ids)
+    last_days = {row["account"]: row["date"] for row in rows}  # rows are in date order
     subcategories: dict[str, str] = {}
     for row in rows:
         if row["id"] not in categories:
-            full = rule_category(row, rules)
+            full = ruled[row["id"]]
+            if marks.get(row["id"]) in (OUTSIDE, UNDECIDED):
+                full = marked_category(row, full, marks[row["id"]])
+            elif full == "uncategorized":
+                full = lone_category(row, last_days, row["id"] in by_hand)
             categories[row["id"]] = config.parent(full)
             if full != categories[row["id"]]:
                 subcategories[row["id"]] = full
     by_id = {row["id"]: {**row, "category": categories[row["id"]]} for row in rows}
-    try:
-        usable, _ = check_splits(read_splits() if splits is None else splits, by_id)
-    except SplitsError:
-        usable = {}  # the import panel says why (split_problems)
+    usable, _ = check_splits(splits, by_id)
     with connection:
         connection.executemany(
             "UPDATE transactions SET category = ?, subcategory = ?, transfer_id = ? WHERE id = ?",
@@ -405,6 +717,16 @@ def categorize(connection: sqlite3.Connection, rules: list[dict], splits: dict[s
         )
     rebuild_receipts(connection, by_id, subcategories, usable, item_rules)
     return Counter(categories.values())
+
+
+def typed_receipt_rows() -> set[str]:
+    """The ids of the rows receipts.csv itemizes; none when it can't be read, which pass 5 reports."""
+    import receipts  # receipts reads categorize's rules, so it can't be imported above
+
+    try:
+        return set(receipts.read_typed())
+    except (receipts.ReceiptError, OSError, UnicodeDecodeError):
+        return set()
 
 
 def cents_of(amount: float) -> int:
@@ -616,23 +938,28 @@ def split_problems(connection: sqlite3.Connection, path: Path | None = None) -> 
     return check_splits(splits, rows)[1]
 
 
-def uncategorized_report(connection: sqlite3.Connection, month: str | None = None) -> list[dict]:
-    """Uncategorized rows grouped by merchant key, largest absolute total first. Each group has its
-    merchant key, count, total, a suggested rule pattern, the descriptions it covers, and the
-    bank's own category its rows carry most often (source_category, "" when none do)."""
-    query = ("SELECT description, amount, source_category, account FROM transactions WHERE category = 'uncategorized'"
+def uncategorized_report(connection: sqlite3.Connection, month: str | None = None, leave_out: set[str] = frozenset()) -> list[dict]:
+    """Uncategorized rows and unsorted deposits grouped by merchant key, largest absolute total first,
+    without the rows whose ids are in `leave_out`.
+    Each group has its merchant key, count, total, how many of its rows are unsorted deposits
+    (unsorted), a suggested rule pattern, the descriptions it covers, and the bank's own category its
+    rows carry most often (source_category, "" when none do)."""
+    query = ("SELECT id, description, amount, source_category, account, category FROM transactions WHERE category IN ('uncategorized', ?)"
              f" AND id NOT IN (SELECT id FROM splits) AND id NOT IN ({db.TAKEN_BY_RECEIPT})")  # an itemized row is sorted by hand
-    parameters: tuple = ()
+    parameters: tuple = (config.UNSORTED,)
     if month:
         query += " AND month = ?"
-        parameters = (month,)
+        parameters += (month,)
     groups: dict[str, dict] = {}
-    for description, amount, source, account in connection.execute(query, parameters):
+    for row_id, description, amount, source, account, category in connection.execute(query, parameters):
+        if row_id in leave_out:
+            continue
         key = merchant_key(description)
-        group = groups.setdefault(key, {"merchant": key, "count": 0, "total": 0.0, "descriptions": [],
+        group = groups.setdefault(key, {"merchant": key, "count": 0, "total": 0.0, "unsorted": 0, "descriptions": [],
                                         "rows": [], "sources": Counter()})
         group["count"] += 1
         group["total"] += amount
+        group["unsorted"] += category == config.UNSORTED
         group["descriptions"].append(description)
         group["rows"].append({"description": description, "account": account, "amount": amount})
         if source:

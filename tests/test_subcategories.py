@@ -16,6 +16,7 @@ import db
 import queries
 import receipts
 import statements
+from test_receipts_engine import write_splits
 from test_receipts_ui import app, store_rows as rows
 
 RULES_HEADER = "pattern,category,match\n"
@@ -32,12 +33,6 @@ def rerun() -> None:
 def stored(column: str = "category") -> dict[str, str]:
     with closing(db.connect()) as connection:
         return dict(connection.execute(f"SELECT id, {column} FROM transactions").fetchall())
-
-
-def write_splits(*lines: tuple) -> None:
-    """splits.csv from (id, line, category, amount, memo) lines."""
-    text = "id,line,category,amount,memo\n" + "".join(",".join(str(part) for part in line) + "\n" for line in lines)
-    config.SPLITS_PATH.write_text(text, encoding="utf-8")
 
 
 UTILITY_ROWS = (

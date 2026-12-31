@@ -6,7 +6,6 @@ import re
 from datetime import date
 
 import pytest
-from streamlit.testing.v1 import AppTest
 
 import actions
 import budget
@@ -16,21 +15,12 @@ import queries
 import updates
 from test_budget import LINES, budget_file
 from test_holdings import positions, write
+from test_inbox import open_page
 from test_receipts_ui import store_rows
-from test_restart import ROOT, dashboard_functions
+from test_restart import dashboard_functions
 
 BAD = "a_b_[x](https://example.com)_$5$ ![p](https://example.com/p.png).csv"
 SHOWN = queries.plain_markdown(BAD)
-
-
-def open_page(**state) -> AppTest:
-    """The page, run once with this session state."""
-    page = AppTest.from_file(str(ROOT / "dashboard.py"), default_timeout=60)
-    for key, value in state.items():
-        page.session_state[key] = value
-    page.run()
-    assert not page.exception
-    return page
 
 
 def texts(elements) -> list[str]:

@@ -23,6 +23,7 @@ from urllib.request import Request
 import pytest
 
 import actions
+import categorize
 import config
 import db
 import desk_send
@@ -981,6 +982,13 @@ def test_match_asks_for_each_account_and_leaves_them_off(services, monkeypatch, 
     no_secrets(said, SECRETS)
 
 
+def test_match_says_so_when_a_service_sees_no_account(services, monkeypatch, capsys):
+    services.answers["/accounts/all"] = {"results": []}
+    settings(feed("amex"), feed("bofa_checking"))
+    assert matching(services, monkeypatch, "", "") == [feed("amex"), feed("bofa_checking")]
+    assert "SnapTrade sees no account yet" in capsys.readouterr().out
+
+
 def test_match_again_keeps_changes_and_leaves_out(services, monkeypatch):
     settings(feed("amex", flip=True), feed("bofa_checking"), snaptrade=False)
     assert matching(services, monkeypatch, "", "0") == [feed("amex", flip=True)]
@@ -1087,6 +1095,15 @@ def test_compare_prints_counts_and_labels_alone_and_writes_nothing(services, cap
     assert not inbox() and config.DB_PATH.read_bytes() == before and not feeds.STATUS_PATH.exists()
 
 
+def test_compare_says_so_when_a_connected_service_has_no_matched_account(services, capsys):
+    settings(feed("amex"))
+    feeds.compare(NOW)
+    assert "SnapTrade: connected, but none of its accounts is matched" in capsys.readouterr().out
+    settings(feed("amex"), snaptrade=False)
+    feeds.compare(NOW)
+    assert "SnapTrade" not in capsys.readouterr().out
+
+
 def test_compare_names_no_account_in_a_problem(services, capsys):
     settings(feed("amex", id="gone"), feed("fidelity_roth", "snaptrade", id="gone"))
     feeds.compare(NOW)
@@ -1127,6 +1144,28 @@ def test_a_transfer_is_the_same_while_its_words_still_fit_the_pair():
     stored = {"amount": Decimal("-50"), "description": "AMERICAN EXPRESS DES:ACH", "category": "transfer"}
     assert feeds.same_category("bofa_checking", {"description": "American Express payment"}, stored, [])
     assert not feeds.same_category("bofa_checking", {"description": "AMEX EPAY"}, stored, [])
+
+
+@pytest.mark.parametrize(("theirs", "same"), [("Wire transfer in", True), ("Zelle payment", False), ("Deposit", False)])
+def test_a_transfer_found_by_its_words_is_the_same_while_they_say_money_moved(theirs, same):
+    stored = {"amount": Decimal("50"), "description": "WIRE TYPE:WIRE IN", "category": "transfer"}
+    assert feeds.same_category("bofa_checking", {"description": theirs}, stored, []) is same
+
+
+def test_a_transfer_by_a_rule_is_the_same_while_the_rule_finds_it():
+    config.RULES_PATH.write_text("pattern,category,match\nMY WIRE,transfer,contains\n", encoding="utf-8")
+    rules = categorize.read_rules(config.RULES_PATH)
+    stored = {"amount": Decimal("50"), "description": "MY WIRE 12", "category": "transfer"}
+    assert feeds.same_category("bofa_checking", {"description": "My wire"}, stored, rules)
+    assert not feeds.same_category("bofa_checking", {"description": "Wire"}, stored, rules)
+
+
+@pytest.mark.parametrize(("key", "theirs", "category", "same"), [
+    ("bofa_checking", "ACME PAYROLL", config.UNSORTED, True), ("bofa_checking", "CHECKCARD 1210 ACME", config.UNSORTED, False),
+    ("amex", "COSTCO", "uncategorized", True), ("amex", "PAYMENT THANK YOU", config.UNSORTED, True)])
+def test_an_unsorted_deposit_is_compared_by_what_the_new_words_would_make_it(key, theirs, category, same):
+    stored = {"amount": Decimal("50"), "description": "ANYTHING", "category": category}
+    assert feeds.same_category(key, {"description": theirs}, stored, []) is same
 
 
 # ---------------------------------------------------------------- the command line and the server

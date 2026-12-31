@@ -2,7 +2,6 @@
 starter set) and the writes behind them: with_lines, with_adjustments, with_classes, the mixed-table check
 and actions.save_budget. Made-up data only; the figures are in test_budget_shaping.py."""
 
-import shutil
 import tomllib
 from pathlib import Path
 
@@ -13,16 +12,9 @@ import budget
 import config
 from test_budget_shaping import (BASE_LINES, EXAMPLE, GIFTS, SET_300, SET_300_YEAR, adjustment, class_tables, plan_of,
                                  reclassed, shaped, without)
+from test_edit_assumptions import data_folder  # runs by itself
 
-HERE = Path(__file__).resolve().parent
 SURPLUS_TABLE = '[[line]]\ngroup = "Surplus"\nitem = "Unallocated"\nclass = "Surplus"\nfrom = "surplus"\n'
-
-
-@pytest.fixture(autouse=True)
-def data_folder(tmp_path, monkeypatch):
-    """The budget the page reads and writes is tmp_path's budget.toml, which `shaped` writes."""
-    shutil.copyfile(HERE / "accounts.toml", tmp_path / "accounts.toml")
-    monkeypatch.setattr(config, "ACCOUNTS_SOURCE", tmp_path / "accounts.toml")
 
 
 def apply(monkeypatch, path: Path, edit: dict) -> dict:

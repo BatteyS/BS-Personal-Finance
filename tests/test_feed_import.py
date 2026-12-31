@@ -21,8 +21,8 @@ import config
 import db
 import load
 import queries
+from test_receipts_ui import app
 
-DASHBOARD = str(Path(__file__).resolve().parent.parent / "dashboard.py")
 HEADER = ["Feed", "Account", "Row Id", "Date", "Amount", "Description", "Balance", "Since"]
 START = date(2026, 10, 1)
 
@@ -341,13 +341,9 @@ def drop(name: str, text: str) -> None:
 
 def open_page(monkeypatch, lines: list[tuple[str, str]]):
     """The page, opened with these lines from feeds.status_lines."""
-    from streamlit.testing.v1 import AppTest
-
     monkeypatch.setitem(sys.modules, "feeds", SimpleNamespace(status_lines=lambda: lines))
     monkeypatch.setattr(actions, "INBOX_SETTLE_SECONDS", -5)
-    page = AppTest.from_file(DASHBOARD, default_timeout=60).run()
-    assert not page.exception
-    return page
+    return app()
 
 
 def test_the_page_says_what_the_feeds_brought_in_one_line(monkeypatch):

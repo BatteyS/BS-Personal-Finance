@@ -1169,6 +1169,87 @@ def stop_itemizing(row_id: str, splits_path: Path | None = None) -> None:
     rerun_rules()
 
 
+# ---------------------------------------------------------------- moves between your accounts
+
+def write_moves(lines: list[dict]) -> None:
+    """Write moves.csv from its lines (as read_moves gives them), through a trial file that must read cleanly."""
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=categorize.MOVE_COLUMNS, lineterminator="\n", extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(lines)
+    replace_checked(config.MOVES_PATH, out.getvalue(), categorize.read_moves)
+
+
+@locked
+def mark_move(row_id: str, choice: str | None) -> None:
+    """Keep what you chose for one row under Between your accounts (categorize.MINE, OUTSIDE or UNDECIDED), or
+    with None take it back, then re-run the rules. A moves.csv that can't be read raises
+    categorize.MovesError and is left as it was; a rerun problem raises as rerun_rules does."""
+    others = [line for line in categorize.read_moves() if line["id"] != row_id or line["choice"].startswith(categorize.NOT_WITH)]
+    write_moves(others + ([{"id": row_id, "choice": choice}] if choice else []))
+    rerun_rules()
+
+
+@locked
+def separate_pair(out_id: str, in_id: str) -> None:
+    """Never pair these two rows with each other again, and leave both undecided, then re-run the rules. What was
+    chosen for them before stays in the file, above this line, for rejoin_pair."""
+    write_moves(categorize.read_moves() + [{"id": out_id, "choice": categorize.NOT_WITH + in_id}])
+    rerun_rules()
+
+
+@locked
+def rejoin_pair(out_id: str, in_id: str) -> None:
+    """Take a separate_pair back, then re-run the rules."""
+    said = [(out_id, categorize.NOT_WITH + in_id), (in_id, categorize.NOT_WITH + out_id)]
+    write_moves([line for line in categorize.read_moves() if (line["id"], line["choice"]) not in said])
+    rerun_rules()
+
+
+@locked
+def categorize_move(row_id: str, category: str, always: bool = False) -> None:
+    """Give one row under Between your accounts a category: with `always` by a rule for its text
+    (categorize.suggested_pattern), refused when other rows with that text count as moves, else for this row alone, as
+    one itemized line. The row is marked UNDECIDED first: a transfer can't be itemized, and the mark tells Undo
+    (undo_category) where the category came from. A `transfer` rule marks the row MINE as well, so it is settled.
+    Raises as add_rules, save_split and mark_move do."""
+    with closing(db.connect()) as connection:
+        found = connection.execute("SELECT account, amount, description FROM transactions WHERE id = ?", (row_id,)).fetchone()
+        moved = [text for (text,) in connection.execute(
+            "SELECT description FROM transactions WHERE category = 'transfer' AND id != ?", (row_id,))]
+    if found is None:
+        raise categorize.MovesError("that row isn't among the transactions")
+    account, amount, description = found
+    before = categorize.read_moves()
+    if always:
+        pattern = categorize.suggested_pattern([description])
+        count = sum(pattern in normalize(text) for text in moved)
+        if count and category != "transfer":
+            raise categorize.RulesError(f"{count} other row{'s' * (count != 1)} with {pattern} in the text count{'s' * (count == 1)} as "
+                                        "a move between your accounts, and the rule could change that. Save without Always for this text")
+        refused = add_rules([{"merchant": description, "pattern": pattern, "category": category,
+                              "descriptions": [description], "rows": [{"description": description, "account": account, "amount": amount}]}])
+        if refused:
+            raise categorize.RulesError(refused[description])
+        if category == "transfer":
+            mark_move(row_id, categorize.MINE)
+        return
+    mark_move(row_id, categorize.UNDECIDED)
+    try:
+        save_split(row_id, [{"category": category, "amount": amount, "memo": ""}])
+    except Exception:
+        write_moves(before)
+        rerun_rules()
+        raise
+
+
+@locked
+def undo_category(row_id: str) -> None:
+    """Take back a category categorize_move gave a row for itself alone, as Stop itemizing does, and its mark."""
+    stop_itemizing(row_id)
+    mark_move(row_id, None)
+
+
 # ---------------------------------------------------------------- typed receipts
 
 ATTACHMENT_SUFFIXES = {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic", ".tif", ".tiff", ".txt"}
